@@ -72,7 +72,7 @@ func buildSystemTools(
 	auth *core.AuthService,
 	audit *core.AuditLogger,
 	hub *agents.Hub,
-	proxy *core.PortProxy,
+
 	onToolsChanged func(),
 ) []ToolDef {
 	return []ToolDef{
@@ -914,48 +914,7 @@ func buildSystemTools(
 				return core.JSONResult(map[string]any{"ok": true, "opened": target})
 			},
 		},
-		{
-			Name:        "expose_port",
-			Description: "Expose localhost port (mode='local') or reverse relay (mode='reverse') over active tunnel (open/list/close).",
-			Destructive: true,
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"action":      map[string]any{"type": "string", "enum": []string{"open", "list", "close"}},
-					"mode":        map[string]any{"type": "string", "enum": []string{"local", "reverse"}},
-					"port":        map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
-					"label":       map[string]any{"type": "string", "maxLength": 60},
-					"token":       map[string]any{"type": "string", "maxLength": 64},
-					"ttlMinutes":  map[string]any{"type": "integer", "minimum": 1, "maximum": 120},
-					"control_pin": map[string]any{"type": "string"},
-				},
-			},
-			Handler: func(args map[string]any, authCtx core.AuthContext) core.ToolResult {
-				action := strArg(args, "action")
-				if action == "" {
-					action = "list"
-				}
-				switch action {
-				case "open":
-					if err := auth.VerifyControlPin(authCtx, strArg(args, "control_pin")); err != nil {
-						return core.ErrorResult(err)
-					}
-					exp, err := proxy.Open(strArg(args, "mode"), intArg(args, "port", 0), strArg(args, "label"), intArg(args, "ttlMinutes", 30))
-					if err != nil {
-						return core.ErrorResult(err)
-					}
-					return core.JSONResult(map[string]any{"ok": true, "exposure": exp})
-				case "close":
-					if err := auth.VerifyControlPin(authCtx, strArg(args, "control_pin")); err != nil {
-						return core.ErrorResult(err)
-					}
-					closed := proxy.Close(strArg(args, "token"))
-					return core.JSONResult(map[string]any{"ok": closed, "token": strArg(args, "token")})
-				default:
-					return core.JSONResult(map[string]any{"ok": true, "exposures": proxy.List()})
-				}
-			},
-		},
+
 		{
 			Name:        "local_skills",
 			Description: "List discovered local SKILL.md entries across agent ecosystems (Claude, Codex, Cursor, CC-Switch, Magpie, Gemini, etc.) or read a specific skill's full content.",

@@ -151,7 +151,7 @@ func TestAgentDispatchArbitraryEngineAndPinGuards(t *testing.T) {
 		}
 	}
 
-	// 3. OAuth caller without control_pin must be blocked on destructive agent tools, expose_port, localmcp_info(apply), transfer_file(upload_url)
+	// 3. OAuth caller without control_pin must be blocked on destructive agent tools, localmcp_info(apply), transfer_file(upload_url)
 	testFile := filepath.Join(tmp, "sample.txt")
 	_ = os.WriteFile(testFile, []byte("hello"), 0o644)
 
@@ -162,7 +162,6 @@ func TestAgentDispatchArbitraryEngineAndPinGuards(t *testing.T) {
 		{"agent_register", map[string]any{"agent_id": "a1"}},
 		{"agent_dispatch", map[string]any{"engine": "claude", "prompt": "hi"}},
 		{"agent_notify", map[string]any{"action": "send", "to_agent": "a1", "message": "hi"}},
-		{"expose_port", map[string]any{"action": "open", "mode": "local", "port": 18080}},
 		{"localmcp_info", map[string]any{"action": "reload"}},
 		{"transfer_file", map[string]any{"action": "upload_url", "path": testFile, "url": "https://example.com/upload"}},
 	}
@@ -179,7 +178,7 @@ func TestAgentDispatchArbitraryEngineAndPinGuards(t *testing.T) {
 	}
 }
 
-func TestOpenTargetAndExposePortAndTransferURLGuards(t *testing.T) {
+func TestOpenTargetAndTransferURLGuards(t *testing.T) {
 	srv, tmp, _ := setupTestServer(t)
 	secretCtx := core.AuthContext{Kind: "secret-key", CallerID: "test"}
 	outsideDir := t.TempDir()
@@ -202,24 +201,8 @@ func TestOpenTargetAndExposePortAndTransferURLGuards(t *testing.T) {
 		}
 	}
 
-	// 2. expose_port must block exposing LocalMCP's own port and generate 128-bit (32-hex) token
+	// 2. transfer_file download_url/upload_url must block non-http(s) schemes and LocalMCP's own loopback port
 	selfPort := srv.Config.State().Port
-	if _, err := srv.Proxy.Open("local", selfPort, "self", 5); err == nil {
-		t.Fatalf("expected PortProxy.Open to reject LocalMCP's own port %d", selfPort)
-	}
-	otherPort := selfPort + 1
-	if otherPort > 65535 {
-		otherPort = 18081
-	}
-	exp, err := srv.Proxy.Open("local", otherPort, "ok", 5)
-	if err != nil {
-		t.Fatalf("expected PortProxy.Open on non-self port to succeed: %v", err)
-	}
-	if len(exp.Token) != 32 {
-		t.Fatalf("expected 128-bit (32 hex char) proxy token, got len=%d (%q)", len(exp.Token), exp.Token)
-	}
-
-	// 3. transfer_file download_url/upload_url must block non-http(s) schemes and LocalMCP's own loopback port
 	targetFile := filepath.Join(tmp, "dl.bin")
 	_ = os.WriteFile(targetFile, []byte("x"), 0o644)
 	for _, badURL := range []string{

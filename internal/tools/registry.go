@@ -61,7 +61,6 @@ var (
 		"take_screenshot",
 		"capture_audio",
 		"open_target",
-		"expose_port",
 		"run_applescript",
 		"run_powershell",
 		"get_cursor_position",
@@ -101,12 +100,11 @@ func NewRegistry(
 	auth *core.AuthService,
 	audit *core.AuditLogger,
 	hub *agents.Hub,
-	proxy *core.PortProxy,
 	upstreams *mcpclient.Manager,
 	onToolsChanged func(),
 ) *Registry {
-	all := make([]ToolDef, 0, 34)
-	all = append(all, buildSystemTools(cfg, auth, audit, hub, proxy, onToolsChanged)...)
+	all := make([]ToolDef, 0, 33)
+	all = append(all, buildSystemTools(cfg, auth, audit, hub, onToolsChanged)...)
 	all = append(all, buildFilesystemTools(cfg, auth)...)
 	all = append(all, buildWindowsGuiTools(cfg, auth)...)
 	all = append(all, buildDesktopCuaTools(cfg, auth)...)

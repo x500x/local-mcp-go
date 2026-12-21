@@ -70,7 +70,7 @@ func TestCaptureAudioToolAndVisibility(t *testing.T) {
 		st.AllowedRoots = []string{tmp}
 		st.AllowWrites = true
 	})
-	reg := NewRegistry(cfg, nil, nil, nil, nil, nil, nil)
+	reg := NewRegistry(cfg, nil, nil, nil, nil, nil)
 
 	savePath := filepath.Join(tmp, "clip.wav")
 	tool, ok := reg.byName["capture_audio"]
@@ -159,7 +159,7 @@ func TestAndroidTakeScreenshotRawAndFallback(t *testing.T) {
 		st.AllowWrites = true
 		st.AllowScreenshot = true
 	})
-	reg := NewRegistry(cfg, nil, nil, nil, nil, nil, nil)
+	reg := NewRegistry(cfg, nil, nil, nil, nil, nil)
 	tool := reg.byName["take_screenshot"]
 
 	savePath := filepath.Join(tmp, "screen.png")
@@ -244,7 +244,7 @@ func TestAndroidDesktopActBatchSteps(t *testing.T) {
 		st.AllowGui = true
 	})
 	auth := core.NewAuthService(cfg)
-	reg := NewRegistry(cfg, auth, nil, nil, nil, nil, nil)
+	reg := NewRegistry(cfg, auth, nil, nil, nil, nil)
 	tool := reg.byName["desktop_act"]
 
 	res := tool.Handler(map[string]any{

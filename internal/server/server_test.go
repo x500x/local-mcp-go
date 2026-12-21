@@ -808,7 +808,7 @@ func TestDeleteMCPSessionCleansUp(t *testing.T) {
 	}
 }
 
-func TestFilesystemEdgeFixesAndPortProxyRawPath(t *testing.T) {
+func TestFilesystemEdgeFixes(t *testing.T) {
 	srv, tmp, secret := setupTestServer(t)
 	h := srv.Handler()
 
@@ -937,35 +937,6 @@ func TestFilesystemEdgeFixesAndPortProxyRawPath(t *testing.T) {
 	}
 	if _, err := os.Stat(toDelete); !os.IsNotExist(err) {
 		t.Fatalf("expected obsolete.txt to be deleted, stat err=%v", err)
-	}
-
-	// 5. PortProxy preserves percent-encoded %2F in RawPath and bypasses outer gzip wrapper
-	var gotRequestURI string
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotRequestURI = r.URL.RequestURI()
-		w.Header().Set("Content-Type", "text/plain")
-		_, _ = w.Write([]byte(strings.Repeat("proxy-payload-", 40)))
-	}))
-	defer backend.Close()
-	bu, _ := url.Parse(backend.URL)
-	var backendPort int
-	_, _ = fmt.Sscanf(bu.Port(), "%d", &backendPort)
-	exp, err := srv.Proxy.Open("local", backendPort, "test-proxy", 5)
-	if err != nil {
-		t.Fatalf("Proxy.Open: %v", err)
-	}
-	proxyReq := httptest.NewRequest(http.MethodGet, "/p/"+exp.Token+"/items/a%2Fb?x=1", nil)
-	proxyReq.Header.Set("Accept-Encoding", "gzip")
-	proxyRec := httptest.NewRecorder()
-	h.ServeHTTP(proxyRec, proxyReq)
-	if proxyRec.Code != http.StatusOK {
-		t.Fatalf("proxy request failed: %d", proxyRec.Code)
-	}
-	if gotRequestURI != "/items/a%2Fb?x=1" {
-		t.Fatalf("expected backend RequestURI /items/a%%2Fb?x=1, got %q", gotRequestURI)
-	}
-	if proxyRec.Header().Get("Content-Encoding") == "gzip" {
-		t.Fatalf("expected /p/ proxy route to bypass outer gzip wrapper")
 	}
 }
 

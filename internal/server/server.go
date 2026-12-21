@@ -28,14 +28,13 @@ type sseClient struct {
 	ch        chan string
 }
 
-// Server is the unified LocalMCP Go HTTP/MCP/UI/Admin/Proxy server.
+// Server is the unified LocalMCP Go HTTP/MCP/UI/Admin server.
 type Server struct {
 	Config    *core.RuntimeConfig
 	Audit     *core.AuditLogger
 	Auth      *core.AuthService
 	Sessions  *sessions.Index
 	Hub       *agents.Hub
-	Proxy     *core.PortProxy
 	Shares    *core.FileShareManager
 	Tunnel    *core.TunnelManager
 	LocalTLS  *core.LocalTLSManager
@@ -56,7 +55,6 @@ func New(cfg *core.RuntimeConfig) *Server {
 		Audit:      core.NewAuditLogger(cfg.State().AuditDir),
 		Auth:       core.NewAuthService(cfg),
 		Sessions:   sessions.NewIndex(cfg.State().ArtifactDir),
-		Proxy:      core.NewPortProxy(cfg),
 		Shares:     core.NewFileShareManager(cfg),
 		Tunnel:     core.NewTunnelManager(cfg),
 		LocalTLS:   core.NewLocalTLSManager(cfg),
@@ -67,7 +65,7 @@ func New(cfg *core.RuntimeConfig) *Server {
 	s.Upstreams = mcpclient.NewManager(cfg, func() {
 		s.BroadcastToolsListChanged()
 	})
-	s.Registry = tools.NewRegistry(cfg, s.Auth, s.Audit, s.Hub, s.Proxy, s.Upstreams, func() {
+	s.Registry = tools.NewRegistry(cfg, s.Auth, s.Audit, s.Hub, s.Upstreams, func() {
 		s.BroadcastToolsListChanged()
 	})
 	s.Registry.SetMasking(s.Masking)
@@ -273,12 +271,6 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Exposed port proxy (/p/ and /r/)
-	if strings.HasPrefix(p, "/p/") || strings.HasPrefix(p, "/r/") {
-		if s.Proxy.HandleHTTP(w, r) {
-			return
-		}
-	}
 
 	// Temporary shared file download links (/f/<token>/<filename>)
 	if strings.HasPrefix(p, "/f/") {

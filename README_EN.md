@@ -271,17 +271,17 @@ localmcp service uninstall    # Remove OS login autostart service
 
 ---
 
-## Built-in MCP Tools (32 Total)
+## Built-in MCP Tools (31 Total)
 
 Tools are automatically filtered by OS (Windows / macOS / Linux / Android) and active permission switches, and seamlessly combine with enabled upstream aggregated MCP tools:
 
 <details open>
-<summary><strong>View all 32 built-in MCP tools</strong></summary>
+<summary><strong>View all 31 built-in MCP tools</strong></summary>
 
 | Category | Tools |
 | :--- | :--- |
 | **Files & Search** | `list_directory`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `transfer_file`, `search_files`, `local_skills` |
-| **System & Commands** | `computer_status`, `localmcp_info`, `code_diagnostics`, `run_shell`, `run_command`, `run_powershell` *(Win)*, `run_applescript` *(macOS)*, `take_screenshot` *(Desktop/Android)*, `capture_audio` *(Android)*, `open_target` *(Desktop/Android)*, `expose_port` |
+| **System & Commands** | `computer_status`, `localmcp_info`, `code_diagnostics`, `run_shell`, `run_command`, `run_powershell` *(Win)*, `run_applescript` *(macOS)*, `take_screenshot` *(Desktop/Android)*, `capture_audio` *(Android)*, `open_target` *(Desktop/Android)* |
 | **Desktop / Mobile Automation** | `desktop_inspect` *(Desktop/Android)*, `desktop_act` *(Desktop/Android)*, `get_cursor_position` *(Win)*, `move_mouse` *(Win)*, `mouse_click` *(Win)*, `press_keys` *(Win)*, `type_text` *(Win)* |
 | **Multi-Agent Orchestration** | `agent_list`, `agent_project`, `agent_register`, `agent_dispatch`, `agent_result`, `agent_notify` |
 
