@@ -105,6 +105,8 @@ type TunnelManager struct {
 	retryTimer       *time.Timer
 	certReadyCh      chan struct{}
 	cfStorm          *cfCancelStormTracker
+	cfPreferHTTP2    bool
+	tunHintLogged    bool
 	onStateChange    func(TunnelSnapshot)
 }
 
@@ -1062,7 +1064,7 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 		if err != nil {
 			return failStart(err)
 		}
-		env, usingProxy := buildTunnelEnv(true)
+		env, usingProxy := buildTunnelEnvWithMode(st.TunnelProxyMode)
 		if IsAndroidRuntime() {
 			qt, err := provisionCloudflareQuickTunnel(ctx)
 			if err != nil {
@@ -1087,7 +1089,10 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 			readyURL = "https://" + qt.Hostname
 		} else {
 			args := []string{"tunnel", "--url", fmt.Sprintf("http://127.0.0.1:%d", st.Port), "--no-autoupdate"}
-			if usingProxy {
+			m.mu.Lock()
+			preferH2 := m.cfPreferHTTP2
+			m.mu.Unlock()
+			if usingProxy || preferH2 {
 				args = append(args, "--protocol", "http2")
 			}
 			cmd = exec.CommandContext(ctx, bin, args...)
@@ -1119,6 +1124,13 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 			}
 		} else if proto := cloudflareTunnelProtocol(); proto != "" && proto != "auto" {
 			args = append(args, "--protocol", proto)
+		} else {
+			m.mu.Lock()
+			preferH2 := m.cfPreferHTTP2
+			m.mu.Unlock()
+			if preferH2 {
+				args = append(args, "--protocol", "http2")
+			}
 		}
 		args = append(args, "run")
 		cmd = exec.CommandContext(ctx, bin, args...)
@@ -1312,7 +1324,20 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 				}
 				m.applyConnectedURL(mode, resolved, u)
 			}
+			if CloudflaredFakeIPDetected(line) {
+				m.mu.Lock()
+				m.cfPreferHTTP2 = true
+				m.mu.Unlock()
+			}
 			if cfTracker.IsRegistered() && m.cfStorm != nil && m.cfStorm.ObserveLine(line, time.Now()) {
+				m.mu.Lock()
+				m.cfPreferHTTP2 = true
+				emitHint := !m.tunHintLogged
+				m.tunHintLogged = true
+				m.mu.Unlock()
+				if emitHint {
+					LogWarn("tunnel", "%s", BuildTUNBypassDiagnosticHint())
+				}
 				LogWarn("tunnel", "detected cloudflared context-canceled storm (TUN/FakeIP half-open); rebuilding tunnel")
 				go m.triggerCancelStormRebuild(myGen)
 				return
@@ -1680,7 +1705,7 @@ func (s *cfCancelStormTracker) ObserveLine(line string, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if strings.Contains(line, "198.18.") || strings.Contains(line, "198.19.") {
+	if CloudflaredFakeIPDetected(line) {
 		s.fakeIPSeen = true
 	}
 	if !isCloudflaredContextCanceledNoise(line) {
