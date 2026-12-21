@@ -644,6 +644,25 @@ func TestFileShareUploadAndLocalSkills(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Hello from skill.") {
 		t.Fatalf("admin skills/read failed: %d %s", rec.Code, rec.Body.String())
 	}
+
+	// 5. Bundled localmcp-bootstrap skill is loaded & enabled by default
+	listBundled := callMCP("local_skills", map[string]any{"action": "list", "query": "localmcp-bootstrap"})
+	listBundledText := listBundled["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(listBundledText, `"name":"localmcp-bootstrap"`) || !strings.Contains(listBundledText, `"source":"builtin"`) {
+		t.Fatalf("expected bundled localmcp-bootstrap skill to be enabled by default, got: %s", listBundledText)
+	}
+	readBundled := callMCP("local_skills", map[string]any{"action": "read", "name": "localmcp-bootstrap"})
+	readBundledText := readBundled["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(readBundledText, ".localmcp-checkpoint.md") {
+		t.Fatalf("expected bundled localmcp-bootstrap content, got: %s", readBundledText)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/ui/admin/skills/read?name=localmcp-bootstrap", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), ".localmcp-checkpoint.md") {
+		t.Fatalf("admin skills/read bundled skill failed: %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestSelfUpdateCheckAndAtomicSwap(t *testing.T) {
@@ -1440,7 +1459,7 @@ func TestGeminiBootstrapToolReturnsCloudBootstrapHintWithoutPollutingDefaults(t 
 		t.Fatalf("expected non-empty content in gemini_bootstrap response, got: %s", rec.Body.String())
 	}
 	payload := rpcResp.Result.Content[0].Text
-	for _, want := range []string{`"cloudBootstrapHint"`, `"localmcp-bootstrap"`, `"recommendedRules"`, `"selfVerify"`} {
+	for _, want := range []string{`"cloudBootstrapHint"`, `"localmcp-bootstrap"`, `"recommendedRules"`, `"continuationRules"`, `"selfVerify"`} {
 		if !strings.Contains(payload, want) {
 			t.Fatalf("expected gemini_bootstrap payload to contain %s, got: %s", want, payload)
 		}

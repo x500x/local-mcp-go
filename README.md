@@ -103,7 +103,7 @@ curl -fsSL https://raw.githubusercontent.com/x500x/local-mcp-go/main/scripts/ins
 </p>
 </details>
 
-> **Gemini 自动重连小贴士**：在 Gemini 网页端或手机 App 首次接入时，建议直接发一句 `@LocalMCP 帮我配置 Gemini 自动重连`（服务端内置只读的 `gemini_bootstrap` 工具提供当前主机元数据与推荐配置，对 Claude / ChatGPT / Cursor / Codex 等其他客户端零侵入），让 Gemini 自动按你的真实连接器名称创建并保存 `localmcp-bootstrap` 技能；配置一次后，后续新对话、上下文压缩或切模型卸载时均能免手动 `@` 自动恢复连接。
+> **Gemini 自动重连与长任务接力小贴士**：`localmcp` 二进制默认随包内置并加载 `localmcp-bootstrap` 技能（位于仓库 `skills/localmcp-bootstrap/SKILL.md`，可通过 `local_skills` 直接读取）。在 Gemini 网页端或手机 App 首次接入时，建议发一句 `@LocalMCP 帮我配置 Gemini 自动重连`（只读工具 `gemini_bootstrap` 会返回当前主机元数据、自动重连与断点续跑推荐规则，对 Claude / ChatGPT / Cursor / Codex 等其他客户端零侵入），让 Gemini 按你的真实连接器名称保存个人 `localmcp-bootstrap` 技能；配置后，不仅新对话或上下文压缩时可免手动 `@` 自动重连，长任务接近单轮步数上限时也可通过「本地 `.localmcp-checkpoint.md` 检查点 + 一次性定时任务」自动接力续跑（默认最多 3 轮硬止损）。
 
 > **安全提示**：带 `secret-key` 的 `/mcp` 地址等同于已授权目录与工具的访问钥匙，仅限本人可信 AI 客户端使用。如需作废旧链接，在 `/admin` 的 **「安全」** 中一键轮换密钥即可立即生效。
 

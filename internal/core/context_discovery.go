@@ -2,11 +2,34 @@ package core
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	bundledskills "github.com/x500x/local-mcp-go/skills"
 )
+
+// BundledSkillPathPrefix identifies skills embedded directly in the binary.
+const BundledSkillPathPrefix = "builtin://"
+
+// ReadSkillContent reads a discovered skill's SKILL.md from either embedded bundled FS or disk.
+func ReadSkillContent(sk DiscoveredSkill) (string, error) {
+	if strings.HasPrefix(sk.Path, BundledSkillPathPrefix) {
+		rel := strings.TrimPrefix(sk.Path, BundledSkillPathPrefix)
+		b, err := fs.ReadFile(bundledskills.BundledFS, rel)
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	b, err := os.ReadFile(sk.Path)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
 
 // DiscoveredSkill describes a local SKILL.md discovered on the host.
 type DiscoveredSkill struct {
@@ -219,6 +242,49 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 			})
 		}
 	}
+	// Append bundled built-in skills (enabled by default unless overridden on disk).
+	builtinCount := 0
+	if entries, err := fs.ReadDir(bundledskills.BundledFS, "."); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			relPath := e.Name() + "/SKILL.md"
+			b, err := fs.ReadFile(bundledskills.BundledFS, relPath)
+			if err != nil {
+				continue
+			}
+			name, desc := parseSkillFrontmatter(string(b))
+			if name == "" {
+				name = e.Name()
+			}
+			key := strings.ToLower(name)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			_, isPinned := pinnedSet[key]
+			skills = append(skills, DiscoveredSkill{
+				Name:        name,
+				Description: desc,
+				Path:        BundledSkillPathPrefix + relPath,
+				Dir:         BundledSkillPathPrefix + e.Name(),
+				Source:      "builtin",
+				Disabled:    false,
+				Pinned:      isPinned,
+			})
+			builtinCount++
+		}
+	}
+	if builtinCount > 0 {
+		sources = append(sources, SkillCandidateDir{
+			ID:    "builtin",
+			Label: "Built-in",
+			Dir:   BundledSkillPathPrefix,
+			Count: builtinCount,
+		})
+	}
+
 	sort.Slice(skills, func(i, j int) bool {
 		if skills[i].Pinned != skills[j].Pinned {
 			return skills[i].Pinned
@@ -257,7 +323,11 @@ func BuildServerInstructions(rc *RuntimeConfig) string {
 			}
 			names = append(names, sk.Name)
 		}
-		sb.WriteString(fmt.Sprintf("\nLocal skills (%d in %s): %s\n", len(active), primaryDir, strings.Join(names, ", ")))
+		dirLabel := primaryDir
+		if dirLabel == "" {
+			dirLabel = "builtin"
+		}
+		sb.WriteString(fmt.Sprintf("\nLocal skills (%d in %s): %s\n", len(active), dirLabel, strings.Join(names, ", ")))
 	}
 	return sb.String()
 }
@@ -279,6 +349,7 @@ func BuildCloudBootstrapHint(s ConfigState) map[string]any {
 			"Create a reusable 'localmcp-bootstrap' user skill using this host's exact connector display name (for %s / %s, never a placeholder). Trigger it on everyday local-host requests (reading/editing local files or code, running terminal/shell commands, checking machine/process/GPU status, desktop/mobile screenshots or UI actions, or dispatching local agents) whenever LocalMCP tools are missing or unloaded: expand the active connector tools if already present, otherwise schedule a one-off action 1-2 minutes ahead starting with @<ExactConnectorDisplayName> and the pending request instead of falling back to the cloud sandbox.",
 			s.ServerName, s.DeviceName,
 		),
-		"selfVerify": "After saving the skill, load 'localmcp-bootstrap' once to verify the frontmatter, exact connector display name, and reconnect steps are intact.",
+		"continuationRules": "For long multi-step local tasks approaching a turn execution budget, write concise state (goal, completed work, remaining steps, and relay hop counter such as 1/3) to a local checkpoint file like .localmcp-checkpoint.md, then schedule a one-off action 1-2 minutes ahead starting with @<ExactConnectorDisplayName> to read the checkpoint and resume. Enforce a hard relay cap (default max 3 automatic hops), stop if a hop makes no progress or repeats the same blocking error, and delete the checkpoint file once finished.",
+		"selfVerify": "After saving the skill, load 'localmcp-bootstrap' once to verify the frontmatter, exact connector display name, reconnect steps, and checkpoint-continuation guardrails are intact.",
 	}
 }

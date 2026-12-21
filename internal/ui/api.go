@@ -884,12 +884,12 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		_, skills, _ := core.DiscoverSkillsDetailed(s)
 		for _, sk := range skills {
 			if strings.ToLower(sk.Name) == target {
-				raw, err := os.ReadFile(sk.Path)
+				raw, err := core.ReadSkillContent(sk)
 				if err != nil {
 					core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
 					return
 				}
-				content, truncated := core.TruncateUTF8Bytes(string(raw), 131072)
+				content, truncated := core.TruncateUTF8Bytes(raw, 131072)
 				core.SendJSON(w, http.StatusOK, map[string]any{
 					"ok":        true,
 					"skill":     sk,
@@ -917,6 +917,10 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		_, skills, _ := core.DiscoverSkillsDetailed(s)
 		for _, sk := range skills {
 			if strings.ToLower(sk.Name) == target {
+				if strings.HasPrefix(sk.Dir, core.BundledSkillPathPrefix) {
+					core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "built-in bundled skill has no local folder to open"}, nil)
+					return
+				}
 				if err := tools.OpenInOS(sk.Dir); err != nil {
 					core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
 					return

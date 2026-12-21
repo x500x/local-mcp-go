@@ -103,7 +103,7 @@ In ChatGPT Web, open **Apps / Connectors → Add Custom MCP**, enter a name and 
 </p>
 </details>
 
-> **Gemini Auto-Reconnect Tip**: On your first connection from Gemini Web or Mobile App, send `@LocalMCP configure Gemini auto-reconnect` (the read-only `gemini_bootstrap` tool supplies host metadata and recommended rules with zero overhead for Claude, ChatGPT, Cursor, or other clients). Once Gemini saves the `localmcp-bootstrap` skill for your exact connector name, later conversations and post-compaction turns can reconnect automatically without manually `@`-mentioning the connector each time.
+> **Gemini Auto-Reconnect & Long-Task Relay Tip**: The `localmcp` binary bundles and loads the `localmcp-bootstrap` skill by default (`skills/localmcp-bootstrap/SKILL.md`, readable via `local_skills`). On your first connection from Gemini Web or Mobile App, send `@LocalMCP configure Gemini auto-reconnect` (the read-only `gemini_bootstrap` tool supplies host metadata plus reconnect and checkpoint-relay rules with zero overhead for Claude, ChatGPT, Cursor, or other clients). Once Gemini saves your personalized `localmcp-bootstrap` skill for your exact connector name, later conversations and post-compaction turns can reconnect automatically without manual `@`-mentions, and long multi-step tasks approaching a turn step budget can checkpoint to `.localmcp-checkpoint.md` and resume via a one-off scheduled action (capped at 3 automatic hops by default).
 
 > **Security Note**: Treat any `/mcp` URL containing a `secret-key` as a private key to your authorized directories and tools—use it only in your own trusted AI clients. You can rotate `SECRET_KEY` anytime in `/admin → Security` to revoke old links immediately.
 

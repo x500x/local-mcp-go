@@ -988,11 +988,11 @@ func buildSystemTools(
 					}
 					for _, sk := range skills {
 						if strings.ToLower(sk.Name) == target {
-							raw, err := os.ReadFile(sk.Path)
+							raw, err := core.ReadSkillContent(sk)
 							if err != nil {
 								return core.ErrorResult(err)
 							}
-							content, truncated := core.TruncateUTF8Bytes(string(raw), 65536)
+							content, truncated := core.TruncateUTF8Bytes(raw, 65536)
 							return core.JSONResult(map[string]any{
 								"ok":        true,
 								"skill":     sk,
