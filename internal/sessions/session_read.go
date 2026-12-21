@@ -45,6 +45,8 @@ var sessionEngineAliases = map[string]string{
 	"openclaw":      "openclaw",
 	"kimi":          "kimi",
 	"qoder":         "qoder",
+	"mimo":          "mimo",
+	"mimocode":      "mimo",
 }
 
 // NormalizeSessionReadEngine maps short prefixes/aliases to canonical engine names.

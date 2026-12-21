@@ -193,8 +193,9 @@ func (idx *Index) Refresh() []SessionSummary {
 		func() []SessionSummary { return scanGenericDirSessions("antigravity", "antigravity", filepath.Join(h, ".gemini", "antigravity", "conversations"), false, pc) },
 		func() []SessionSummary { return scanGenericDirSessions("accio", "acp", filepath.Join(h, ".accio", "sessions"), false, pc) },
 		func() []SessionSummary { return scanGenericDirSessions("factory", "acp", filepath.Join(h, ".factory", "sessions"), false, pc) },
-		func() []SessionSummary { return scanGenericDirSessions("hermes", "acp", filepath.Join(h, ".hermes", "sessions"), false, pc) },
+		func() []SessionSummary { return scanHermesSessions(h, pc) },
 		func() []SessionSummary { return scanGenericDirSessions("openclaw", "acp", filepath.Join(h, ".openclaw", "sessions"), false, pc) },
+		func() []SessionSummary { return scanGenericDirSessions("mimo", "mimo_cli", filepath.Join(h, ".mimocode", "sessions"), true, pc) },
 	}
 
 	var all []SessionSummary

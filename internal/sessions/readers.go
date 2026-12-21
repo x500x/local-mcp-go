@@ -180,6 +180,7 @@ func countAllEngineSessions(h string) map[string]int {
 	add("factory", countDirSessionFiles(filepath.Join(h, ".factory", "sessions"), true))
 	add("hermes", countDirSessionFiles(filepath.Join(h, ".hermes", "sessions"), true))
 	add("openclaw", countDirSessionFiles(filepath.Join(h, ".openclaw", "sessions"), true))
+	add("mimo", countDirSessionFiles(filepath.Join(h, ".mimocode", "sessions"), true))
 	add("cursor", countCursorSessions(h))
 	return counts
 }
@@ -789,6 +790,45 @@ func scanGenericDirSessions(engine, transport, rootDir string, supportsPush bool
 	})
 }
 
+func isHermesScheduledTaskSession(path, title, preview string) bool {
+	base := strings.ToLower(filepath.Base(path))
+	lowPath := strings.ToLower(filepath.ToSlash(path))
+	if strings.Contains(lowPath, "/cron/") ||
+		strings.Contains(lowPath, "/scheduled/") ||
+		strings.Contains(lowPath, "/schedules/") ||
+		strings.HasPrefix(base, "cron_") ||
+		strings.HasPrefix(base, "cron-") ||
+		strings.HasPrefix(base, "scheduled_") ||
+		strings.HasPrefix(base, "scheduled-") ||
+		strings.HasPrefix(base, "schedule_") ||
+		strings.HasPrefix(base, "job_") {
+		return true
+	}
+	for _, txt := range []string{title, preview} {
+		low := strings.ToLower(strings.TrimSpace(txt))
+		if strings.HasPrefix(low, "[cron]") ||
+			strings.HasPrefix(low, "[scheduled]") ||
+			strings.HasPrefix(low, "cron:") ||
+			strings.HasPrefix(low, "scheduled task:") ||
+			strings.HasPrefix(low, "scheduled job:") {
+			return true
+		}
+	}
+	return false
+}
+
+func scanHermesSessions(homeDir string, pc *transientPeekCache) []SessionSummary {
+	root := filepath.Join(homeDir, ".hermes", "sessions")
+	raw := scanGenericDirSessions("hermes", "acp", root, false, pc)
+	out := raw[:0]
+	for _, s := range raw {
+		if isHermesScheduledTaskSession(s.FilePath, s.Title, s.Preview) {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
 var peekReaderPool = make(chan *bufio.Reader, 1)
 
 func init() {

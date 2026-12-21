@@ -164,6 +164,52 @@ func inferAntigravityPlaceholderLabel(id string) string {
 	}
 }
 
+// NormalizeAntigravityModelID normalizes versioned prefixes such as `gemini-4-*`
+// to `gemini-*` (e.g. `gemini-4-helium-high` -> `gemini-helium-high`) so Antigravity
+// catalog matching and dispatch do not fail with unknown-model errors.
+func NormalizeAntigravityModelID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "MODEL_PLACEHOLDER_") {
+		return s
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "gemini-4-") {
+		return "gemini-" + s[len("gemini-4-"):]
+	}
+	return s
+}
+
+// ResolveAntigravityRequestedModel resolves a requested model name against a catalog,
+// returning the canonical model ID string (suitable for StartCascade enum string or CLI)
+// or empty string when unknown so callers can omit the model field rather than failing.
+func ResolveAntigravityRequestedModel(requested string, catalog []ModelInfo) string {
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		return ""
+	}
+	normReq := NormalizeAntigravityModelID(req)
+	lowReq := strings.ToLower(req)
+	lowNorm := strings.ToLower(normReq)
+
+	for _, m := range catalog {
+		if strings.ToLower(strings.TrimSpace(m.ID)) == lowReq ||
+			strings.ToLower(strings.TrimSpace(m.ID)) == lowNorm ||
+			strings.ToLower(NormalizeAntigravityModelID(m.ID)) == lowNorm ||
+			strings.ToLower(strings.TrimSpace(m.Label)) == lowReq ||
+			strings.ToLower(strings.TrimSpace(m.Label)) == lowNorm ||
+			(m.PlaceholderID != "" && strings.ToLower(strings.TrimSpace(m.PlaceholderID)) == lowReq) {
+			return m.ID
+		}
+	}
+	if len(catalog) == 0 {
+		return normReq
+	}
+	return ""
+}
+
 func fetchAntigravityHubModels(ctx context.Context, homeDir string) []ModelInfo {
 	daemonDir := filepath.Join(homeDir, ".gemini", "antigravity", "daemon")
 	entries, err := os.ReadDir(daemonDir)

@@ -53,7 +53,7 @@ func DiscoverProjects(allowedRoots []string, sessList []sessions.SessionSummary,
 	byPath := make(map[string]*ProjectInfo)
 
 	addProject := func(p, engine, source, lastActive string, countDelta int) {
-		p = strings.TrimSpace(p)
+		p = core.NormalizeCrossPlatformPath(p)
 		if p == "" {
 			return
 		}

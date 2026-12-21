@@ -1259,6 +1259,7 @@ func (rc *RuntimeConfig) ResolveAllowedPath(inputPath string, mustExist bool, ac
 			inputPath = s.Cwd
 		}
 	}
+	inputPath = NormalizeCrossPlatformPath(inputPath)
 	expanded := ExpandHome(inputPath)
 	if !filepath.IsAbs(expanded) {
 		expanded = filepath.Join(s.Cwd, expanded)

@@ -45,10 +45,11 @@ type DispatchedTask struct {
 	Cwd        string `json:"cwd"`
 	Prompt     string `json:"prompt"`
 	Status     string `json:"status"` // "queued", "running", "completed", "failed", "cancelled", "input_required"
-	Output     string `json:"output"`
-	Error      string `json:"error,omitempty"`
-	CreatedAt  string `json:"createdAt"`
-	UpdatedAt  string `json:"updatedAt"`
+	Output     string            `json:"output"`
+	Error      string            `json:"error,omitempty"`
+	QuotaError *QuotaErrorSignal `json:"quotaError,omitempty"`
+	CreatedAt  string            `json:"createdAt"`
+	UpdatedAt  string            `json:"updatedAt"`
 	cancelFn   context.CancelFunc
 }
 
@@ -301,8 +302,13 @@ func (h *Hub) Dispatch(opts DispatchOptions) (*DispatchedTask, error) {
 		return nil, fmt.Errorf("no available local coding agent engine found")
 	}
 
-	cwd := opts.Cwd
-	if cwd == "" {
+	cwd := core.NormalizeCrossPlatformPath(opts.Cwd)
+	if cwd != "" {
+		st, err := os.Stat(cwd)
+		if err != nil || !st.IsDir() {
+			return nil, fmt.Errorf("explicit workspace/cwd does not exist or is not a directory: %s", cwd)
+		}
+	} else {
 		roots := h.config.State().AllowedRoots
 		if len(roots) > 0 {
 			cwd = roots[0]
@@ -310,7 +316,6 @@ func (h *Hub) Dispatch(opts DispatchOptions) (*DispatchedTask, error) {
 			cwd = h.config.State().Cwd
 		}
 	}
-
 	taskID := newID("task")
 	if sessionID == "" {
 		sessionID = taskID
@@ -382,9 +387,10 @@ func (h *Hub) Dispatch(opts DispatchOptions) (*DispatchedTask, error) {
 		task.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		if ctx.Err() == context.Canceled {
 			task.Status = "cancelled"
-		} else if err != nil {
+		} else if vErr, qSig := ValidateAssistantCompletion(engine, task.Output, err, opts.Model); vErr != nil {
 			task.Status = "failed"
-			task.Error = err.Error()
+			task.Error = vErr.Error()
+			task.QuotaError = qSig
 		} else {
 			task.Status = "completed"
 		}
@@ -416,15 +422,31 @@ func extractStreamText(line string) string {
 	if json.Unmarshal([]byte(trimmed), &obj) != nil {
 		return line + "\n"
 	}
+	// Ignore non-assistant control/echo events so empty assistant turns do not look completed.
+	if evType, _ := obj["type"].(string); evType != "" {
+		switch strings.ToLower(strings.TrimSpace(evType)) {
+		case "ping", "heartbeat", "session_meta", "turn_started", "task_started", "user_message", "user":
+			return ""
+		}
+	}
 	// Unwrap nested DSH / ACP event envelopes: { "event": { "type": ..., "data": { ... } } }
 	if ev, ok := obj["event"].(map[string]any); ok {
+		if evType, _ := ev["type"].(string); evType != "" {
+			switch strings.ToLower(strings.TrimSpace(evType)) {
+			case "ping", "heartbeat", "turn_started", "task_started", "user", "user_message":
+				return ""
+			}
+		}
 		if data, ok := ev["data"].(map[string]any); ok {
 			obj = data
 		} else {
 			obj = ev
 		}
 	}
-	// Claude / Gemini / Codex / OpenCode / Doubao / DSH / ACP JSONL event normalization
+	if role, _ := obj["role"].(string); strings.EqualFold(strings.TrimSpace(role), "user") {
+		return ""
+	}
+	// Claude / Gemini / Codex / OpenCode / Doubao / DSH / MiMo / ACP JSONL event normalization
 	if delta, ok := obj["delta"].(map[string]any); ok {
 		if t, ok := delta["text"].(string); ok && t != "" {
 			return t
@@ -437,6 +459,9 @@ func extractStreamText(line string) string {
 		return t + "\n"
 	}
 	if msg, ok := obj["message"].(map[string]any); ok {
+		if role, _ := msg["role"].(string); strings.EqualFold(strings.TrimSpace(role), "user") {
+			return ""
+		}
 		if s, ok := msg["content"].(string); ok && s != "" {
 			return s + "\n"
 		}
@@ -518,7 +543,28 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 		}
 	case "dsh":
 		bin = lookBinary("dsh")
+		if bin == "" {
+			home, _ := os.UserHomeDir()
+			bin = findWindowsDshBinary(home)
+		}
 		args = []string{"-p", prompt}
+	case "mimo":
+		home, _ := os.UserHomeDir()
+		bin = findMimoBinary(home)
+		args = []string{"run", "--format", "json", prompt}
+		jsonStream = true
+		if !newSession && sessionID != "" && !strings.HasPrefix(sessionID, "task_") {
+			args = append(args, "--session", sessionID)
+		}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+	case "antigravity":
+		bin = lookBinary("agy")
+		args = []string{"chat", "--prompt", prompt}
+		if normModel := NormalizeAntigravityModelID(model); normModel != "" {
+			args = append(args, "--model", normModel)
+		}
 	case "doubao":
 		bin = lookBinary("doubao")
 		safePrompt := prompt

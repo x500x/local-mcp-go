@@ -62,8 +62,41 @@ func lookBinary(names ...string) string {
 	return ""
 }
 
+// findMimoBinary locates the Xiaomi MiMo CLI binary from MIMOCODE_BIN_PATH, PATH, or ~/.mimocode/bin.
+func findMimoBinary(home string) string {
+	if envBin := strings.TrimSpace(os.Getenv("MIMOCODE_BIN_PATH")); envBin != "" {
+		if st, err := os.Stat(envBin); err == nil && !st.IsDir() {
+			return envBin
+		}
+	}
+	if p := lookBinary("mimo"); p != "" {
+		return p
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if home == "" {
+		return ""
+	}
+	candidates := []string{
+		filepath.Join(home, ".mimocode", "bin", "mimo"),
+	}
+	if runtime.GOOS == "windows" {
+		candidates = []string{
+			filepath.Join(home, ".mimocode", "bin", "mimo.exe"),
+			filepath.Join(home, ".mimocode", "bin", "mimo.cmd"),
+			filepath.Join(home, ".mimocode", "bin", "mimo"),
+		}
+	}
+	for _, cand := range candidates {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
 // findWindowsDshBinary locates DeepSeek Harness (dsh) CLI on Windows across
-// LOCALAPPDATA, Program Files, and non-default drive roots inferred from PATH.
 func findWindowsDshBinary(home string) string {
 	if runtime.GOOS != "windows" {
 		return ""
@@ -176,6 +209,7 @@ func probeEnginesFresh() []EngineStatus {
 		{"kimi", "Kimi", []string{"kimi"}, []string{"kimi"}, "acp", "kimi", []string{".kimi-code"}, "acp", false, false},
 		{"qwen-code", "Qwen Code", []string{"qwen"}, []string{"qwen"}, "acp", "qwen-code", []string{".qwen"}, "acp", false, false},
 		{"doubao", "Doubao CLI", []string{"doubao"}, []string{"doubao"}, "acp serve", "doubao", []string{".doubao"}, "doubao_cli", false, true},
+		{"mimo", "MiMo", []string{"mimo"}, nil, "", "", []string{".mimocode"}, "mimo_cli", false, true},
 	}
 
 	out := make([]EngineStatus, len(specs))
@@ -198,6 +232,8 @@ func probeEnginesFresh() []EngineStatus {
 			exe := lookBinary(sp.bins...)
 			if exe == "" && sp.id == "dsh" {
 				exe = findWindowsDshBinary(home)
+			} else if exe == "" && sp.id == "mimo" {
+				exe = findMimoBinary(home)
 			}
 			acpExe := ""
 			if len(sp.acpBins) > 0 {
@@ -327,6 +363,10 @@ func GetModelCatalog() map[string][]ModelInfo {
 		},
 		"doubao": {
 			{ID: "default", Label: "Doubao Default", Default: true},
+		},
+		"mimo": {
+			{ID: "xiaomimimo/mimo-v2.6-pro", Label: "MiMo v2.6 Pro", Default: true},
+			{ID: "xiaomimimo/mimo-v2-pro", Label: "MiMo v2 Pro"},
 		},
 	}
 	home, _ := os.UserHomeDir()
