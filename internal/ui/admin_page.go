@@ -927,6 +927,11 @@ tr:hover td{background:var(--surface-2)}
           <div class="card-h"><h3>桌面与多智能体</h3><span class="sub">屏幕视觉、键鼠自动化与本地 Agent 编排</span></div>
           <div class="card-b" id="permGroupDesktop"></div>
         </div>
+
+        <div class="card">
+          <div class="card-h"><h3>云端连续性与自动接力</h3><span class="sub">控制 Gemini 自动重新挂载与长任务断点续跑（默认开启）</span></div>
+          <div class="card-b" id="permGroupContinuity"></div>
+        </div>
       </section>
 
       <!-- 3. Allowed Roots -->
@@ -1953,6 +1958,10 @@ const permGroups = {
     { key: 'allowScreenshot', title: '屏幕截图', env: 'ALLOW_SCREENSHOT', desc: '允许截取当前桌面画面供客户端分析。' },
     { key: 'allowGui', title: '键鼠与桌面控制', env: 'ALLOW_GUI', desc: '允许移动鼠标、点击、输入文本及后台窗口自动化。' },
     { key: 'allowAgents', title: '多智能体调度', env: 'ALLOW_AGENTS', desc: '允许发现本机会话并向 Claude / Codex / Gemini 等引擎分发任务。' }
+  ],
+  continuity: [
+    { key: 'geminiAutoReconnect', title: '自动重新挂载', env: 'GEMINI_AUTO_RECONNECT', desc: '新对话、上下文压缩或连接器卸载时，允许通过一次性定时任务自动重新挂载本机连接器。' },
+    { key: 'geminiCheckpointRelay', title: '长任务断点接力', env: 'GEMINI_CHECKPOINT_RELAY', desc: '单轮接近执行步数上限时，允许落盘 .localmcp-checkpoint.md 并调度一次性定时任务自动续跑（默认最多 3 轮）。' }
   ]
 };
 
@@ -2568,6 +2577,19 @@ function renderPermissions() {
   }).join('');
   document.getElementById('permGroupCore').innerHTML = renderList(permGroups.core);
   document.getElementById('permGroupDesktop').innerHTML = renderList(permGroups.desktop);
+  const continuityEl = document.getElementById('permGroupContinuity');
+  if (continuityEl) {
+    continuityEl.innerHTML = permGroups.continuity.map(item => {
+      const on = state.data?.[item.key] !== false;
+      return '<div class="row">' +
+        '<div>' +
+          '<div class="row-title"><span title="' + esc(t('环境变量：{0}', item.env)) + '">' + esc(t(item.title)) + '</span></div>' +
+          '<div class="row-desc">' + esc(t(item.desc)) + '</div>' +
+        '</div>' +
+        '<button type="button" class="switch" role="switch" aria-checked="' + (on ? 'true' : 'false') + '" onclick="toggleContinuity(\'' + item.key + '\',' + (!on) + ')"></button>' +
+      '</div>';
+    }).join('');
+  }
 
   const presetKey = detectPermPreset(perms);
   document.querySelectorAll('#permPresetGroup button[data-preset]').forEach(btn => {
@@ -3411,6 +3433,25 @@ async function togglePerm(key, val) {
     state.data.permissions[key] = prev;
     renderPermissions();
     renderOverview();
+    toast(err.message || '更新失败', true);
+  }
+}
+
+async function toggleContinuity(key, val) {
+  if (!state.data) return;
+  const prev = state.data[key] !== false;
+  state.data[key] = val;
+  renderPermissions();
+  try {
+    await api('/api/ui/admin/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ [key]: val })
+    });
+    toast(val ? '开关已开启' : '开关已关闭');
+  } catch (err) {
+    state.data[key] = prev;
+    renderPermissions();
     toast(err.message || '更新失败', true);
   }
 }

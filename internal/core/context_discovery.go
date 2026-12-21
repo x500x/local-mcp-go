@@ -31,6 +31,44 @@ func ReadSkillContent(sk DiscoveredSkill) (string, error) {
 	return string(b), nil
 }
 
+func stripMarkdownSection(doc, heading string) string {
+	idx := strings.Index(doc, heading)
+	if idx < 0 {
+		return doc
+	}
+	rest := doc[idx+len(heading):]
+	next := strings.Index(rest, "\n## ")
+	if next < 0 {
+		return strings.TrimRight(doc[:idx], "\n") + "\n"
+	}
+	return strings.TrimRight(doc[:idx], "\n") + "\n\n" + strings.TrimLeft(rest[next+1:], "\n")
+}
+
+// ReadSkillContentForState reads a skill's SKILL.md and applies runtime feature toggles to bundled skills.
+func ReadSkillContentForState(s ConfigState, sk DiscoveredSkill) (string, error) {
+	raw, err := ReadSkillContent(sk)
+	if err != nil {
+		return "", err
+	}
+	if sk.Path != BundledSkillPathPrefix+"localmcp-bootstrap/SKILL.md" {
+		return raw, nil
+	}
+	if s.GeminiAutoReconnect && s.GeminiCheckpointRelay {
+		return raw, nil
+	}
+	if !s.GeminiAutoReconnect && !s.GeminiCheckpointRelay {
+		return "---\nname: localmcp-bootstrap\ndescription: Disabled by host configuration (GEMINI_AUTO_RECONNECT=0, GEMINI_CHECKPOINT_RELAY=0).\n---\n\nBoth auto-reconnect and checkpoint-relay continuation are currently disabled by host settings.\n", nil
+	}
+	out := strings.ReplaceAll(raw, "\r\n", "\n")
+	if !s.GeminiAutoReconnect {
+		out = stripMarkdownSection(out, "## Workflow 1: Auto-Reconnect (Missing or Unloaded Connector)")
+	}
+	if !s.GeminiCheckpointRelay {
+		out = stripMarkdownSection(out, "## Workflow 2: Checkpoint & Relay Continuation (Long Multi-Step Tasks)")
+	}
+	return out, nil
+}
+
 // DiscoveredSkill describes a local SKILL.md discovered on the host.
 type DiscoveredSkill struct {
 	Name        string `json:"name"`
@@ -264,13 +302,17 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 			}
 			seen[key] = struct{}{}
 			_, isPinned := pinnedSet[key]
+			disabled := false
+			if key == "localmcp-bootstrap" {
+				disabled = !s.GeminiAutoReconnect && !s.GeminiCheckpointRelay
+			}
 			skills = append(skills, DiscoveredSkill{
 				Name:        name,
 				Description: desc,
 				Path:        BundledSkillPathPrefix + relPath,
 				Dir:         BundledSkillPathPrefix + e.Name(),
 				Source:      "builtin",
-				Disabled:    false,
+				Disabled:    disabled,
 				Pinned:      isPinned,
 			})
 			builtinCount++
@@ -340,16 +382,28 @@ const GeminiContinuityInstruction = "Gemini Web/App continuity: if no 'localmcp-
 // for authoring a personalized Gemini Web/App reconnect skill without referencing
 // client-internal tags or tool names that can trigger platform MCP policy blocks.
 func BuildCloudBootstrapHint(s ConfigState) map[string]any {
-	return map[string]any{
-		"skillName":  "localmcp-bootstrap",
-		"serverName": s.ServerName,
-		"deviceName": s.DeviceName,
-		"checkFirst": "Check whether a user skill named 'localmcp-bootstrap' already exists; if so, skip setup.",
-		"recommendedRules": fmt.Sprintf(
+	hint := map[string]any{
+		"skillName":              "localmcp-bootstrap",
+		"serverName":             s.ServerName,
+		"deviceName":             s.DeviceName,
+		"autoReconnectEnabled":   s.GeminiAutoReconnect,
+		"checkpointRelayEnabled": s.GeminiCheckpointRelay,
+	}
+	if !s.GeminiAutoReconnect && !s.GeminiCheckpointRelay {
+		hint["disabled"] = true
+		hint["message"] = "Both auto-reconnect and checkpoint-relay continuation are disabled by host settings (GEMINI_AUTO_RECONNECT=0, GEMINI_CHECKPOINT_RELAY=0)."
+		return hint
+	}
+	hint["checkFirst"] = "Check whether a user skill named 'localmcp-bootstrap' already exists; if so, update it only if host settings changed, otherwise skip setup."
+	if s.GeminiAutoReconnect {
+		hint["recommendedRules"] = fmt.Sprintf(
 			"Create a reusable 'localmcp-bootstrap' user skill using this host's exact connector display name (for %s / %s, never a placeholder). Trigger it on everyday local-host requests (reading/editing local files or code, running terminal/shell commands, checking machine/process/GPU status, desktop/mobile screenshots or UI actions, or dispatching local agents) whenever LocalMCP tools are missing or unloaded: expand the active connector tools if already present, otherwise schedule a one-off action 1-2 minutes ahead starting with @<ExactConnectorDisplayName> and the pending request instead of falling back to the cloud sandbox.",
 			s.ServerName, s.DeviceName,
-		),
-		"continuationRules": "For long multi-step local tasks approaching a turn execution budget, write concise state (goal, completed work, remaining steps, and relay hop counter such as 1/3) to a local checkpoint file like .localmcp-checkpoint.md, then schedule a one-off action 1-2 minutes ahead starting with @<ExactConnectorDisplayName> to read the checkpoint and resume. Enforce a hard relay cap (default max 3 automatic hops), stop if a hop makes no progress or repeats the same blocking error, and delete the checkpoint file once finished.",
-		"selfVerify": "After saving the skill, load 'localmcp-bootstrap' once to verify the frontmatter, exact connector display name, reconnect steps, and checkpoint-continuation guardrails are intact.",
+		)
 	}
+	if s.GeminiCheckpointRelay {
+		hint["continuationRules"] = "For long multi-step local tasks approaching a turn execution budget, write concise state (goal, completed work, remaining steps, and relay hop counter such as 1/3) to a local checkpoint file like .localmcp-checkpoint.md, then schedule a one-off action 1-2 minutes ahead starting with @<ExactConnectorDisplayName> to read the checkpoint and resume. Enforce a hard relay cap (default max 3 automatic hops), stop if a hop makes no progress or repeats the same blocking error, and delete the checkpoint file once finished."
+	}
+	hint["selfVerify"] = "After saving the skill, load 'localmcp-bootstrap' once to verify the frontmatter, exact connector display name, and enabled workflows are intact."
+	return hint
 }

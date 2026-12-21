@@ -448,7 +448,11 @@ func dispatchSingleRPC(req RPCRequest, handler MCPHandler, auth *AuthService, au
 			},
 		}
 		instr := handler.GetInstructions()
-		if isGeminiCloudClient(params.ClientInfo.Name, userAgent) {
+		continuityEnabled := true
+		if toggle, ok := handler.(interface{ GeminiContinuityEnabled() bool }); ok {
+			continuityEnabled = toggle.GeminiContinuityEnabled()
+		}
+		if continuityEnabled && isGeminiCloudClient(params.ClientInfo.Name, userAgent) {
 			if instr != "" && !strings.HasSuffix(instr, "\n") {
 				instr += "\n"
 			}

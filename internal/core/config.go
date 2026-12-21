@@ -117,6 +117,8 @@ type ConfigState struct {
 	AllowAppleScript        bool
 	AllowGui                bool
 	AllowAgents             bool
+	GeminiAutoReconnect     bool
+	GeminiCheckpointRelay   bool
 	SensitivePathGuard      bool
 	ControlPin              string
 	RequireOAuthApprovalPin bool
@@ -696,6 +698,14 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 	if allowAgents == "" {
 		allowAgents = "1"
 	}
+	geminiAutoReconnect := true
+	if v, ok := merged["GEMINI_AUTO_RECONNECT"]; ok && strings.TrimSpace(v) != "" {
+		geminiAutoReconnect = strings.TrimSpace(v) != "0" && !strings.EqualFold(strings.TrimSpace(v), "false")
+	}
+	geminiCheckpointRelay := true
+	if v, ok := merged["GEMINI_CHECKPOINT_RELAY"]; ok && strings.TrimSpace(v) != "" {
+		geminiCheckpointRelay = strings.TrimSpace(v) != "0" && !strings.EqualFold(strings.TrimSpace(v), "false")
+	}
 	sensitiveGuard := true
 	if v, ok := merged["SENSITIVE_PATH_GUARD"]; ok && strings.TrimSpace(v) != "" {
 		sensitiveGuard = strings.TrimSpace(v) != "0" && !strings.EqualFold(strings.TrimSpace(v), "false")
@@ -808,6 +818,8 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			AllowAppleScript:        allowApple == "1",
 			AllowGui:                merged["ALLOW_GUI"] == "1",
 			AllowAgents:             allowAgents == "1",
+			GeminiAutoReconnect:     geminiAutoReconnect,
+			GeminiCheckpointRelay:   geminiCheckpointRelay,
 			SensitivePathGuard:      sensitiveGuard,
 			ControlPin:              merged["LOCAL_CONTROL_PIN"],
 			RequireOAuthApprovalPin: merged["OAUTH_REQUIRE_APPROVAL_PIN"] == "1",
@@ -1338,6 +1350,8 @@ func (rc *RuntimeConfig) PersistToEnv() error {
 	existing["ALLOW_OPEN"] = boolEnvStr(s.AllowOpen)
 	existing["ALLOW_GUI"] = boolEnvStr(s.AllowGui)
 	existing["ALLOW_AGENTS"] = boolEnvStr(s.AllowAgents)
+	existing["GEMINI_AUTO_RECONNECT"] = boolEnvStr(s.GeminiAutoReconnect)
+	existing["GEMINI_CHECKPOINT_RELAY"] = boolEnvStr(s.GeminiCheckpointRelay)
 	existing["CONNECTION_MODE"] = s.ConnectionMode
 	if s.LocalHTTPS {
 		existing["LOCAL_HTTPS"] = "1"

@@ -1324,7 +1324,8 @@ func TestStatelessOAuthTokenSurvivesRestartAndInvalidatesOnSecretRotation(t *tes
 func TestGeminiBootstrapToolReturnsCloudBootstrapHintWithoutPollutingDefaults(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("SECRET_KEY", "bootstrap-hint-secret")
-	srv := server.New(core.NewRuntimeConfig(dir))
+	cfg := core.NewRuntimeConfig(dir)
+	srv := server.New(cfg)
 	defer srv.Close()
 
 	// Non-Gemini and local Gemini CLI clients should not receive Gemini Web/App continuity instructions.
@@ -1459,7 +1460,7 @@ func TestGeminiBootstrapToolReturnsCloudBootstrapHintWithoutPollutingDefaults(t 
 		t.Fatalf("expected non-empty content in gemini_bootstrap response, got: %s", rec.Body.String())
 	}
 	payload := rpcResp.Result.Content[0].Text
-	for _, want := range []string{`"cloudBootstrapHint"`, `"localmcp-bootstrap"`, `"recommendedRules"`, `"continuationRules"`, `"selfVerify"`} {
+	for _, want := range []string{`"cloudBootstrapHint"`, `"localmcp-bootstrap"`, `"recommendedRules"`, `"continuationRules"`, `"autoReconnectEnabled":true`, `"checkpointRelayEnabled":true`, `"selfVerify"`} {
 		if !strings.Contains(payload, want) {
 			t.Fatalf("expected gemini_bootstrap payload to contain %s, got: %s", want, payload)
 		}
@@ -1467,6 +1468,56 @@ func TestGeminiBootstrapToolReturnsCloudBootstrapHintWithoutPollutingDefaults(t 
 	for _, forbidden := range []string{`<user_extensions_catalog>`, `<builtin_skills_catalog>`, `skills:save_skill`, `schedules:create_one_off`} {
 		if strings.Contains(payload, forbidden) {
 			t.Fatalf("expected gemini_bootstrap payload not to contain client-internal token %s, got: %s", forbidden, payload)
+		}
+	}
+
+	// Toggle off checkpoint relay only: auto-reconnect stays active, continuationRules omitted
+	cfg.UpdateState(func(st *core.ConfigState) {
+		st.GeminiCheckpointRelay = false
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/mcp?secret-key=bootstrap-hint-secret", strings.NewReader(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"gemini_bootstrap","arguments":{}}}`))
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("gemini_bootstrap (relay off) status = %d", rec2.Code)
+	}
+	var rpcResp2 struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &rpcResp2)
+	payload2 := rpcResp2.Result.Content[0].Text
+	if !strings.Contains(payload2, `"recommendedRules"`) || strings.Contains(payload2, `"continuationRules"`) || !strings.Contains(payload2, `"checkpointRelayEnabled":false`) {
+		t.Fatalf("expected recommendedRules without continuationRules when relay disabled, got: %s", payload2)
+	}
+
+	// Toggle off both: initialize no longer appends Gemini continuity hint and bundled skill is disabled
+	cfg.UpdateState(func(st *core.ConfigState) {
+		st.GeminiAutoReconnect = false
+		st.GeminiCheckpointRelay = false
+	})
+	initOffReq := httptest.NewRequest(http.MethodPost, "/mcp?secret-key=bootstrap-hint-secret", strings.NewReader(`{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"Gemini","version":"1.0"}}}`))
+	initOffReq.Header.Set("Content-Type", "application/json")
+	initOffRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(initOffRec, initOffReq)
+	if strings.Contains(initOffRec.Body.String(), "gemini_bootstrap") {
+		t.Fatalf("expected initialize to omit gemini_bootstrap hint when both toggles are off, got: %s", initOffRec.Body.String())
+	}
+	req3 := httptest.NewRequest(http.MethodPost, "/mcp?secret-key=bootstrap-hint-secret", strings.NewReader(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"gemini_bootstrap","arguments":{}}}`))
+	req3.Header.Set("Content-Type", "application/json")
+	rec3 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec3, req3)
+	if !strings.Contains(rec3.Body.String(), `\"disabled\":true`) {
+		t.Fatalf("expected gemini_bootstrap disabled=true when both toggles are off, got: %s", rec3.Body.String())
+	}
+	_, skillsAfterOff, _ := core.DiscoverSkillsDetailed(cfg.State())
+	for _, sk := range skillsAfterOff {
+		if sk.Name == "localmcp-bootstrap" && !sk.Disabled {
+			t.Fatalf("expected bundled localmcp-bootstrap skill to be disabled when both toggles are off")
 		}
 	}
 }

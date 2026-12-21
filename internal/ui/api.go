@@ -455,29 +455,33 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 				"allowGui":         s.AllowGui,
 				"allowAgents":      s.AllowAgents,
 			},
-			"recentEvents": u.audit.Recent(120),
-			"runtimeLogs":  core.RecentRuntimeLogs(200),
+			"geminiAutoReconnect":   s.GeminiAutoReconnect,
+			"geminiCheckpointRelay": s.GeminiCheckpointRelay,
+			"recentEvents":          u.audit.Recent(120),
+			"runtimeLogs":           core.RecentRuntimeLogs(200),
 		}, nil)
 
 	case r.Method == http.MethodPost && p == "/api/ui/admin/config":
 		var body struct {
-			Permissions       map[string]bool `json:"permissions"`
-			AllowedRoots      *[]string       `json:"allowedRoots"`
-			CreateMissingDirs bool            `json:"createMissingDirs"`
-			ServerName        *string         `json:"serverName"`
-			ControlPin        *string         `json:"controlPin"`
-			SecretKey         *string         `json:"secretKey"`
-			IconPreset        *string         `json:"iconPreset"`
-			Port              *int            `json:"port"`
-			AutoOpenBrowser   *bool           `json:"autoOpenBrowser"`
-			HideWindow        *bool           `json:"hideWindow"`
-			HideTaskWindows   *bool           `json:"hideTaskWindows"`
-			DebugMode         *bool           `json:"debugMode"`
-			UILanguage        *string         `json:"uiLanguage"`
-			LocalHTTPS        *bool           `json:"localHttps"`
-			LocalTLSCert      *string         `json:"localTlsCert"`
-			LocalTLSKey       *string         `json:"localTlsKey"`
-			LocalTLSHosts     *string         `json:"localTlsHosts"`
+			Permissions           map[string]bool `json:"permissions"`
+			AllowedRoots          *[]string       `json:"allowedRoots"`
+			CreateMissingDirs     bool            `json:"createMissingDirs"`
+			ServerName            *string         `json:"serverName"`
+			ControlPin            *string         `json:"controlPin"`
+			SecretKey             *string         `json:"secretKey"`
+			IconPreset            *string         `json:"iconPreset"`
+			Port                  *int            `json:"port"`
+			AutoOpenBrowser       *bool           `json:"autoOpenBrowser"`
+			HideWindow            *bool           `json:"hideWindow"`
+			HideTaskWindows       *bool           `json:"hideTaskWindows"`
+			DebugMode             *bool           `json:"debugMode"`
+			UILanguage            *string         `json:"uiLanguage"`
+			LocalHTTPS            *bool           `json:"localHttps"`
+			LocalTLSCert          *string         `json:"localTlsCert"`
+			LocalTLSKey           *string         `json:"localTlsKey"`
+			LocalTLSHosts         *string         `json:"localTlsHosts"`
+			GeminiAutoReconnect   *bool           `json:"geminiAutoReconnect"`
+			GeminiCheckpointRelay *bool           `json:"geminiCheckpointRelay"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
@@ -594,7 +598,20 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 				}
 				st.LocalTLSHosts = hosts
 			}
+			if body.GeminiAutoReconnect != nil {
+				st.GeminiAutoReconnect = *body.GeminiAutoReconnect
+			}
+			if body.GeminiCheckpointRelay != nil {
+				st.GeminiCheckpointRelay = *body.GeminiCheckpointRelay
+			}
 		})
+		if body.GeminiAutoReconnect != nil || body.GeminiCheckpointRelay != nil {
+			_, skills, sources := core.DiscoverSkillsDetailed(u.config.State())
+			u.slowMu.Lock()
+			u.slowCache.skills = skills
+			u.slowCache.skillSources = sources
+			u.slowMu.Unlock()
+		}
 		if body.UILanguage != nil {
 			i18n.SetDefault(nextLang)
 			cookieVal := nextLang
@@ -884,7 +901,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		_, skills, _ := core.DiscoverSkillsDetailed(s)
 		for _, sk := range skills {
 			if strings.ToLower(sk.Name) == target {
-				raw, err := core.ReadSkillContent(sk)
+				raw, err := core.ReadSkillContentForState(s, sk)
 				if err != nil {
 					core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
 					return

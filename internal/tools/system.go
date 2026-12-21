@@ -988,7 +988,7 @@ func buildSystemTools(
 					}
 					for _, sk := range skills {
 						if strings.ToLower(sk.Name) == target {
-							raw, err := core.ReadSkillContent(sk)
+							raw, err := core.ReadSkillContentForState(s, sk)
 							if err != nil {
 								return core.ErrorResult(err)
 							}

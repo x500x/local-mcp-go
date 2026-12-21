@@ -149,6 +149,12 @@ func (r *Registry) GetInstructions() string {
 	return core.BuildServerInstructions(r.config)
 }
 
+// GeminiContinuityEnabled reports whether either Gemini auto-reconnect or checkpoint-relay is enabled.
+func (r *Registry) GeminiContinuityEnabled() bool {
+	s := r.config.State()
+	return s.GeminiAutoReconnect || s.GeminiCheckpointRelay
+}
+
 func isToolVisible(name, platform string, allowAgents bool) bool {
 	if !allowAgents {
 		if _, ok := agentTools[name]; ok {
