@@ -1,7 +1,7 @@
 package tools
 
 import (
-	"bufio"
+
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -239,13 +239,18 @@ func buildFilesystemTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 		},
 		{
 			Name:        "read_file",
-			Description: "Read file by 1-based startLine/endLine (or offset/limit) or raw byteOffset/maxBytes.",
+			Description: "Read one file (path) or 1-20 files (paths) by 1-based startLine/endLine or byteOffset/maxBytes.",
 			ReadOnly:    true,
 			InputSchema: map[string]any{
-				"type":     "object",
-				"required": []string{"path"},
+				"type": "object",
 				"properties": map[string]any{
-					"path":            map[string]any{"type": "string", "minLength": 1},
+					"path": map[string]any{"type": "string", "minLength": 1},
+					"paths": map[string]any{
+						"type":     "array",
+						"minItems": 1,
+						"maxItems": 20,
+						"items":    map[string]any{"type": "string", "minLength": 1, "maxLength": 4096},
+					},
 					"startLine":       map[string]any{"type": "integer", "minimum": 1},
 					"endLine":         map[string]any{"type": "integer", "minimum": 1},
 					"offset":          map[string]any{"type": "integer", "minimum": 0},
@@ -259,136 +264,24 @@ func buildFilesystemTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 			},
 			Handler: func(args map[string]any, _ core.AuthContext) core.ToolResult {
 				rawPath := strings.TrimSpace(strArg(args, "path"))
+				rawPaths, hasPathsField := args["paths"]
+				if rawPath != "" && hasPathsField && rawPaths != nil {
+					return core.ErrorResult(fmt.Errorf("path and paths are mutually exclusive"))
+				}
+				if hasPathsField && rawPaths != nil {
+					arr, ok := rawPaths.([]any)
+					if !ok || len(arr) == 0 {
+						return core.ErrorResult(fmt.Errorf("paths must be a non-empty array of 1-20 file paths"))
+					}
+					if len(arr) > maxBatchReadPaths {
+						return core.ErrorResult(fmt.Errorf("paths supports at most %d items (got %d)", maxBatchReadPaths, len(arr)))
+					}
+					return handleBatchReadFiles(cfg, args, arr)
+				}
 				if rawPath == "" {
-					return core.ErrorResult(fmt.Errorf("path is required"))
+					return core.ErrorResult(fmt.Errorf("path or paths is required"))
 				}
-				p, err := cfg.ResolveAllowedPath(rawPath, true, "read")
-				if err != nil {
-					return core.ErrorResult(err)
-				}
-				enc := strArg(args, "encoding")
-				if enc == "" {
-					enc = "utf8"
-				}
-				byteOffset := intArg(args, "byteOffset", -1)
-				maxBytes := intArg(args, "maxBytes", 0)
-				if enc == "base64" || byteOffset >= 0 || maxBytes > 0 {
-					if byteOffset < 0 {
-						byteOffset = 0
-					}
-					if maxBytes <= 0 {
-						maxBytes = cfg.State().MaxReadBytes
-					}
-					f, err := os.Open(p)
-					if err != nil {
-						return core.ErrorResult(err)
-					}
-					defer f.Close()
-					st, err := f.Stat()
-					if err != nil {
-						return core.ErrorResult(err)
-					}
-					if st.IsDir() {
-						return core.ErrorResult(fmt.Errorf("cannot read directory as file: %s", p))
-					}
-					if byteOffset > 0 {
-						_, _ = f.Seek(int64(byteOffset), io.SeekStart)
-					}
-					buf := make([]byte, maxBytes)
-					n, err := f.Read(buf)
-					if err != nil && err != io.EOF {
-						return core.ErrorResult(err)
-					}
-					chunk := buf[:n]
-					content := string(chunk)
-					if enc == "base64" {
-						content = base64.StdEncoding.EncodeToString(chunk)
-					}
-					return core.JSONResult(map[string]any{
-						"path":       p,
-						"encoding":   enc,
-						"byteOffset": byteOffset,
-						"bytesRead":  n,
-						"totalBytes": st.Size(),
-						"eof":        int64(byteOffset+n) >= st.Size(),
-						"content":    content,
-					})
-				}
-
-				f, err := os.Open(p)
-				if err != nil {
-					return core.ErrorResult(err)
-				}
-				defer f.Close()
-				st, err := f.Stat()
-				if err != nil {
-					return core.ErrorResult(err)
-				}
-				if st.IsDir() {
-					return core.ErrorResult(fmt.Errorf("cannot read directory as file: %s", p))
-				}
-				startLine := intArg(args, "startLine", 0)
-				endLine := intArg(args, "endLine", 0)
-				if startLine == 0 {
-					off := intArg(args, "offset", 0)
-					startLine = off + 1
-				}
-				if startLine < 1 {
-					startLine = 1
-				}
-				maxLines := intArg(args, "limit", intArg(args, "maxLines", 500))
-				if endLine <= 0 {
-					endLine = startLine + maxLines - 1
-				}
-				withNums := boolArg(args, "withLineNumbers", false)
-				if st.Size() == 0 {
-					if startLine > 1 {
-						return core.TextResult("")
-					}
-					if withNums {
-						return core.TextResult("1: ")
-					}
-					return core.TextResult("")
-				}
-				if endLine < startLine {
-					return core.TextResult("")
-				}
-
-				br := bufio.NewReaderSize(f, 8*1024)
-				outLines := make([]string, 0, min(endLine-startLine+1, 512))
-				endedWithNewline := false
-				for lineNo := 1; lineNo <= endLine; lineNo++ {
-					part, rerr := br.ReadString('\n')
-					if len(part) == 0 && rerr == io.EOF {
-						if endedWithNewline {
-							if lineNo >= startLine {
-								if withNums {
-									outLines = append(outLines, fmt.Sprintf("%d: ", lineNo))
-								} else {
-									outLines = append(outLines, "")
-								}
-							}
-						}
-						break
-					}
-					if strings.HasSuffix(part, "\n") {
-						endedWithNewline = true
-						part = strings.TrimSuffix(strings.TrimSuffix(part, "\n"), "\r")
-					} else {
-						endedWithNewline = false
-					}
-					if lineNo >= startLine {
-						if withNums {
-							outLines = append(outLines, fmt.Sprintf("%d: %s", lineNo, part))
-						} else {
-							outLines = append(outLines, part)
-						}
-					}
-					if rerr != nil {
-						break
-					}
-				}
-				return core.TextResult(strings.Join(outLines, "\n"))
+				return handleSingleReadFile(cfg, args, rawPath)
 			},
 		},
 		{

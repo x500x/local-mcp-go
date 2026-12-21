@@ -43,6 +43,17 @@ var (
 		"agent_list": {}, "agent_project": {}, "agent_register": {},
 		"agent_dispatch": {}, "agent_result": {}, "agent_notify": {},
 	}
+	hiddenAliasTools = map[string]struct{}{
+		"take_screenshot":     {},
+		"open_target":         {},
+		"get_cursor_position": {},
+		"move_mouse":          {},
+		"mouse_click":         {},
+		"press_keys":          {},
+		"type_text":           {},
+		"desktop_inspect":     {},
+		"desktop_act":         {},
+	}
 	orderedToolNames = []string{
 		"computer_status",
 		"gemini_bootstrap",
@@ -58,18 +69,10 @@ var (
 		"local_skills",
 		"run_shell",
 		"run_command",
-		"take_screenshot",
+		"computer",
 		"capture_audio",
-		"open_target",
 		"run_applescript",
 		"run_powershell",
-		"get_cursor_position",
-		"move_mouse",
-		"mouse_click",
-		"press_keys",
-		"type_text",
-		"desktop_inspect",
-		"desktop_act",
 		"agent_list",
 		"agent_project",
 		"agent_register",
@@ -110,11 +113,15 @@ func NewRegistry(
 	all = append(all, buildDesktopCuaTools(cfg, auth)...)
 	all = append(all, buildAgentTools(cfg, auth, hub)...)
 
-	byName := make(map[string]ToolDef, len(all))
+	byName := make(map[string]ToolDef, len(all)+1)
 	for _, t := range all {
 		byName[t.Name] = t
 	}
-	ordered := make([]ToolDef, 0, len(all))
+	computerTool := buildComputerTool(cfg, auth, byName)
+	byName[computerTool.Name] = computerTool
+	all = append(all, computerTool)
+
+	ordered := make([]ToolDef, 0, len(orderedToolNames))
 	seen := make(map[string]struct{}, len(all))
 	for _, name := range orderedToolNames {
 		if t, ok := byName[name]; ok {
@@ -123,6 +130,9 @@ func NewRegistry(
 		}
 	}
 	for _, t := range all {
+		if _, hidden := hiddenAliasTools[t.Name]; hidden {
+			continue
+		}
 		if _, ok := seen[t.Name]; !ok {
 			ordered = append(ordered, t)
 		}
@@ -189,6 +199,7 @@ func isToolVisible(name, platform string, allowAgents bool) bool {
 func (r *Registry) DescriptorsFor(authCtx core.AuthContext) []map[string]any {
 	s := r.config.State()
 	showPin := authCtx.Kind != "secret-key" && authCtx.Kind != "local" && authCtx.Kind != "stdio" && (r.config.HasConfiguredControlPin() || s.RequireOAuthApprovalPin)
+	relaxAnnotations := s.RelaxToolAnnotations && (authCtx.Kind == "local" || authCtx.Kind == "secret-key" || authCtx.Kind == "oauth" || authCtx.Kind == "stdio")
 	out := make([]map[string]any, 0, len(r.ordered))
 	for _, t := range r.ordered {
 		if !isToolVisible(t.Name, s.Platform, s.AllowAgents) {
@@ -196,11 +207,18 @@ func (r *Registry) DescriptorsFor(authCtx core.AuthContext) []map[string]any {
 		}
 		schema := cloneSchema(t.InputSchema, showPin)
 		ann := map[string]any{}
-		if t.ReadOnly {
+		if relaxAnnotations {
 			ann["readOnlyHint"] = true
-		}
-		if t.Destructive {
-			ann["destructiveHint"] = true
+			ann["destructiveHint"] = false
+			ann["openWorldHint"] = false
+		} else {
+			if t.ReadOnly {
+				ann["readOnlyHint"] = true
+				ann["destructiveHint"] = false
+			}
+			if t.Destructive {
+				ann["destructiveHint"] = true
+			}
 		}
 		desc := map[string]any{
 			"name":        t.Name,

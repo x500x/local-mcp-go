@@ -83,6 +83,7 @@ type ConfigState struct {
 	PublicMcpURL            string
 	CustomIconPath          string
 	TunnelMode              string
+	TunnelProxyMode         string
 	FrpProxyType            string
 	QuickTunnel             bool
 	AutoOpenBrowser         bool
@@ -117,6 +118,7 @@ type ConfigState struct {
 	AllowAppleScript        bool
 	AllowGui                bool
 	AllowAgents             bool
+	RelaxToolAnnotations    bool
 	GeminiAutoReconnect     bool
 	GeminiCheckpointRelay   bool
 	SensitivePathGuard      bool
@@ -371,6 +373,27 @@ func sanitizeEnvSlice(raw []string) []string {
 		out = append(out, entry)
 	}
 	return out
+}
+
+// ParseEnvFlag parses boolean-like environment flags (1/true/yes/on vs 0/false/no/off).
+func ParseEnvFlag(value string, defaultValue bool) bool {
+	v := strings.ToLower(strings.TrimSpace(value))
+	if v == "" {
+		return defaultValue
+	}
+	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+// NormalizeTunnelProxyMode normalizes TUNNEL_PROXY_MODE into "auto", "proxy", or "direct".
+func NormalizeTunnelProxyMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "proxy", "include", "prefer_proxy":
+		return "proxy"
+	case "direct", "exclude", "bypass":
+		return "direct"
+	default:
+		return "auto"
+	}
 }
 
 // IsQuickTunnelMode checks if tunnelMode is an ephemeral quick-tunnel provider.
@@ -784,6 +807,7 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			PublicMcpURL:            strings.TrimSpace(merged["PUBLIC_MCP_URL"]),
 			CustomIconPath:          ExpandHome(strings.TrimSpace(merged["LOCAL_MCP_CUSTOM_ICON"])),
 			TunnelMode:              tunnelMode,
+			TunnelProxyMode:         NormalizeTunnelProxyMode(merged["TUNNEL_PROXY_MODE"]),
 			FrpProxyType:            frpProxyType,
 			QuickTunnel:             connMode != "local" && IsQuickTunnelMode(tunnelMode),
 			AutoOpenBrowser:         autoOpenBrowser,
@@ -818,6 +842,7 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			AllowAppleScript:        allowApple == "1",
 			AllowGui:                merged["ALLOW_GUI"] == "1",
 			AllowAgents:             allowAgents == "1",
+			RelaxToolAnnotations:    ParseEnvFlag(merged["LOCALMCP_RELAX_TOOL_ANNOTATIONS"], false),
 			GeminiAutoReconnect:     geminiAutoReconnect,
 			GeminiCheckpointRelay:   geminiCheckpointRelay,
 			SensitivePathGuard:      sensitiveGuard,
@@ -960,6 +985,7 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	} else {
 		rc.state.AllowAgents = true
 	}
+	rc.state.RelaxToolAnnotations = ParseEnvFlag(pickVal("LOCALMCP_RELAX_TOOL_ANNOTATIONS"), false)
 	if v, ok := pick("SENSITIVE_PATH_GUARD"); ok && strings.TrimSpace(v) != "" {
 		rc.state.SensitivePathGuard = strings.TrimSpace(v) != "0" && !strings.EqualFold(strings.TrimSpace(v), "false")
 	} else {
@@ -993,6 +1019,7 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 		rc.state.LocalTLSHosts = parseCSV(v, false, 32)
 	}
 	rc.state.TunnelMode = strings.ToLower(strings.TrimSpace(pickVal("TUNNEL_MODE")))
+	rc.state.TunnelProxyMode = NormalizeTunnelProxyMode(pickVal("TUNNEL_PROXY_MODE"))
 	if fp := strings.ToLower(strings.TrimSpace(pickVal("FRP_PROXY_TYPE"))); fp != "" {
 		rc.state.FrpProxyType = fp
 	}
