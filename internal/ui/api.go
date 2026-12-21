@@ -336,6 +336,29 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && p == "/api/ui/session-check":
 		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "authenticated": true, "deviceId": s.DeviceID}, nil)
 
+	case r.Method == http.MethodGet && p == "/api/ui/oauth/grants":
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"grants": u.auth.ListOAuthGrants(),
+		}, nil)
+
+	case r.Method == http.MethodPost && p == "/api/ui/oauth/grants/revoke":
+		var body struct {
+			GrantID  string `json:"grantId"`
+			ClientID string `json:"clientId"`
+			All      bool   `json:"all"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid JSON body"}, nil)
+			return
+		}
+		if !body.All && strings.TrimSpace(body.GrantID) == "" && strings.TrimSpace(body.ClientID) == "" {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "grantId, clientId, or all=true is required"}, nil)
+			return
+		}
+		revoked := u.auth.RevokeOAuthGrants(strings.TrimSpace(body.GrantID), strings.TrimSpace(body.ClientID), body.All)
+		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": revoked}, nil)
+
 	// Browser Management Console (/admin) APIs
 	case r.Method == http.MethodGet && p == "/api/ui/admin/presence":
 		flusher, ok := w.(http.Flusher)

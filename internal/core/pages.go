@@ -339,19 +339,73 @@ f.addEventListener('submit', async (e) => {
 	)
 }
 
-// RenderOAuthAuthorizePage renders the OAuth 2.1 consent page.
+// RenderOAuthAuthorizePage renders the OAuth 2.1 consent page (legacy signature).
 func RenderOAuthAuthorizePage(serverName, clientID, redirectURI, state, codeChallenge, codeChallengeMethod, errMsg, lang string) string {
+	return RenderOAuthAuthorizePageWithSession(serverName, clientID, redirectURI, state, codeChallenge, codeChallengeMethod, OAuthScopeRead, "", false, errMsg, lang)
+}
+
+// RenderOAuthAuthorizePageWithSession renders the OAuth 2.1 consent page with optional
+// logged-in owner session one-click approve/deny and CSRF token support.
+func RenderOAuthAuthorizePageWithSession(serverName, clientID, redirectURI, state, codeChallenge, codeChallengeMethod, scope, csrfToken string, loggedIn bool, errMsg, lang string) string {
 	t := func(key string, args ...any) string { return i18n.TLang(lang, key, args...) }
 	escServer := html.EscapeString(serverName)
 	errBlock := ""
 	if errMsg != "" {
 		errBlock = fmt.Sprintf(`<div class="alert" style="margin:0 0 16px">%s</div>`, html.EscapeString(errMsg))
 	}
+	referrerMeta := ""
+	formBody := ""
+	if loggedIn && csrfToken != "" {
+		referrerMeta = `<meta name="referrer" content="same-origin"/>`
+		formBody = fmt.Sprintf(`
+        <input type="hidden" name="csrf_token" value="%s"/>
+        <div class="btn-row">
+          <button class="btn secondary" type="submit" name="approve" value="0" style="flex:1">%s</button>
+          <button id="oauthSubmit" class="btn" type="submit" name="approve" value="1" style="flex:2">%s</button>
+        </div>`,
+			html.EscapeString(csrfToken),
+			html.EscapeString(t("page.oauth.cancel")),
+			html.EscapeString(t("page.oauth.approve")),
+		)
+	} else {
+		formBody = fmt.Sprintf(`
+        <div class="field">
+          <label for="sk">Secret Key</label>
+          <div class="input-wrap">
+            <input id="sk" class="has-btn" type="password" name="secret_key" placeholder="%s" required autofocus/>
+            <button type="button" class="eye" id="toggleSk" aria-label="%s" aria-pressed="false">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="pin">Control PIN <span style="font-weight:400;color:var(--text-3)">%s</span></label>
+          <div class="input-wrap">
+            <input id="pin" class="has-btn" type="password" name="control_pin" placeholder="%s"/>
+            <button type="button" class="eye" id="togglePin" aria-label="%s" aria-pressed="false">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="btn-row">
+          <a class="btn secondary" href="../" style="flex:1">%s</a>
+          <button id="oauthSubmit" class="btn" type="submit" style="flex:2">%s</button>
+        </div>`,
+			html.EscapeString(t("page.oauth.secret_placeholder")),
+			html.EscapeString(t("page.oauth.toggle_secret")),
+			html.EscapeString(t("page.oauth.pin_optional_hint")),
+			html.EscapeString(t("page.oauth.pin_placeholder")),
+			html.EscapeString(t("page.oauth.toggle_pin")),
+			html.EscapeString(t("page.oauth.cancel")),
+			html.EscapeString(t("page.oauth.approve")),
+		)
+	}
 	return fmt.Sprintf(`<!doctype html>
 <html lang="%s">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
+%s
 <title>%s</title>
 <link rel="icon" type="image/png" href="/favicon.png" />
 %s
@@ -374,6 +428,7 @@ func RenderOAuthAuthorizePage(serverName, clientID, redirectURI, state, codeChal
         <div class="meta-row"><span class="meta-k">%s</span><span class="meta-v" title="%s">%s</span></div>
         <div class="meta-row"><span class="meta-k">%s</span><span class="meta-v" title="%s">%s</span></div>
         <div class="meta-row"><span class="meta-k">%s</span><span class="meta-v">%s</span></div>
+        <div class="meta-row"><span class="meta-k">Scope</span><span class="meta-v">%s</span></div>
       </div>
       %s
       <form id="oauthForm" method="POST" action="">
@@ -382,28 +437,8 @@ func RenderOAuthAuthorizePage(serverName, clientID, redirectURI, state, codeChal
         <input type="hidden" name="state" value="%s"/>
         <input type="hidden" name="code_challenge" value="%s"/>
         <input type="hidden" name="code_challenge_method" value="%s"/>
-        <div class="field">
-          <label for="sk">Secret Key</label>
-          <div class="input-wrap">
-            <input id="sk" class="has-btn" type="password" name="secret_key" placeholder="%s" required autofocus/>
-            <button type="button" class="eye" id="toggleSk" aria-label="%s" aria-pressed="false">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-            </button>
-          </div>
-        </div>
-        <div class="field">
-          <label for="pin">Control PIN <span style="font-weight:400;color:var(--text-3)">%s</span></label>
-          <div class="input-wrap">
-            <input id="pin" class="has-btn" type="password" name="control_pin" placeholder="%s"/>
-            <button type="button" class="eye" id="togglePin" aria-label="%s" aria-pressed="false">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-            </button>
-          </div>
-        </div>
-        <div class="btn-row">
-          <a class="btn secondary" href="../" style="flex:1">%s</a>
-          <button id="oauthSubmit" class="btn" type="submit" style="flex:2">%s</button>
-        </div>
+        <input type="hidden" name="scope" value="%s"/>
+        %s
       </form>
     </div>
   </div>
@@ -411,17 +446,13 @@ func RenderOAuthAuthorizePage(serverName, clientID, redirectURI, state, codeChal
 <script>
 %s
 const MSG_APPROVING = %q;
-bindEyeToggle('toggleSk', 'sk');
-bindEyeToggle('togglePin', 'pin');
-document.getElementById('oauthForm').addEventListener('submit', () => {
-  const b = document.getElementById('oauthSubmit');
-  b.disabled = true;
-  b.innerHTML = '<span class="spin"></span><span>' + MSG_APPROVING + '</span>';
-});
+if (document.getElementById('toggleSk')) bindEyeToggle('toggleSk', 'sk');
+if (document.getElementById('togglePin')) bindEyeToggle('togglePin', 'pin');
 </script>
 </body>
 </html>`,
 		html.EscapeString(i18n.HTMLTag(lang)),
+		referrerMeta,
 		html.EscapeString(t("page.oauth.title", serverName)),
 		sharedThemeInitScript, sharedAuthCSS, brandLogoSVG, escServer,
 		html.EscapeString(t("page.oauth.subtitle")),
@@ -433,19 +464,15 @@ document.getElementById('oauthForm').addEventListener('submit', () => {
 		html.EscapeString(redirectURI), html.EscapeString(redirectURI),
 		html.EscapeString(t("page.oauth.challenge_method")),
 		html.EscapeString(codeChallengeMethod),
+		html.EscapeString(scope),
 		errBlock,
 		html.EscapeString(clientID),
 		html.EscapeString(redirectURI),
 		html.EscapeString(state),
 		html.EscapeString(codeChallenge),
 		html.EscapeString(codeChallengeMethod),
-		html.EscapeString(t("page.oauth.secret_placeholder")),
-		html.EscapeString(t("page.oauth.toggle_secret")),
-		html.EscapeString(t("page.oauth.pin_optional_hint")),
-		html.EscapeString(t("page.oauth.pin_placeholder")),
-		html.EscapeString(t("page.oauth.toggle_pin")),
-		html.EscapeString(t("page.oauth.cancel")),
-		html.EscapeString(t("page.oauth.approve")),
+		html.EscapeString(scope),
+		formBody,
 		eyeToggleScript,
 		t("page.oauth.approving"),
 	)

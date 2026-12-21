@@ -1262,7 +1262,7 @@ func TestStatelessOAuthTokenSurvivesRestartAndInvalidatesOnSecretRotation(t *tes
 	var tokResp struct {
 		AccessToken string `json:"access_token"`
 	}
-	if err := json.Unmarshal(tokRec.Body.Bytes(), &tokResp); err != nil || !strings.HasPrefix(tokResp.AccessToken, "lmcp_tok_v1.") {
+	if err := json.Unmarshal(tokRec.Body.Bytes(), &tokResp); err != nil || !strings.HasPrefix(tokResp.AccessToken, "lmcp_tok_v2.") {
 		t.Fatalf("unexpected token response: %s", tokRec.Body.String())
 	}
 

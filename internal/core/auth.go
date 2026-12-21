@@ -41,6 +41,8 @@ type AuthContext struct {
 	Token     string `json:"-"`
 	SessionID string `json:"sessionId,omitempty"`
 	CallerID  string `json:"callerId,omitempty"`
+	Scope     string `json:"scope,omitempty"`
+	GrantID   string `json:"grantId,omitempty"`
 }
 
 // MCPSession tracks an active MCP session ID for SSE notifications.
@@ -61,15 +63,20 @@ type oauthClient struct {
 type oauthCode struct {
 	Code                string
 	ClientID            string
+	ClientName          string
 	RedirectURI         string
 	CodeChallenge       string
 	CodeChallengeMethod string
+	Scope               string
+	GrantID             string
 	ExpiresAt           time.Time
 }
 
 type oauthToken struct {
 	AccessToken string
 	ClientID    string
+	Scope       string
+	GrantID     string
 	ExpiresAt   time.Time
 }
 
@@ -92,6 +99,8 @@ type AuthService struct {
 	regTimestamps []time.Time
 	codes         map[string]oauthCode
 	tokens        map[string]oauthToken
+	grants        map[string]OAuthGrant
+	grantsFP      string
 	revokedBefore time.Time
 	mcpSessions   map[string]MCPSession
 	wsTickets     map[string]wsTicket
@@ -105,16 +114,22 @@ func NewAuthService(config *RuntimeConfig) *AuthService {
 		clients:     make(map[string]oauthClient),
 		codes:       make(map[string]oauthCode),
 		tokens:      make(map[string]oauthToken),
+		grants:      make(map[string]OAuthGrant),
 		mcpSessions: make(map[string]MCPSession),
 		wsTickets:   make(map[string]wsTicket),
 		failByIP:    make(map[string]*ipFailState),
 	}
+	a.mu.Lock()
+	a.loadGrantsLocked()
+	a.mu.Unlock()
 	config.OnSecretRotated(func(_ SecretRotationEvent) {
 		a.mu.Lock()
 		a.failByIP = make(map[string]*ipFailState)
 		a.tokens = make(map[string]oauthToken)
+		a.grants = make(map[string]OAuthGrant)
 		a.revokedBefore = time.Now()
 		a.wsTickets = make(map[string]wsTicket)
+		a.saveGrantsLocked()
 		a.mu.Unlock()
 	})
 	return a
@@ -449,11 +464,11 @@ func (a *AuthService) AuthenticateRequest(r *http.Request) AuthContext {
 		a.mu.RLock()
 		tok, ok := a.tokens[bearer]
 		a.mu.RUnlock()
-		if ok && time.Now().Before(tok.ExpiresAt) {
-			return AuthContext{Kind: "oauth", Token: bearer, CallerID: tok.ClientID}
+		if ok && time.Now().Before(tok.ExpiresAt) && !a.IsOAuthGrantRevoked(tok.GrantID) {
+			return AuthContext{Kind: "oauth", Token: bearer, CallerID: tok.ClientID, Scope: tok.Scope, GrantID: tok.GrantID}
 		}
-		if tok, ok := a.verifyStatelessOAuthToken(bearer); ok {
-			return AuthContext{Kind: "oauth", Token: bearer, CallerID: tok.ClientID}
+		if tok, ok := a.verifyStatelessOAuthToken(bearer); ok && !a.IsOAuthGrantRevoked(tok.GrantID) {
+			return AuthContext{Kind: "oauth", Token: bearer, CallerID: tok.ClientID, Scope: tok.Scope, GrantID: tok.GrantID}
 		}
 	}
 	if ok, _ := a.VerifyUISessionCookie(r); ok {
@@ -781,12 +796,22 @@ func (a *AuthService) HandleRegister(w http.ResponseWriter, r *http.Request) {
 
 // HandleAuthorize implements GET/POST /oauth/authorize.
 func (a *AuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "DENY")
+
 	q := r.URL.Query()
 	clientID := q.Get("client_id")
 	redirectURI := q.Get("redirect_uri")
 	state := q.Get("state")
 	codeChallenge := q.Get("code_challenge")
 	codeChallengeMethod := q.Get("code_challenge_method")
+	scope := NormalizeOAuthScope(q.Get("scope"))
+
+	loggedIn, _ := a.VerifyUISessionCookie(r)
+	cookieVal := ""
+	if loggedIn {
+		cookieVal = a.uiCookieRawValue(r)
+	}
 
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
@@ -805,32 +830,59 @@ func (a *AuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		if v := r.FormValue("code_challenge_method"); v != "" {
 			codeChallengeMethod = v
 		}
+		if v := r.FormValue("scope"); v != "" {
+			scope = NormalizeOAuthScope(v)
+		}
+
 		secret := r.FormValue("secret_key")
 		pin := r.FormValue("control_pin")
-		ip := a.ClientIP(r)
-		if ok, retry := a.CheckLoginRateLimit(ip); !ok {
-			SendJSON(w, http.StatusTooManyRequests, map[string]any{"error": fmt.Sprintf("Too many attempts, retry in %ds", retry)}, nil)
-			return
+		approve := strings.TrimSpace(r.FormValue("approve"))
+		usedSessionAuth := false
+
+		if loggedIn && strings.TrimSpace(secret) == "" {
+			if !a.isStrictSameOriginOAuthPost(r) {
+				SendJSON(w, http.StatusForbidden, map[string]any{"error": "access_denied", "error_description": "Cross-origin OAuth consent rejected."}, nil)
+				return
+			}
+			if !a.verifyOAuthCSRF(r.FormValue("csrf_token"), cookieVal, clientID, redirectURI, state, codeChallenge, scope) {
+				SendJSON(w, http.StatusForbidden, map[string]any{"error": "invalid_request", "error_description": "Invalid or missing CSRF token."}, nil)
+				return
+			}
+			usedSessionAuth = true
+		} else {
+			ip := a.ClientIP(r)
+			if ok, retry := a.CheckLoginRateLimit(ip); !ok {
+				SendJSON(w, http.StatusTooManyRequests, map[string]any{"error": fmt.Sprintf("Too many attempts, retry in %ds", retry)}, nil)
+				return
+			}
+			if !a.ValidateSecretKeyString(secret) {
+				a.RecordLoginResult(ip, false)
+				st := a.config.State()
+				lang := i18n.ResolveRequest(st.UILanguage, r)
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusUnauthorized)
+				csrfTok := ""
+				if loggedIn {
+					csrfTok = a.signOAuthCSRF(cookieVal, clientID, redirectURI, state, codeChallenge, scope)
+				}
+				_, _ = w.Write([]byte(RenderOAuthAuthorizePageWithSession(st.ServerName, clientID, redirectURI, state, codeChallenge, codeChallengeMethod, scope, csrfTok, loggedIn, i18n.TLang(lang, "page.oauth.err_invalid_secret"), lang)))
+				return
+			}
+			if a.config.State().RequireOAuthApprovalPin && a.config.HasConfiguredControlPin() && !constantTimeEquals(pin, a.config.State().ControlPin) {
+				a.RecordLoginResult(ip, false)
+				st := a.config.State()
+				lang := i18n.ResolveRequest(st.UILanguage, r)
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusUnauthorized)
+				csrfTok := ""
+				if loggedIn {
+					csrfTok = a.signOAuthCSRF(cookieVal, clientID, redirectURI, state, codeChallenge, scope)
+				}
+				_, _ = w.Write([]byte(RenderOAuthAuthorizePageWithSession(st.ServerName, clientID, redirectURI, state, codeChallenge, codeChallengeMethod, scope, csrfTok, loggedIn, i18n.TLang(lang, "page.oauth.err_invalid_pin"), lang)))
+				return
+			}
+			a.RecordLoginResult(ip, true)
 		}
-		if !a.ValidateSecretKeyString(secret) {
-			a.RecordLoginResult(ip, false)
-			st := a.config.State()
-			lang := i18n.ResolveRequest(st.UILanguage, r)
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(RenderOAuthAuthorizePage(st.ServerName, clientID, redirectURI, state, codeChallenge, codeChallengeMethod, i18n.TLang(lang, "page.oauth.err_invalid_secret"), lang)))
-			return
-		}
-		if a.config.State().RequireOAuthApprovalPin && a.config.HasConfiguredControlPin() && !constantTimeEquals(pin, a.config.State().ControlPin) {
-			a.RecordLoginResult(ip, false)
-			st := a.config.State()
-			lang := i18n.ResolveRequest(st.UILanguage, r)
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(RenderOAuthAuthorizePage(st.ServerName, clientID, redirectURI, state, codeChallenge, codeChallengeMethod, i18n.TLang(lang, "page.oauth.err_invalid_pin"), lang)))
-			return
-		}
-		a.RecordLoginResult(ip, true)
 
 		redir, err := url.Parse(strings.TrimSpace(redirectURI))
 		scheme := ""
@@ -841,6 +893,7 @@ func (a *AuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 			SendJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_redirect_uri"}, nil)
 			return
 		}
+		clientName := ""
 		if clientID != "" {
 			nowCheck := time.Now().UTC()
 			a.mu.Lock()
@@ -848,6 +901,7 @@ func (a *AuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 			regClient, registered := a.clients[clientID]
 			a.mu.Unlock()
 			if registered {
+				clientName = regClient.ClientName
 				matchedURI := false
 				for _, allowedURI := range regClient.RedirectURIs {
 					if allowedURI == redirectURI {
@@ -862,7 +916,19 @@ func (a *AuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if usedSessionAuth && approve == "0" {
+			rq := redir.Query()
+			rq.Set("error", "access_denied")
+			if state != "" {
+				rq.Set("state", state)
+			}
+			redir.RawQuery = rq.Encode()
+			http.Redirect(w, r, redir.String(), http.StatusFound)
+			return
+		}
+
 		code := randomBase64URL(24)
+		grantID := "grt_" + randomHex(12)
 		now := time.Now()
 		a.mu.Lock()
 		if clientID != "" {
@@ -880,9 +946,12 @@ func (a *AuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		a.codes[code] = oauthCode{
 			Code:                code,
 			ClientID:            clientID,
+			ClientName:          clientName,
 			RedirectURI:         redirectURI,
 			CodeChallenge:       codeChallenge,
 			CodeChallengeMethod: codeChallengeMethod,
+			Scope:               scope,
+			GrantID:             grantID,
 			ExpiresAt:           now.Add(5 * time.Minute),
 		}
 		a.mu.Unlock()
@@ -899,9 +968,13 @@ func (a *AuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	st := a.config.State()
 	lang := i18n.ResolveRequest(st.UILanguage, r)
+	csrfTok := ""
+	if loggedIn {
+		csrfTok = a.signOAuthCSRF(cookieVal, clientID, redirectURI, state, codeChallenge, scope)
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(RenderOAuthAuthorizePage(st.ServerName, clientID, redirectURI, state, codeChallenge, codeChallengeMethod, "", lang)))
+	_, _ = w.Write([]byte(RenderOAuthAuthorizePageWithSession(st.ServerName, clientID, redirectURI, state, codeChallenge, codeChallengeMethod, scope, csrfTok, loggedIn, "", lang)))
 }
 
 // HandleToken implements POST /oauth/token (authorization_code + PKCE S256).
@@ -953,31 +1026,48 @@ func (a *AuthService) HandleToken(w http.ResponseWriter, r *http.Request) {
 	if ttl <= 0 {
 		ttl = 30 * 24 * time.Hour
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	exp := now.Add(ttl)
-	accessToken := a.signOAuthToken(entry.ClientID, now, exp)
+	grantID := entry.GrantID
+	if grantID == "" {
+		grantID = "grt_" + randomHex(12)
+	}
+	scope := NormalizeOAuthScope(entry.Scope)
+	accessToken := a.signOAuthTokenV2(entry.ClientID, grantID, scope, now, exp)
 	a.mu.Lock()
 	a.tokens[accessToken] = oauthToken{
 		AccessToken: accessToken,
 		ClientID:    entry.ClientID,
+		Scope:       scope,
+		GrantID:     grantID,
 		ExpiresAt:   exp,
 	}
 	a.mu.Unlock()
+	a.recordGrant(OAuthGrant{
+		GrantID:    grantID,
+		ClientID:   entry.ClientID,
+		ClientName: entry.ClientName,
+		Scope:      scope,
+		CreatedAt:  now,
+		ExpiresAt:  exp,
+	})
 
 	SendJSON(w, http.StatusOK, map[string]any{
 		"access_token": accessToken,
 		"token_type":   "Bearer",
 		"expires_in":   int(ttl.Seconds()),
+		"scope":        scope,
 	}, CORSHeaders())
 }
 
-// signOAuthToken mints a stateless HMAC-SHA256 OAuth access token bound to SECRET_KEY
-// so connected remote MCP clients (e.g. Gemini Web) stay authenticated across localmcp
-// restarts while still invalidating immediately whenever SECRET_KEY is rotated.
-func (a *AuthService) signOAuthToken(clientID string, iat, exp time.Time) string {
+// signOAuthTokenV2 mints a stateless HMAC-SHA256 OAuth access token carrying grantId & scope
+// so connected remote MCP clients stay authenticated across restarts while supporting
+// per-grant revocation and immediate invalidation on SECRET_KEY rotation.
+func (a *AuthService) signOAuthTokenV2(clientID, grantID, scope string, iat, exp time.Time) string {
 	s := a.config.State()
 	cidB64 := base64.RawURLEncoding.EncodeToString([]byte(clientID))
-	payload := fmt.Sprintf("v1.%d.%d.%s", iat.Unix(), exp.Unix(), cidB64)
+	scopeB64 := base64.RawURLEncoding.EncodeToString([]byte(scope))
+	payload := fmt.Sprintf("v2.%d.%d.%s.%s.%s", iat.Unix(), exp.Unix(), cidB64, grantID, scopeB64)
 	mac := hmac.New(sha256.New, []byte("lmcp-oauth:"+s.SecretKey))
 	mac.Write([]byte(payload))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
@@ -985,6 +1075,59 @@ func (a *AuthService) signOAuthToken(clientID string, iat, exp time.Time) string
 }
 
 func (a *AuthService) verifyStatelessOAuthToken(token string) (oauthToken, bool) {
+	if strings.HasPrefix(token, "lmcp_tok_v2.") {
+		body := strings.TrimPrefix(token, "lmcp_tok_")
+		parts := strings.Split(body, ".")
+		if len(parts) != 7 || parts[0] != "v2" {
+			return oauthToken{}, false
+		}
+		iatUnix, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			return oauthToken{}, false
+		}
+		expUnix, err := strconv.ParseInt(parts[2], 10, 64)
+		if err != nil {
+			return oauthToken{}, false
+		}
+		now := time.Now()
+		exp := time.Unix(expUnix, 0)
+		if !now.Before(exp) {
+			return oauthToken{}, false
+		}
+		a.mu.RLock()
+		revokedBefore := a.revokedBefore
+		a.mu.RUnlock()
+		if !revokedBefore.IsZero() && !time.Unix(iatUnix, 0).After(revokedBefore) {
+			return oauthToken{}, false
+		}
+		s := a.config.State()
+		payload := strings.Join(parts[:6], ".")
+		mac := hmac.New(sha256.New, []byte("lmcp-oauth:"+s.SecretKey))
+		mac.Write([]byte(payload))
+		expectedSig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+		if !constantTimeEquals(parts[6], expectedSig) {
+			return oauthToken{}, false
+		}
+		cidBytes, err := base64.RawURLEncoding.DecodeString(parts[3])
+		if err != nil {
+			return oauthToken{}, false
+		}
+		scopeBytes, err := base64.RawURLEncoding.DecodeString(parts[5])
+		if err != nil {
+			return oauthToken{}, false
+		}
+		grantID := parts[4]
+		if a.IsOAuthGrantRevoked(grantID) {
+			return oauthToken{}, false
+		}
+		return oauthToken{
+			AccessToken: token,
+			ClientID:    string(cidBytes),
+			GrantID:     grantID,
+			Scope:       NormalizeOAuthScope(string(scopeBytes)),
+			ExpiresAt:   exp,
+		}, true
+	}
 	if !strings.HasPrefix(token, "lmcp_tok_v1.") {
 		return oauthToken{}, false
 	}
@@ -1027,6 +1170,7 @@ func (a *AuthService) verifyStatelessOAuthToken(token string) (oauthToken, bool)
 	return oauthToken{
 		AccessToken: token,
 		ClientID:    string(cidBytes),
+		Scope:       OAuthScopeRead,
 		ExpiresAt:   exp,
 	}, true
 }

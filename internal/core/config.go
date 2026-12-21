@@ -248,7 +248,7 @@ var sensitivePathDirNames = map[string]struct{}{
 var sensitivePathFileNames = map[string]struct{}{
 	".npmrc": {}, ".pypirc": {}, ".netrc": {}, "_netrc": {},
 	".git-credentials": {}, "id_rsa": {}, "id_ed25519": {}, "id_ecdsa": {}, "id_dsa": {},
-	"credentials.json": {}, "master.key": {},
+	"credentials.json": {}, "master.key": {}, "oauth-grants.json": {},
 }
 
 var sensitiveSubpathFragments = []string{
