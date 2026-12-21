@@ -219,8 +219,9 @@ localmcp stop                 # 停止后台运行实例
 localmcp update               # 检查并应用 GitHub Releases 在线自更新
 localmcp mesh install         # 向 28 款 AI 编程工具安装 localmcp-mesh 技能
 localmcp mesh uninstall       # 卸载已安装的 mesh 技能
-localmcp service install      # 注册系统登录开机自启服务
-localmcp service uninstall    # 移除开机自启服务
+localmcp service install             # 注册系统登录开机自启服务
+localmcp service install --pre-login # Windows 开机预登录无头自启（BootTrigger 计划任务）
+localmcp service uninstall           # 移除开机自启服务
 ```
 
 ---
@@ -252,7 +253,7 @@ localmcp service uninstall    # 移除开机自启服务
 - **内置代码诊断**：`code_diagnostics` 一键汇总 `tsc`、ESLint、`ruff` 与 `go vet` 诊断结果。
 
 ### 6. 多引擎会话编排与 28 款 Agent 技能网格
-- **跨引擎会话与项目索引**：自动发现并索引 Claude Code、Codex（JSONL + SQLite）、OpenCode、Gemini、Doubao CLI、Cursor / Grok Build、DSH、ZCode、WorkBuddy、Antigravity、Pi、Accio、Factory、Hermes、OpenClaw 等本地会话与项目，通过 `agent_*` 工具实现多智能体注册、任务派发、结果回收与通知协作。
+- **跨引擎会话与项目索引**：自动发现并索引 Claude Code、Codex（JSONL + SQLite）、OpenCode、Gemini、Doubao CLI、MiMo CLI、Cursor / Grok Build、DSH、ZCode、WorkBuddy、Antigravity、Pi、Accio、Factory、Hermes、OpenClaw 等本地会话与项目，通过 `agent_*` 工具实现多智能体注册、任务派发（含 WSL 跨平台路径归一化、额度/空回复守卫）、结果回收与通知协作。
 - **技能发现与一键 Mesh**：通过 `local_skills` 按需发现与启用跨生态本地 `SKILL.md`；执行 `localmcp mesh install` 可将协同技能一键分发至 28 款主流 AI 编程工具。
 
 ---
@@ -273,16 +274,16 @@ localmcp service uninstall    # 移除开机自启服务
 
 ## 内置 MCP 工具一览
 
-内置 **31 个** MCP 工具，会依据当前操作系统（Windows / macOS / Linux / Android）与权限开关自动裁剪，并可无缝叠加已启用的上游聚合 MCP 工具：
+内置 **24 个**可见 MCP 工具（同时保留 9 个历史桌面/GUI/截屏旧工具名作为隐藏向后兼容别名），会依据当前操作系统（Windows / macOS / Linux / Android）与权限开关自动裁剪，并可无缝叠加已启用的上游聚合 MCP 工具：
 
 <details open>
-<summary><strong>查看全部 31 项内置 MCP 工具</strong></summary>
+<summary><strong>查看全部 24 项内置 MCP 工具</strong></summary>
 
 | 分类 | 工具列表 |
 | :--- | :--- |
-| **文件与检索** | `list_directory`、`read_file`、`write_file`、`edit_file`、`apply_patch`、`transfer_file`、`search_files`、`local_skills` |
-| **系统与命令** | `computer_status`、`localmcp_info`、`code_diagnostics`、`run_shell`、`run_command`、`run_powershell` *(Win)*、`run_applescript` *(macOS)*、`take_screenshot` *(桌面/Android)*、`capture_audio` *(Android)*、`open_target` *(桌面/Android)* |
-| **桌面 / 移动自动化** | `desktop_inspect` *(桌面/Android)*、`desktop_act` *(桌面/Android)*、`get_cursor_position` *(Win)*、`move_mouse` *(Win)*、`mouse_click` *(Win)*、`press_keys` *(Win)*、`type_text` *(Win)* |
+| **文件与检索** | `list_directory`、`read_file` *(支持单文件与 `files[]` 批量读取)*、`write_file`、`edit_file`、`apply_patch`、`transfer_file`、`search_files`、`local_skills` |
+| **系统与命令** | `computer_status`、`gemini_bootstrap`、`localmcp_info`、`code_diagnostics`、`run_shell`、`run_command`、`run_powershell` *(Win)*、`run_applescript` *(macOS)*、`capture_audio` *(Android)* |
+| **桌面 / 移动自动化** | `computer` *(统一整合截屏、无障碍树检查/操控、后台启动与键鼠输入；兼容旧工具名别名)* |
 | **多智能体编排** | `agent_list`、`agent_project`、`agent_register`、`agent_dispatch`、`agent_result`、`agent_notify` |
 
 </details>

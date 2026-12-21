@@ -219,8 +219,9 @@ localmcp stop                 # Stop background running instance
 localmcp update               # Check and apply online self-update from GitHub Releases
 localmcp mesh install         # Install localmcp-mesh skill across 28 AI coding tools
 localmcp mesh uninstall       # Uninstall installed mesh skills
-localmcp service install      # Register OS login autostart service
-localmcp service uninstall    # Remove OS login autostart service
+localmcp service install             # Register OS login autostart service
+localmcp service install --pre-login # Windows pre-login headless boot autostart (BootTrigger task)
+localmcp service uninstall           # Remove OS login autostart service
 ```
 
 ---
@@ -252,7 +253,7 @@ localmcp service uninstall    # Remove OS login autostart service
 - **Built-in code diagnostics**: `code_diagnostics` aggregates `tsc`, ESLint, `ruff`, and `go vet` output in one call.
 
 ### 6. Multi-Engine Session Orchestration & 28-Tool Skill Mesh
-- **Cross-engine session & project discovery**: Automatically indexes local sessions and projects from Claude Code, Codex (JSONL + SQLite), OpenCode, Gemini, Doubao CLI, Cursor / Grok Build, DSH, ZCode, WorkBuddy, Antigravity, Pi, Accio, Factory, Hermes, and OpenClaw via `agent_*` tools.
+- **Cross-engine session & project discovery**: Automatically indexes local sessions and projects from Claude Code, Codex (JSONL + SQLite), OpenCode, Gemini, Doubao CLI, MiMo CLI, Cursor / Grok Build, DSH, ZCode, WorkBuddy, Antigravity, Pi, Accio, Factory, Hermes, and OpenClaw via `agent_*` tools (with WSL path normalization and unified quota/empty-reply guards).
 - **On-demand skills & 1-click Mesh**: Discover and enable cross-ecosystem `SKILL.md` files via `local_skills`, or run `localmcp mesh install` to distribute `localmcp-mesh` across 28 AI coding tools.
 
 ---
@@ -271,18 +272,18 @@ localmcp service uninstall    # Remove OS login autostart service
 
 ---
 
-## Built-in MCP Tools (31 Total)
+## Built-in MCP Tools (24 Visible + 9 Legacy Aliases)
 
 Tools are automatically filtered by OS (Windows / macOS / Linux / Android) and active permission switches, and seamlessly combine with enabled upstream aggregated MCP tools:
 
 <details open>
-<summary><strong>View all 31 built-in MCP tools</strong></summary>
+<summary><strong>View all 24 visible built-in MCP tools</strong></summary>
 
 | Category | Tools |
 | :--- | :--- |
-| **Files & Search** | `list_directory`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `transfer_file`, `search_files`, `local_skills` |
-| **System & Commands** | `computer_status`, `localmcp_info`, `code_diagnostics`, `run_shell`, `run_command`, `run_powershell` *(Win)*, `run_applescript` *(macOS)*, `take_screenshot` *(Desktop/Android)*, `capture_audio` *(Android)*, `open_target` *(Desktop/Android)* |
-| **Desktop / Mobile Automation** | `desktop_inspect` *(Desktop/Android)*, `desktop_act` *(Desktop/Android)*, `get_cursor_position` *(Win)*, `move_mouse` *(Win)*, `mouse_click` *(Win)*, `press_keys` *(Win)*, `type_text` *(Win)* |
+| **Files & Search** | `list_directory`, `read_file` *(single file & `files[]` batch mode)*, `write_file`, `edit_file`, `apply_patch`, `transfer_file`, `search_files`, `local_skills` |
+| **System & Commands** | `computer_status`, `gemini_bootstrap`, `localmcp_info`, `code_diagnostics`, `run_shell`, `run_command`, `run_powershell` *(Win)*, `run_applescript` *(macOS)*, `capture_audio` *(Android)* |
+| **Desktop / Mobile Automation** | `computer` *(unified screenshot, accessibility inspect/act, background open, and mouse/keyboard control; 9 legacy tool names preserved as hidden aliases)* |
 | **Multi-Agent Orchestration** | `agent_list`, `agent_project`, `agent_register`, `agent_dispatch`, `agent_result`, `agent_notify` |
 
 </details>

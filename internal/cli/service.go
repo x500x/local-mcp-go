@@ -82,6 +82,11 @@ func InstallService(workDir string) (string, error) {
 	return core.InstallAutostart(workDir)
 }
 
+// InstallServiceWithOptions registers LocalMCP startup with explicit options (e.g. Windows pre-login headless boot).
+func InstallServiceWithOptions(workDir string, opts core.AutostartOptions) (string, error) {
+	return core.InstallAutostartWithOptions(workDir, opts)
+}
+
 // UninstallService removes the OS autostart registration.
 func UninstallService() (string, error) {
 	return core.UninstallAutostart()

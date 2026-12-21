@@ -1,12 +1,21 @@
 # Upstream Sync Log
 
 - **Upstream Repository**: `ssesweb/local-mcp`
-- **Synced Upstream Version**: `0.3.1-beta.7` (cherry-picked core security, `agent_notify` `session_read`, Codex/DSH/Doubao session & discovery improvements)
-- **Synced Upstream Commit**: `5ce805a` (`2026-12-20T11:59:36Z`)
-- **Synced At**: `2026-12-20`
+- **Synced Upstream Version**: `0.3.1-beta.9+` (cherry-picked unified `computer` tool, batch `read_file`, OAuth owner-session consent & grant revocation, Cloudflare TUN/Fake-IP & `TUNNEL_PROXY_MODE`, MiMo CLI + WSL path normalization + quota/empty-reply guards + Antigravity/Hermes fixes, and Windows pre-login headless autostart)
+- **Synced Upstream Commit**: `4051976` (`2026-12-21T14:10:27Z`)
+- **Synced At**: `2026-12-21`
+
+## Synced Commits (`2026-12-20` `5ce805a` .. `2026-12-21` `4051976`)
+
+| Local Commit | Upstream Ref | Summary |
+| --- | --- | --- |
+| `ec884d8` | `31965fe`, `938a67f`, `54f6c79`, `e1724cf`, `d04aaa3` | Added `read_file` batch mode (`files[]`, bounded total budget, per-file error isolation), unified `computer` tool (`screenshot`/`inspect`/`act`/`open`/`click`/`move`/`cursor`/`press`/`type`) while preserving 9 legacy tool names as hidden backward-compatible aliases, and added `LOCALMCP_RELAX_TOOL_ANNOTATIONS` opt-in flag (`internal/tools/read_file_batch.go`, `internal/tools/computer.go`, `internal/tools/registry.go`, `internal/core/config.go`) |
+| `df65f9f` | `90bec2e` | Hardened OAuth 2.1 authorization: logged-in owner session (`lmcp_ui_sess`) one-click Approve/Deny with HMAC CSRF token + strict same-origin `Origin`/`Referer` check + `Cache-Control: no-store` / `X-Frame-Options: DENY`, default scope tightened to `local.read`, persistent `oauth-grants.json` (protected by `SENSITIVE_PATH_GUARD`) with `lmcp_tok_v2.` revocation checks, and `/api/ui/oauth/grants` + `/api/ui/oauth/grants/revoke` management endpoints (`internal/core/oauth_grants.go`, `internal/core/auth.go`, `internal/core/pages.go`, `internal/ui/api.go`) |
+| `bc16ca1` | `2ffa3ba`, `4e8f0a7` | Preserved Cloudflare `http2` preference across TUN/Fake-IP (`198.18.0.0/15`) QUIC/UDP timeouts, added `TUNNEL_PROXY_MODE` (`auto`/`proxy`/`direct`) with explicit direct proxy-env stripping, and logged a one-time Chinese TUN bypass diagnostic hint (`internal/core/tunnel_proxy.go`, `internal/core/tunnel.go`) |
+| `ad8a014` | `cc5d029`, `5c7f233`, `5f82074`, `8284dbf`, `8e6aade`, `afd013e`, `e3c71ef`, `4051976` | Added Xiaomi `mimo` CLI engine discovery/catalog/`mimo run --format json` dispatch, Windows WSL `/mnt/<drive>/...` & `\\wsl$\`/`\\wsl.localhost\` UNC path normalization, unified quota/rate-limit error detection with secret redaction & empty-reply false-completion guard, DSH/ACP non-assistant event filtering, Antigravity `gemini-4-*` -> `gemini-*` model normalization + explicit `cwd` validation, and Hermes cron/scheduled task session filtering (`internal/core/wsl_path.go`, `internal/agents/quota_guard.go`, `internal/agents/antigravity_catalog.go`, `internal/agents/availability.go`, `internal/agents/hub.go`, `internal/sessions/`) |
+| *(this commit)* | `069d6a5`, `e885f46`, `8c72070`, `d737a46` | Added Windows pre-login headless boot autostart (`localmcp service install --pre-login`) via Task Scheduler `BootTrigger` XML (`PT0S`, `IgnoreNew`, `RestartOnFailure`, `start --no-tray --no-open --resume`) and clean uninstall (`internal/core/service_collab.go`, `internal/cli/service.go`, `cmd/localmcp/main.go`) |
 
 ## Synced Commits (`2026-12-19` `e3aed5d` .. `2026-12-20` `5ce805a`)
-
 | Upstream Ref | Summary |
 | --- | --- |
 | `9cae09f` | Rate-limit `/oauth/register` (20 req/60s -> HTTP 429 + `Retry-After`), cap registered OAuth clients (256 -> HTTP 503), and expire pending unauthorized clients after 30 minutes while protecting authorized clients (`internal/core/auth.go`) |

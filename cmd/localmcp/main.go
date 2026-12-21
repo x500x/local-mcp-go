@@ -241,7 +241,13 @@ func main() {
 		return
 
 	case "service install":
-		msg, err := cli.InstallService(workDir)
+		preLogin := false
+		for _, a := range os.Args[3:] {
+			if a == "--pre-login" || a == "--headless" {
+				preLogin = true
+			}
+		}
+		msg, err := cli.InstallServiceWithOptions(workDir, core.AutostartOptions{HeadlessPreLogin: preLogin})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "Error:", err)
 			os.Exit(1)

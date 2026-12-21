@@ -70,22 +70,93 @@ func autostartUnitPath() (string, error) {
 	}
 }
 
-// AutostartStatus reports whether the OS login autostart entry is installed.
+// AutostartOptions configures how LocalMCP registers OS startup behavior.
+type AutostartOptions struct {
+	// HeadlessPreLogin registers a Windows BootTrigger scheduled task so LocalMCP
+	// starts headless before user logon (`start --no-tray --no-open --resume`).
+	HeadlessPreLogin bool
+}
+
+const windowsPreLoginTaskName = "LocalMCP-Go-PreLogin"
+
+// BuildWindowsPreLoginTaskXML generates a Windows Task Scheduler XML definition
+// for pre-login headless boot startup with zero execution timeout and auto-restart.
+func BuildWindowsPreLoginTaskXML(exePath, workDir string) string {
+	escExe := html.EscapeString(strings.TrimSpace(exePath))
+	escDir := html.EscapeString(strings.TrimSpace(workDir))
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>LocalMCP Go Pre-Login Headless Service</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%s</Command>
+      <Arguments>start --no-tray --no-open --resume</Arguments>
+      <WorkingDirectory>%s</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+`, escExe, escDir)
+}
+
+func windowsPreLoginTaskInstalled() bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	return HideWindow(exec.Command("schtasks", "/Query", "/TN", windowsPreLoginTaskName)).Run() == nil
+}
+
+// AutostartStatus reports whether the OS login or Windows pre-login autostart entry is installed.
 func AutostartStatus() map[string]any {
 	p, err := autostartUnitPath()
 	if err != nil {
 		return map[string]any{"installed": false, "platform": runtime.GOOS}
 	}
 	_, statErr := os.Stat(p)
+	preLogin := windowsPreLoginTaskInstalled()
 	return map[string]any{
-		"installed": statErr == nil,
-		"path":      p,
-		"platform":  runtime.GOOS,
+		"installed":         statErr == nil || preLogin,
+		"preLoginInstalled": preLogin,
+		"path":              p,
+		"platform":          runtime.GOOS,
 	}
 }
 
 // InstallAutostart registers LocalMCP Go to launch automatically at OS login.
 func InstallAutostart(workDir string) (string, error) {
+	return InstallAutostartWithOptions(workDir, AutostartOptions{})
+}
+
+// InstallAutostartWithOptions registers OS startup (login or Windows pre-login headless boot).
+func InstallAutostartWithOptions(workDir string, opts AutostartOptions) (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
@@ -99,6 +170,25 @@ func InstallAutostart(workDir string) (string, error) {
 	}
 	switch runtime.GOOS {
 	case "windows":
+		if opts.HeadlessPreLogin {
+			xmlBody := BuildWindowsPreLoginTaskXML(exe, workDir)
+			tmpFile, err := os.CreateTemp("", "localmcp-prelogin-*.xml")
+			if err != nil {
+				return "", err
+			}
+			tmpPath := tmpFile.Name()
+			_, writeErr := tmpFile.WriteString(xmlBody)
+			_ = tmpFile.Close()
+			defer os.Remove(tmpPath)
+			if writeErr != nil {
+				return "", writeErr
+			}
+			cmd := HideWindow(exec.Command("schtasks", "/Create", "/TN", windowsPreLoginTaskName, "/XML", tmpPath, "/F"))
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return "", fmt.Errorf("failed to register Windows pre-login task (Administrator privileges required): %v (%s)", err, strings.TrimSpace(string(out)))
+			}
+			return fmt.Sprintf("Installed Windows pre-login headless startup task: %s", windowsPreLoginTaskName), nil
+		}
 		vbsWorkDir := strings.ReplaceAll(workDir, `"`, `""`)
 		vbsExe := strings.ReplaceAll(exe, `"`, `""`)
 		vbs := fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.CurrentDirectory = \"%s\"\r\nWshShell.Run \"\"\"%s\"\" tray --hide-window\", 0, False\r\n", vbsWorkDir, vbsExe)
@@ -133,7 +223,7 @@ func InstallAutostart(workDir string) (string, error) {
 	}
 }
 
-// UninstallAutostart removes the OS login autostart entry.
+// UninstallAutostart removes the OS login and Windows pre-login autostart entries.
 func UninstallAutostart() (string, error) {
 	p, err := autostartUnitPath()
 	if err != nil {
@@ -142,6 +232,7 @@ func UninstallAutostart() (string, error) {
 	switch runtime.GOOS {
 	case "windows":
 		_ = HideWindow(exec.Command("schtasks", "/Delete", "/TN", "LocalMCP-Go", "/F")).Run()
+		_ = HideWindow(exec.Command("schtasks", "/Delete", "/TN", windowsPreLoginTaskName, "/F")).Run()
 	case "darwin":
 		_ = exec.Command("launchctl", "unload", p).Run()
 	case "linux":
