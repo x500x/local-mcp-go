@@ -418,6 +418,13 @@ func isGeminiCloudClient(clientName, userAgent string) bool {
 	return strings.Contains(ua, "gemini") || strings.Contains(ua, "google")
 }
 
+const (
+	// MCPServerWebsiteURL is advertised in MCP serverInfo.websiteUrl.
+	MCPServerWebsiteURL = "https://github.com/x500x/local-mcp-go"
+	// MCPServerIssuesURL is the GitHub issue tracker for LocalMCP Go.
+	MCPServerIssuesURL = "https://github.com/x500x/local-mcp-go/issues"
+)
+
 func dispatchSingleRPC(req RPCRequest, handler MCPHandler, auth *AuthService, authCtx AuthContext, protocolVersion, userAgent string) (RPCResponse, bool, string) {
 	isNotification := len(req.ID) == 0 || string(req.ID) == "null"
 	modern := isModernMCPProtocol(protocolVersion)
@@ -443,8 +450,9 @@ func dispatchSingleRPC(req RPCRequest, handler MCPHandler, auth *AuthService, au
 				"tools": map[string]any{"listChanged": true},
 			},
 			"serverInfo": map[string]any{
-				"name":    name,
-				"version": version,
+				"name":       name,
+				"version":    version,
+				"websiteUrl": MCPServerWebsiteURL,
 			},
 		}
 		instr := handler.GetInstructions()

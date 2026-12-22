@@ -7,6 +7,7 @@ import (
 	"html"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -77,7 +78,69 @@ type AutostartOptions struct {
 	HeadlessPreLogin bool
 }
 
-const windowsPreLoginTaskName = "LocalMCP-Go-PreLogin"
+const (
+	windowsPreLoginTaskName  = "LocalMCP-Go-PreLogin"
+	macOSPreLoginLabel       = "com.x500x.localmcp.prelogin"
+	macOSPreLoginPlistPath   = "/Library/LaunchDaemons/com.x500x.localmcp.prelogin.plist"
+	linuxPreLoginServiceName = "localmcp-go.service"
+	linuxPreLoginUnitPath    = "/etc/systemd/system/localmcp-go.service"
+)
+
+// BuildMacOSPreLoginPlist generates a macOS system LaunchDaemon plist for pre-login headless boot startup.
+func BuildMacOSPreLoginPlist(exePath, workDir, userName string) string {
+	escExe := html.EscapeString(strings.TrimSpace(exePath))
+	escDir := html.EscapeString(strings.TrimSpace(workDir))
+	userBlock := ""
+	if u := strings.TrimSpace(userName); u != "" {
+		userBlock = fmt.Sprintf("<key>UserName</key><string>%s</string>\n", html.EscapeString(u))
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>%s</string>
+%s<key>ProgramArguments</key><array><string>%s</string><string>start</string><string>--no-tray</string><string>--no-open</string><string>--resume</string></array>
+<key>WorkingDirectory</key><string>%s</string>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+</dict></plist>
+`, macOSPreLoginLabel, userBlock, escExe, escDir)
+}
+
+// BuildLinuxPreLoginUnit generates a Linux system-level systemd unit for pre-login headless boot startup.
+func BuildLinuxPreLoginUnit(exePath, workDir, userName string) string {
+	userLine := ""
+	if u := strings.TrimSpace(userName); u != "" {
+		userLine = fmt.Sprintf("User=%s\n", u)
+	}
+	return fmt.Sprintf("[Unit]\nDescription=LocalMCP Go Pre-Login Headless Service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n%sWorkingDirectory=%q\nExecStart=%q start --no-tray --no-open --resume\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n",
+		userLine, strings.TrimSpace(workDir), strings.TrimSpace(exePath))
+}
+
+func currentUsername() string {
+	if u, err := user.Current(); err == nil && strings.TrimSpace(u.Username) != "" {
+		return strings.TrimSpace(u.Username)
+	}
+	return strings.TrimSpace(os.Getenv("USER"))
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func preLoginInstalled() bool {
+	switch runtime.GOOS {
+	case "windows":
+		return HideWindow(exec.Command("schtasks", "/Query", "/TN", windowsPreLoginTaskName)).Run() == nil
+	case "darwin":
+		b, err := os.ReadFile(macOSPreLoginPlistPath)
+		return err == nil && strings.Contains(string(b), macOSPreLoginLabel)
+	case "linux":
+		b, err := os.ReadFile(linuxPreLoginUnitPath)
+		return err == nil && strings.Contains(string(b), "LocalMCP Go")
+	default:
+		return false
+	}
+}
 
 // BuildWindowsPreLoginTaskXML generates a Windows Task Scheduler XML definition
 // for pre-login headless boot startup with zero execution timeout and auto-restart.
@@ -127,21 +190,14 @@ func BuildWindowsPreLoginTaskXML(exePath, workDir string) string {
 `, escExe, escDir)
 }
 
-func windowsPreLoginTaskInstalled() bool {
-	if runtime.GOOS != "windows" {
-		return false
-	}
-	return HideWindow(exec.Command("schtasks", "/Query", "/TN", windowsPreLoginTaskName)).Run() == nil
-}
-
-// AutostartStatus reports whether the OS login or Windows pre-login autostart entry is installed.
+// AutostartStatus reports whether the OS login or pre-login autostart entry is installed.
 func AutostartStatus() map[string]any {
 	p, err := autostartUnitPath()
 	if err != nil {
 		return map[string]any{"installed": false, "platform": runtime.GOOS}
 	}
 	_, statErr := os.Stat(p)
-	preLogin := windowsPreLoginTaskInstalled()
+	preLogin := preLoginInstalled()
 	return map[string]any{
 		"installed":         statErr == nil || preLogin,
 		"preLoginInstalled": preLogin,
@@ -155,7 +211,7 @@ func InstallAutostart(workDir string) (string, error) {
 	return InstallAutostartWithOptions(workDir, AutostartOptions{})
 }
 
-// InstallAutostartWithOptions registers OS startup (login or Windows pre-login headless boot).
+// InstallAutostartWithOptions registers OS startup (login or pre-login headless boot).
 func InstallAutostartWithOptions(workDir string, opts AutostartOptions) (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -197,6 +253,35 @@ func InstallAutostartWithOptions(workDir string, opts AutostartOptions) (string,
 		}
 		return i18n.T("autostart.installed.windows", p), nil
 	case "darwin":
+		if opts.HeadlessPreLogin {
+			if existing, rerr := os.ReadFile(macOSPreLoginPlistPath); rerr == nil && !strings.Contains(string(existing), macOSPreLoginLabel) {
+				return "", fmt.Errorf("refusing to overwrite unmanaged plist at %s", macOSPreLoginPlistPath)
+			}
+			plist := BuildMacOSPreLoginPlist(exe, workDir, currentUsername())
+			tmpFile, err := os.CreateTemp("", "localmcp-prelogin-*.plist")
+			if err != nil {
+				return "", err
+			}
+			tmpPath := tmpFile.Name()
+			_, writeErr := tmpFile.WriteString(plist)
+			_ = tmpFile.Close()
+			defer os.Remove(tmpPath)
+			if writeErr != nil {
+				return "", writeErr
+			}
+			shCmd := fmt.Sprintf("cp %s %s && chown root:wheel %s && chmod 644 %s && (launchctl bootout system/%s 2>/dev/null || true) && (launchctl bootstrap system %s || launchctl load -w %s)",
+				shellSingleQuote(tmpPath), shellSingleQuote(macOSPreLoginPlistPath),
+				shellSingleQuote(macOSPreLoginPlistPath), shellSingleQuote(macOSPreLoginPlistPath),
+				macOSPreLoginLabel, shellSingleQuote(macOSPreLoginPlistPath), shellSingleQuote(macOSPreLoginPlistPath))
+			appleScript := fmt.Sprintf(`do shell script "%s" with administrator privileges`, strings.ReplaceAll(strings.ReplaceAll(shCmd, `\`, `\\`), `"`, `\"`))
+			if out, err := exec.Command("osascript", "-e", appleScript).CombinedOutput(); err != nil {
+				if strings.Contains(string(out), "-128") {
+					return "", fmt.Errorf("macOS administrator authorization cancelled by user")
+				}
+				return "", fmt.Errorf("failed to install macOS LaunchDaemon: %v (%s)", err, strings.TrimSpace(string(out)))
+			}
+			return fmt.Sprintf("Installed macOS pre-login LaunchDaemon: %s", macOSPreLoginPlistPath), nil
+		}
 		plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -213,6 +298,35 @@ func InstallAutostartWithOptions(workDir string, opts AutostartOptions) (string,
 		_ = exec.Command("launchctl", "load", p).Run()
 		return i18n.T("autostart.installed.macos", p), nil
 	default:
+		if opts.HeadlessPreLogin {
+			unit := BuildLinuxPreLoginUnit(exe, workDir, currentUsername())
+			tmpFile, err := os.CreateTemp("", "localmcp-prelogin-*.service")
+			if err != nil {
+				return "", err
+			}
+			tmpPath := tmpFile.Name()
+			_, writeErr := tmpFile.WriteString(unit)
+			_ = tmpFile.Close()
+			defer os.Remove(tmpPath)
+			if writeErr != nil {
+				return "", writeErr
+			}
+			shCmd := fmt.Sprintf("install -m 644 %s %s && systemctl daemon-reload && systemctl enable --now %s",
+				shellSingleQuote(tmpPath), shellSingleQuote(linuxPreLoginUnitPath), linuxPreLoginServiceName)
+			var cmd *exec.Cmd
+			if os.Geteuid() == 0 {
+				cmd = exec.Command("sh", "-c", shCmd)
+			} else {
+				cmd = exec.Command("pkexec", "sh", "-c", shCmd)
+			}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 126 {
+					return "", fmt.Errorf("Linux administrator authorization cancelled by user")
+				}
+				return "", fmt.Errorf("failed to install Linux system systemd service: %v (%s)", err, strings.TrimSpace(string(out)))
+			}
+			return fmt.Sprintf("Installed Linux pre-login systemd service: %s", linuxPreLoginUnitPath), nil
+		}
 		unit := fmt.Sprintf("[Unit]\nDescription=LocalMCP Go Server\nAfter=network.target\n\n[Service]\nType=simple\nWorkingDirectory=%q\nExecStart=%q start --no-open\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n", workDir, exe)
 		if err := os.WriteFile(p, []byte(unit), 0o644); err != nil {
 			return "", err
@@ -223,7 +337,7 @@ func InstallAutostartWithOptions(workDir string, opts AutostartOptions) (string,
 	}
 }
 
-// UninstallAutostart removes the OS login and Windows pre-login autostart entries.
+// UninstallAutostart removes the OS login and pre-login autostart entries.
 func UninstallAutostart() (string, error) {
 	p, err := autostartUnitPath()
 	if err != nil {
@@ -235,8 +349,23 @@ func UninstallAutostart() (string, error) {
 		_ = HideWindow(exec.Command("schtasks", "/Delete", "/TN", windowsPreLoginTaskName, "/F")).Run()
 	case "darwin":
 		_ = exec.Command("launchctl", "unload", p).Run()
+		if preLoginInstalled() {
+			shCmd := fmt.Sprintf("(launchctl bootout system/%s 2>/dev/null || launchctl unload -w %s 2>/dev/null || true) && rm -f %s",
+				macOSPreLoginLabel, shellSingleQuote(macOSPreLoginPlistPath), shellSingleQuote(macOSPreLoginPlistPath))
+			appleScript := fmt.Sprintf(`do shell script "%s" with administrator privileges`, strings.ReplaceAll(strings.ReplaceAll(shCmd, `\`, `\\`), `"`, `\"`))
+			_ = exec.Command("osascript", "-e", appleScript).Run()
+		}
 	case "linux":
 		_ = exec.Command("systemctl", "--user", "disable", "--now", "localmcp-go.service").Run()
+		if preLoginInstalled() {
+			shCmd := fmt.Sprintf("systemctl disable --now %s 2>/dev/null || true; rm -f %s && systemctl daemon-reload",
+				linuxPreLoginServiceName, shellSingleQuote(linuxPreLoginUnitPath))
+			if os.Geteuid() == 0 {
+				_ = exec.Command("sh", "-c", shCmd).Run()
+			} else {
+				_ = exec.Command("pkexec", "sh", "-c", shCmd).Run()
+			}
+		}
 	}
 	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 		return "", err

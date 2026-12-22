@@ -32,21 +32,26 @@ func truncateOutput(s string, maxChars int) map[string]any {
 }
 
 func runExec(ctx context.Context, exe string, argv []string, cwd string, hideWindows bool) (stdout, stderr string, exitCode int, timedOut bool) {
+	return runExecWithEnv(ctx, exe, argv, cwd, hideWindows, nil)
+}
+
+func runExecWithEnv(ctx context.Context, exe string, argv []string, cwd string, hideWindows bool, extraEnv map[string]string) (stdout, stderr string, exitCode int, timedOut bool) {
+	env := core.MergeChildEnvironment(extraEnv)
 	if hideWindows {
-		if out, errOut, code, to, used := core.RunHiddenCommand(ctx, exe, argv, cwd, core.ChildEnvironment()); used {
+		if out, errOut, code, to, used := core.RunHiddenCommand(ctx, exe, argv, cwd, env); used {
 			return out, errOut, code, to
 		}
 	}
-	return runExecOnCurrentDesktop(ctx, exe, argv, cwd, hideWindows)
+	return runExecOnCurrentDesktop(ctx, exe, argv, cwd, hideWindows, env)
 }
 
-func runExecOnCurrentDesktop(ctx context.Context, exe string, argv []string, cwd string, hideWindow bool) (stdout, stderr string, exitCode int, timedOut bool) {
+func runExecOnCurrentDesktop(ctx context.Context, exe string, argv []string, cwd string, hideWindow bool, env []string) (stdout, stderr string, exitCode int, timedOut bool) {
 	cmd := exec.CommandContext(ctx, exe, argv...)
 	if hideWindow {
 		core.HideWindow(cmd)
 	}
 	cmd.Dir = cwd
-	cmd.Env = core.ChildEnvironment()
+	cmd.Env = env
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -78,7 +83,7 @@ func buildSystemTools(
 	return []ToolDef{
 		{
 			Name:        "computer_status",
-			Description: "Return host status, allowed roots, capabilities, GUIDE rules, and skills.",
+			Description: "Return host status, allowedRoots, capabilities, defaultShell, GUIDE rules, and local skills.",
 			ReadOnly:    true,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -153,7 +158,7 @@ func buildSystemTools(
 		},
 		{
 			Name:        "localmcp_info",
-			Description: "Inspect version, public domain URL, author info, call stats, issue report, or updates/reload.",
+			Description: "Inspect version, publicMcpUrl, issuesUrl, call stats, or trigger config reload/self-update.",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -276,7 +281,7 @@ func buildSystemTools(
 		},
 		{
 			Name:        "run_shell",
-			Description: "Run shell script.",
+			Description: "Run shell script (pwsh/powershell/cmd/gitbash/bash/zsh/sh/applescript) with strict mode and env.",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -285,20 +290,44 @@ func buildSystemTools(
 					"command":     map[string]any{"type": "string", "minLength": 1},
 					"cwd":         map[string]any{"type": "string"},
 					"workdir":     map[string]any{"type": "string"},
-					"shell":       map[string]any{"type": "string", "enum": []string{"auto", "pwsh", "powershell", "cmd", "gitbash", "bash", "zsh", "sh", "shizuku", "adb"}},
+					"shell":       map[string]any{"type": "string", "enum": []string{"auto", "pwsh", "powershell", "cmd", "gitbash", "bash", "zsh", "sh", "applescript", "shizuku", "adb"}},
+					"strict":      map[string]any{"type": "boolean"},
+					"env":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 					"timeoutMs":   map[string]any{"type": "integer", "minimum": 1000, "maximum": 120000},
 					"control_pin": map[string]any{"type": "string"},
 				},
 			},
 			Handler: func(args map[string]any, authCtx core.AuthContext) core.ToolResult {
 				s := cfg.State()
-				if !s.AllowShell {
-					return core.ErrorResult(fmt.Errorf("shell execution is disabled (ALLOW_SHELL=0)"))
-				}
-				if !s.AllowUnsafeShell {
-					return core.ErrorResult(fmt.Errorf("arbitrary shell execution requires ALLOW_UNSAFE_SHELL=1 (use run_command with SAFE_EXECUTABLES or enable ALLOW_UNSAFE_SHELL=1)"))
+				shellArg := strings.ToLower(strings.TrimSpace(strArg(args, "shell")))
+				if shellArg == "applescript" {
+					if runtime.GOOS != "darwin" {
+						return core.ErrorResult(fmt.Errorf("shell=applescript is only supported on macOS"))
+					}
+					if !s.AllowAppleScript {
+						return core.ErrorResult(fmt.Errorf("AppleScript is disabled (ALLOW_APPLESCRIPT=0)"))
+					}
+				} else {
+					if !s.AllowShell {
+						return core.ErrorResult(fmt.Errorf("shell execution is disabled (ALLOW_SHELL=0)"))
+					}
+					if !s.AllowUnsafeShell {
+						return core.ErrorResult(fmt.Errorf("arbitrary shell execution requires ALLOW_UNSAFE_SHELL=1 (use run_command with SAFE_EXECUTABLES or enable ALLOW_UNSAFE_SHELL=1)"))
+					}
 				}
 				if err := auth.VerifyControlPin(authCtx, strArg(args, "control_pin")); err != nil {
+					return core.ErrorResult(err)
+				}
+				var rawEnv map[string]any
+				if raw, ok := args["env"]; ok && raw != nil {
+					m, ok := raw.(map[string]any)
+					if !ok {
+						return core.ErrorResult(fmt.Errorf("env must be an object of string key/value pairs"))
+					}
+					rawEnv = m
+				}
+				extraEnv, err := core.ValidateToolEnv(rawEnv)
+				if err != nil {
 					return core.ErrorResult(err)
 				}
 				cwdArg := strArg(args, "cwd")
@@ -309,7 +338,7 @@ func buildSystemTools(
 				if err != nil {
 					return core.ErrorResult(err)
 				}
-				shellArg := strings.ToLower(strings.TrimSpace(strArg(args, "shell")))
+				strict := boolArg(args, "strict", true)
 				timeoutMs := intArg(args, "timeoutMs", s.CommandTimeoutMs)
 				timeout := time.Duration(timeoutMs) * time.Millisecond
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -345,11 +374,24 @@ func buildSystemTools(
 					return core.ErrorResult(fmt.Errorf("shizuku/adb shell is only supported in the Android LocalMCP app"))
 				}
 
-				choice := core.ResolveShell(shellArg, s.DefaultShell)
-				exe, argv := core.BuildShellCommand(choice, strArg(args, "command"))
-				stdout, stderr, code, timedOut := runExec(ctx, exe, argv, cwd, s.HideTaskWindows)
+				var choice core.ShellChoice
+				if shellArg == "applescript" {
+					choice = core.ShellChoice{Name: "applescript", Executable: "osascript", Available: true}
+				} else {
+					choice = core.ResolveShell(shellArg, s.DefaultShell)
+				}
+				prep, err := core.PrepareShellCommand(choice, strArg(args, "command"), strict)
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				defer prep.Cleanup()
+				stdout, stderr, code, timedOut := runExecWithEnv(ctx, prep.Executable, prep.Argv, cwd, s.HideTaskWindows, extraEnv)
+				if code != 0 && !timedOut && len(prep.BypassArgv) > 0 && core.IsPowerShellPolicyBlocked(stderr) {
+					stdout, stderr, code, timedOut = runExecWithEnv(ctx, prep.Executable, prep.BypassArgv, cwd, s.HideTaskWindows, extraEnv)
+				}
 				return core.JSONResult(map[string]any{
 					"shell":    choice.Name,
+					"strict":   strict,
 					"cwd":      cwd,
 					"exitCode": code,
 					"timedOut": timedOut,
@@ -360,7 +402,7 @@ func buildSystemTools(
 		},
 		{
 			Name:        "run_command",
-			Description: "Run argv without shell.",
+			Description: "Run argv directly without shell (preferred for single commands); returns exitCode, stdout, stderr.",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -368,6 +410,7 @@ func buildSystemTools(
 				"properties": map[string]any{
 					"command":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1},
 					"cwd":         map[string]any{"type": "string"},
+					"env":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 					"timeoutMs":   map[string]any{"type": "integer", "minimum": 1000, "maximum": 120000},
 					"control_pin": map[string]any{"type": "string"},
 				},
@@ -378,6 +421,18 @@ func buildSystemTools(
 					return core.ErrorResult(fmt.Errorf("shell execution is disabled (ALLOW_SHELL=0)"))
 				}
 				if err := auth.VerifyControlPin(authCtx, strArg(args, "control_pin")); err != nil {
+					return core.ErrorResult(err)
+				}
+				var rawEnv map[string]any
+				if raw, ok := args["env"]; ok && raw != nil {
+					m, ok := raw.(map[string]any)
+					if !ok {
+						return core.ErrorResult(fmt.Errorf("env must be an object of string key/value pairs"))
+					}
+					rawEnv = m
+				}
+				extraEnv, err := core.ValidateToolEnv(rawEnv)
+				if err != nil {
 					return core.ErrorResult(err)
 				}
 				cmdSlice := strSliceArg(args, "command")
@@ -421,7 +476,7 @@ func buildSystemTools(
 						})
 					}
 				}
-				stdout, stderr, code, timedOut := runExec(ctx, cmdSlice[0], cmdSlice[1:], cwd, s.HideTaskWindows)
+				stdout, stderr, code, timedOut := runExecWithEnv(ctx, cmdSlice[0], cmdSlice[1:], cwd, s.HideTaskWindows, extraEnv)
 				return core.JSONResult(map[string]any{
 					"cwd":      cwd,
 					"exitCode": code,
@@ -433,7 +488,7 @@ func buildSystemTools(
 		},
 		{
 			Name:        "run_powershell",
-			Description: "Run UTF-8 PowerShell script on Windows in allowed roots.",
+			Description: "Run UTF-8 PowerShell script on Windows in allowed roots (hidden alias of run_shell).",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -441,6 +496,8 @@ func buildSystemTools(
 				"properties": map[string]any{
 					"script":      map[string]any{"type": "string", "minLength": 1},
 					"cwd":         map[string]any{"type": "string"},
+					"strict":      map[string]any{"type": "boolean"},
+					"env":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 					"timeoutMs":   map[string]any{"type": "integer", "minimum": 1000, "maximum": 120000},
 					"control_pin": map[string]any{"type": "string"},
 				},
@@ -456,18 +513,39 @@ func buildSystemTools(
 				if err := auth.VerifyControlPin(authCtx, strArg(args, "control_pin")); err != nil {
 					return core.ErrorResult(err)
 				}
+				var rawEnv map[string]any
+				if raw, ok := args["env"]; ok && raw != nil {
+					m, ok := raw.(map[string]any)
+					if !ok {
+						return core.ErrorResult(fmt.Errorf("env must be an object of string key/value pairs"))
+					}
+					rawEnv = m
+				}
+				extraEnv, err := core.ValidateToolEnv(rawEnv)
+				if err != nil {
+					return core.ErrorResult(err)
+				}
 				cwd, err := cfg.ResolveAllowedPath(strArg(args, "cwd"), true, "read")
 				if err != nil {
 					return core.ErrorResult(err)
 				}
+				strict := boolArg(args, "strict", true)
 				choice := core.ResolveShell("pwsh", s.DefaultShell)
-				exe, argv := core.BuildShellCommand(choice, strArg(args, "script"))
+				prep, err := core.PrepareShellCommand(choice, strArg(args, "script"), strict)
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				defer prep.Cleanup()
 				timeout := time.Duration(intArg(args, "timeoutMs", s.CommandTimeoutMs)) * time.Millisecond
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
 				defer cancel()
-				stdout, stderr, code, timedOut := runExec(ctx, exe, argv, cwd, s.HideTaskWindows)
+				stdout, stderr, code, timedOut := runExecWithEnv(ctx, prep.Executable, prep.Argv, cwd, s.HideTaskWindows, extraEnv)
+				if code != 0 && !timedOut && len(prep.BypassArgv) > 0 && core.IsPowerShellPolicyBlocked(stderr) {
+					stdout, stderr, code, timedOut = runExecWithEnv(ctx, prep.Executable, prep.BypassArgv, cwd, s.HideTaskWindows, extraEnv)
+				}
 				return core.JSONResult(map[string]any{
 					"shell":    choice.Name,
+					"strict":   strict,
 					"cwd":      cwd,
 					"exitCode": code,
 					"timedOut": timedOut,
@@ -478,7 +556,7 @@ func buildSystemTools(
 		},
 		{
 			Name:        "run_applescript",
-			Description: "Run native macOS AppleScript via osascript.",
+			Description: "Run native macOS AppleScript via osascript (hidden alias of run_shell).",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -499,10 +577,15 @@ func buildSystemTools(
 				if err := auth.VerifyControlPin(authCtx, strArg(args, "control_pin")); err != nil {
 					return core.ErrorResult(err)
 				}
+				prep, err := core.PrepareShellCommand(core.ShellChoice{Name: "applescript", Executable: "osascript", Available: true}, strArg(args, "script"), true)
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				defer prep.Cleanup()
 				timeout := time.Duration(intArg(args, "timeoutMs", 15000)) * time.Millisecond
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
 				defer cancel()
-				stdout, stderr, code, timedOut := runExec(ctx, "osascript", []string{"-e", strArg(args, "script")}, cfg.State().Cwd, cfg.State().HideTaskWindows)
+				stdout, stderr, code, timedOut := runExec(ctx, prep.Executable, prep.Argv, cfg.State().Cwd, cfg.State().HideTaskWindows)
 				return core.JSONResult(map[string]any{
 					"exitCode": code,
 					"timedOut": timedOut,
@@ -705,7 +788,7 @@ func buildSystemTools(
 					ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $bmp.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()`, strings.ReplaceAll(tmp, "'", "''"))
 					choice := core.ResolveShell("powershell", "powershell")
 					exe, argv := core.BuildShellCommand(choice, ps)
-					_, stderr, code, _ := runExecOnCurrentDesktop(ctx, exe, argv, cfg.State().Cwd, true)
+					_, stderr, code, _ := runExecOnCurrentDesktop(ctx, exe, argv, cfg.State().Cwd, true, core.ChildEnvironment())
 					if code != 0 {
 						err = fmt.Errorf("screenshot failed: %s", stderr)
 					}

@@ -286,7 +286,7 @@ func buildFilesystemTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 		},
 		{
 			Name:        "write_file",
-			Description: "Create, overwrite (default mode), or append UTF-8/base64 file.",
+			Description: "Create, overwrite (default mode), or append UTF-8/base64 file; returns bytesWritten and sha256.",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -561,7 +561,7 @@ func buildFilesystemTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 		},
 		{
 			Name:        "transfer_file",
-			Description: "Direct file transfer over MCP (stat, native MCP read as image/audio/resource blob, base64 byte-chunk read_chunk/write_chunk, copy, move, delete, or direct HTTP URL download_url/upload_url) without generating download links.",
+			Description: "Direct file transfer over MCP (stat, read blob, base64 read_chunk/write_chunk, copy, move, delete, download_url/upload_url); returns sha256/chunkSha256/fileSha256.",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type":     "object",

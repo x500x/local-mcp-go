@@ -53,6 +53,8 @@ var (
 		"type_text":           {},
 		"desktop_inspect":     {},
 		"desktop_act":         {},
+		"run_powershell":      {},
+		"run_applescript":     {},
 	}
 	orderedToolNames = []string{
 		"computer_status",
@@ -71,8 +73,6 @@ var (
 		"run_command",
 		"computer",
 		"capture_audio",
-		"run_applescript",
-		"run_powershell",
 		"agent_list",
 		"agent_project",
 		"agent_register",

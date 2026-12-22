@@ -1,9 +1,15 @@
 # Upstream Sync Log
 
 - **Upstream Repository**: `ssesweb/local-mcp`
-- **Synced Upstream Version**: `0.3.1-beta.9+` (cherry-picked unified `computer` tool, batch `read_file`, OAuth owner-session consent & grant revocation, Cloudflare TUN/Fake-IP & `TUNNEL_PROXY_MODE`, MiMo CLI + WSL path normalization + quota/empty-reply guards + Antigravity/Hermes fixes, and Windows pre-login headless autostart)
-- **Synced Upstream Commit**: `4051976` (`2026-12-21T14:10:27Z`)
-- **Synced At**: `2026-12-21`
+- **Synced Upstream Version**: `0.3.1-beta.9+` (cherry-picked unified `run_shell` with strict mode/env/headless PowerShell & hidden `run_powershell`/`run_applescript` aliases, macOS/Linux pre-login autostart, MCP `serverInfo.websiteUrl` & tool description return-field enrichment, and Android Sensitive App Guard)
+- **Synced Upstream Commit**: `dce6659` (`2026-12-22T12:16:32Z`)
+- **Synced At**: `2026-12-22`
+
+## Synced Commits (`2026-12-21` `4051976` .. `2026-12-22` `dce6659`)
+
+| Local Commit | Upstream Ref | Summary |
+| --- | --- | --- |
+| *(this commit)* | `19aacee`, `71b77ba`, `c255ebe`, `46d71d5`, `1c09ffd`, `c2f35a6` | Consolidated `run_powershell` & `run_applescript` into `run_shell` (preserving hidden aliases), added validated `env`, strict mode (`strict` default `true`), `0o600` exclusive temp script execution, Session-0 safe PowerShell Console encoding `try/catch` & ExecutionPolicy fallback; added macOS `LaunchDaemon` and Linux `systemd` `--pre-login` headless boot autostart; added `serverInfo.websiteUrl`, feedback instructions, and enriched tool return-field descriptions; added Android `SensitiveAppGuard` (31 default banking/payment/wallet/2FA packages with `!pkg` exemption) guarding screenshot/inspect/act endpoints (`internal/core/shell_resolve.go`, `internal/tools/system.go`, `internal/tools/registry.go`, `internal/tools/filesystem.go`, `internal/tools/agents.go`, `internal/core/service_collab.go`, `internal/core/protocol.go`, `internal/core/context_discovery.go`, `android/app/src/main/java/com/x500x/localmcp/SensitiveAppGuard.java`) |
 
 ## Synced Commits (`2026-12-20` `5ce805a` .. `2026-12-21` `4051976`)
 

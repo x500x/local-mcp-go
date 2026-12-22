@@ -12,7 +12,7 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 	return []ToolDef{
 		{
 			Name:        "agent_list",
-			Description: "List engines, projects, sessions, tasks, and template.",
+			Description: "List engines, models, projects, sessions, tasks, and template.",
 			ReadOnly:    true,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -139,7 +139,7 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 		},
 		{
 			Name:        "agent_dispatch",
-			Description: "Dispatch a task to an agent or engine.",
+			Description: "Dispatch a task to an agent or engine; returns taskId, status, and output.",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -193,7 +193,7 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 		},
 		{
 			Name:        "agent_result",
-			Description: "Query, cancel, or report task results.",
+			Description: "Query, cancel, or report task results; returns status, result, and sessionId.",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -234,7 +234,7 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 		},
 		{
 			Name:        "agent_notify",
-			Description: "Send notifications, read inbox, or read session history.",
+			Description: "Send notifications, read inbox, or read session history (session_read with pagination).",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type": "object",

@@ -115,6 +115,20 @@ public class LocalMcpAccessibilityService extends AccessibilityService {
         }
     }
 
+    public String getForegroundPackage() {
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root != null) {
+                CharSequence pkg = root.getPackageName();
+                root.recycle();
+                if (pkg != null && pkg.length() > 0) {
+                    return pkg.toString();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
     public int[] getScreenSize() {
         DisplayMetrics dm = new DisplayMetrics();
         WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);

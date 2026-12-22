@@ -345,6 +345,8 @@ func BuildServerInstructions(rc *RuntimeConfig) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("Connected to %s (%s, v%s). Roots: %s.\n",
 		s.ServerName, PlatformLabel(s.Platform), s.Version, strings.Join(s.AllowedRoots, ", ")))
+	sb.WriteString("Shell guidance: prefer run_command (argv, no shell) for single commands; run_shell runs in strict mode by default (pass strict=false to opt out) and supports env/pwsh/powershell/cmd/gitbash/bash/zsh/sh/applescript.\n")
+	sb.WriteString("Feedback: repo " + MCPServerWebsiteURL + " | issues " + MCPServerIssuesURL + " (confirm with user before filing; redact secrets and include version/platform/repro).\n")
 
 	if guidePath, guideText := DiscoverGuideFile(s); guideText != "" {
 		sb.WriteString(fmt.Sprintf("\nPriority global instruction (%s):\n%s\n", guidePath, guideText))

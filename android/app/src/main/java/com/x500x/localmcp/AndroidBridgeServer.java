@@ -131,7 +131,8 @@ public class AndroidBridgeServer {
                     .put("shizukuUid", ShizukuHelper.getUid())
                     .put("micGranted", AudioCaptureHelper.hasMicPermission(context))
                     .put("playbackCaptureSupported", AudioCaptureHelper.isPlaybackCaptureSupported())
-                    .put("playbackCaptureReady", AudioCaptureHelper.isPlaybackCaptureReady()));
+                    .put("playbackCaptureReady", AudioCaptureHelper.isPlaybackCaptureReady())
+                    .put("sensitiveAppGuard", SensitiveAppGuard.isEnabled(context)));
             } else if ("POST".equals(method) && "/open".equals(path)) {
                 handleOpen(output, bodyJson);
             } else if ("GET".equals(method) && "/screenshot".equals(path)) {
@@ -278,6 +279,11 @@ public class AndroidBridgeServer {
     private void handleScreenshot(OutputStream output) throws Exception {
         byte[] png = null;
         LocalMcpAccessibilityService svc = LocalMcpAccessibilityService.getInstance();
+        String blocked = SensitiveAppGuard.checkForegroundBlocked(context, svc);
+        if (blocked != null) {
+            writeJson(output, 403, new JSONObject().put("error", blocked));
+            return;
+        }
         if (svc != null) {
             png = svc.captureScreenshotPng();
         }
@@ -300,7 +306,11 @@ public class AndroidBridgeServer {
         byte[] rawPng = null;
         String captureMethod = "";
         LocalMcpAccessibilityService svc = LocalMcpAccessibilityService.getInstance();
-
+        String blocked = SensitiveAppGuard.checkForegroundBlocked(context, svc);
+        if (blocked != null) {
+            writeJson(output, 403, new JSONObject().put("ok", false).put("error", blocked));
+            return;
+        }
         if (svc != null) {
             bmp = svc.captureScreenshotBitmap();
             if (bmp != null) {
@@ -413,6 +423,11 @@ public class AndroidBridgeServer {
             writeJson(output, 503, new JSONObject().put("error", "LocalMCP Accessibility Service is not enabled"));
             return;
         }
+        String blocked = SensitiveAppGuard.checkForegroundBlocked(context, svc);
+        if (blocked != null) {
+            writeJson(output, 403, new JSONObject().put("ok", false).put("error", blocked));
+            return;
+        }
         int maxDepth = Math.max(1, Math.min(32, body.optInt("maxDepth", 20)));
         int maxNodes = Math.max(10, Math.min(500, body.optInt("maxNodes", 150)));
         boolean includeEmpty = body.optBoolean("includeEmpty", false);
@@ -446,6 +461,11 @@ public class AndroidBridgeServer {
     }
 
     private void handleAct(OutputStream output, JSONObject body) throws Exception {
+        String blocked = SensitiveAppGuard.checkForegroundBlocked(context, LocalMcpAccessibilityService.getInstance());
+        if (blocked != null) {
+            writeJson(output, 403, new JSONObject().put("ok", false).put("error", blocked));
+            return;
+        }
         JSONArray steps = body.optJSONArray("steps");
         if (steps != null) {
             if (steps.length() == 0) {
