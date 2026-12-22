@@ -39,6 +39,7 @@ type ServerSnapshot struct {
 
 type managedServer struct {
 	cfg         ServerConfig
+	connGen     uint64
 	client      *Client
 	tools       []UpstreamTool
 	status      string
@@ -58,7 +59,46 @@ type Manager struct {
 	watchOnce      sync.Once
 
 	mu      sync.RWMutex
+	gen     uint64
 	servers map[string]*managedServer
+}
+
+func (m *Manager) nextGenLocked() uint64 {
+	m.gen++
+	return m.gen
+}
+
+func sameConnectionConfig(a, b ServerConfig) bool {
+	return a.Transport == b.Transport &&
+		a.Command == b.Command &&
+		a.Cwd == b.Cwd &&
+		a.URL == b.URL &&
+		reflect.DeepEqual(a.Args, b.Args) &&
+		reflect.DeepEqual(a.Env, b.Env) &&
+		reflect.DeepEqual(a.Headers, b.Headers)
+}
+
+func cloneServerConfig(src ServerConfig) ServerConfig {
+	cp := src
+	if src.Args != nil {
+		cp.Args = append([]string(nil), src.Args...)
+	}
+	if src.Env != nil {
+		cp.Env = make(map[string]string, len(src.Env))
+		for k, v := range src.Env {
+			cp.Env[k] = v
+		}
+	}
+	if src.Headers != nil {
+		cp.Headers = make(map[string]string, len(src.Headers))
+		for k, v := range src.Headers {
+			cp.Headers[k] = v
+		}
+	}
+	if src.DisabledTools != nil {
+		cp.DisabledTools = append([]string(nil), src.DisabledTools...)
+	}
+	return cp
 }
 
 // NewManager loads mcp_servers.json from ArtifactDir and constructs the Manager.
@@ -80,8 +120,9 @@ func NewManager(cfg *core.RuntimeConfig, onToolsChanged func()) *Manager {
 				status = "connecting"
 			}
 			m.servers[sc.Name] = &managedServer{
-				cfg:    sc,
-				status: status,
+				cfg:     sc,
+				connGen: m.nextGenLocked(),
+				status:  status,
 			}
 		}
 	}
@@ -169,18 +210,14 @@ func (m *Manager) ReloadFromDisk() error {
 				st = "connecting"
 				toConnect = append(toConnect, name)
 			}
-			m.servers[name] = &managedServer{cfg: sc, status: st}
+			m.servers[name] = &managedServer{cfg: sc, connGen: m.nextGenLocked(), status: st}
 			continue
 		}
-		connChanged := cur.cfg.Transport != sc.Transport ||
-			cur.cfg.Command != sc.Command ||
-			cur.cfg.Cwd != sc.Cwd ||
-			cur.cfg.URL != sc.URL ||
-			!reflect.DeepEqual(cur.cfg.Args, sc.Args) ||
-			!reflect.DeepEqual(cur.cfg.Env, sc.Env) ||
-			!reflect.DeepEqual(cur.cfg.Headers, sc.Headers)
+		connChanged := !sameConnectionConfig(cur.cfg, sc)
+		enabledChanged := cur.cfg.Enabled != sc.Enabled
 		cur.cfg = sc
 		if !sc.Enabled {
+			cur.connGen = m.nextGenLocked()
 			if cur.client != nil {
 				toClose = append(toClose, cur.client)
 				cur.client = nil
@@ -188,7 +225,10 @@ func (m *Manager) ReloadFromDisk() error {
 			cur.status = "disabled"
 			cur.tools = nil
 			cur.lastError = ""
-		} else if connChanged || cur.client == nil || cur.client.IsClosed() {
+		} else if connChanged || enabledChanged || (cur.status != "connecting" && (cur.client == nil || cur.client.IsClosed())) {
+			if connChanged || enabledChanged {
+				cur.connGen = m.nextGenLocked()
+			}
 			if cur.client != nil {
 				toClose = append(toClose, cur.client)
 				cur.client = nil
@@ -246,8 +286,9 @@ func (m *Manager) UpsertServer(sc ServerConfig, previousName string) (ServerSnap
 	}
 	sc.Prefix = m.ensureUniquePrefixLocked(sc.Prefix, sc.Name)
 	m.servers[sc.Name] = &managedServer{
-		cfg:    sc,
-		status: st,
+		cfg:     sc,
+		connGen: m.nextGenLocked(),
+		status:  st,
 	}
 	err := m.persistLocked()
 	m.mu.Unlock()
@@ -302,6 +343,7 @@ func (m *Manager) SetServerEnabled(name string, enabled *bool, disabledTools *[]
 	}
 	if enabled != nil && ms.cfg.Enabled != *enabled {
 		ms.cfg.Enabled = *enabled
+		ms.connGen = m.nextGenLocked()
 		if *enabled {
 			ms.status = "connecting"
 			ms.lastError = ""
@@ -354,6 +396,7 @@ func (m *Manager) BatchSetEnabled(names []string, enabled bool) ([]ServerSnapsho
 			continue
 		}
 		ms.cfg.Enabled = enabled
+		ms.connGen = m.nextGenLocked()
 		if enabled {
 			ms.status = "connecting"
 			ms.lastError = ""
@@ -414,7 +457,7 @@ func (m *Manager) ImportServers(list []ServerConfig, overwrite bool) ([]string, 
 			toConnect = append(toConnect, sc.Name)
 		}
 		sc.Prefix = m.ensureUniquePrefixLocked(sc.Prefix, sc.Name)
-		m.servers[sc.Name] = &managedServer{cfg: sc, status: st}
+		m.servers[sc.Name] = &managedServer{cfg: sc, connGen: m.nextGenLocked(), status: st}
 		imported = append(imported, sc.Name)
 	}
 	err := m.persistLocked()
@@ -469,7 +512,8 @@ func (m *Manager) connectOne(name string) error {
 		m.mu.Unlock()
 		return nil
 	}
-	cfg := ms.cfg
+	cfg := cloneServerConfig(ms.cfg)
+	connGen := ms.connGen
 	oldClient := ms.client
 	ms.client = nil
 	ms.status = "connecting"
@@ -487,7 +531,14 @@ func (m *Manager) connectOne(name string) error {
 
 	m.mu.Lock()
 	cur, exists := m.servers[name]
-	if !exists || !cur.cfg.Enabled {
+	if !exists || cur != ms || !cur.cfg.Enabled || cur.connGen != connGen || !sameConnectionConfig(cur.cfg, cfg) {
+		m.mu.Unlock()
+		if client != nil {
+			client.Close()
+		}
+		return nil
+	}
+	if cur.client != nil && !cur.client.IsClosed() {
 		m.mu.Unlock()
 		if client != nil {
 			client.Close()
@@ -634,6 +685,47 @@ func (m *Manager) Descriptors() []map[string]any {
 	return out
 }
 
+type resolvedToolRoute struct {
+	targetName string
+	client     *Client
+	timeout    time.Duration
+	errResult  *core.ToolResult
+	found      bool
+}
+
+func (m *Manager) resolveToolRouteLocked(prefix, toolName string) resolvedToolRoute {
+	var targetName string
+	var ms *managedServer
+	for name, s := range m.servers {
+		if s.cfg.Prefix == prefix {
+			targetName = name
+			ms = s
+			break
+		}
+	}
+	if ms == nil {
+		return resolvedToolRoute{found: false}
+	}
+	if !ms.cfg.Enabled {
+		res := core.ErrorResult(fmt.Errorf("upstream MCP server %q is disabled", targetName))
+		return resolvedToolRoute{targetName: targetName, errResult: &res, found: true}
+	}
+	if _, isOff := disabledSet(ms.cfg.DisabledTools)[toolName]; isOff {
+		res := core.ErrorResult(fmt.Errorf("tool %q on MCP server %q is disabled", toolName, targetName))
+		return resolvedToolRoute{targetName: targetName, errResult: &res, found: true}
+	}
+	timeoutMs := ms.cfg.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = DefaultTimeoutMs
+	}
+	return resolvedToolRoute{
+		targetName: targetName,
+		client:     ms.client,
+		timeout:    time.Duration(timeoutMs) * time.Millisecond,
+		found:      true,
+	}
+}
+
 // CallTool resolves a prefixed upstream tool name (<prefix>__<tool>) and executes it.
 // Returns (result, true) if the tool belongs to an upstream server, or (_, false) otherwise.
 func (m *Manager) CallTool(prefixedName string, args map[string]any) (core.ToolResult, bool) {
@@ -648,45 +740,37 @@ func (m *Manager) CallTool(prefixedName string, args map[string]any) (core.ToolR
 	toolName := prefixedName[sep+2:]
 
 	m.mu.RLock()
-	var targetName string
-	var ms *managedServer
-	for name, s := range m.servers {
-		if s.cfg.Prefix == prefix {
-			targetName = name
-			ms = s
-			break
-		}
-	}
-	if ms == nil {
-		m.mu.RUnlock()
+	route := m.resolveToolRouteLocked(prefix, toolName)
+	m.mu.RUnlock()
+	if !route.found {
 		return core.ToolResult{}, false
 	}
-	if !ms.cfg.Enabled {
-		m.mu.RUnlock()
-		return core.ErrorResult(fmt.Errorf("upstream MCP server %q is disabled", targetName)), true
+	if route.errResult != nil {
+		return *route.errResult, true
 	}
-	if _, isOff := disabledSet(ms.cfg.DisabledTools)[toolName]; isOff {
-		m.mu.RUnlock()
-		return core.ErrorResult(fmt.Errorf("tool %q on MCP server %q is disabled", toolName, targetName)), true
-	}
-	client := ms.client
-	timeout := time.Duration(ms.cfg.TimeoutMs) * time.Millisecond
-	m.mu.RUnlock()
 
 	// Auto-reconnect once if stdio process exited or not yet connected.
-	if client == nil || client.IsClosed() {
-		if err := m.connectOne(targetName); err != nil {
-			return core.ErrorResult(fmt.Errorf("reconnect MCP server %q failed: %w", targetName, err)), true
+	if route.client == nil || route.client.IsClosed() {
+		if err := m.connectOne(route.targetName); err != nil {
+			return core.ErrorResult(fmt.Errorf("reconnect MCP server %q failed: %w", route.targetName, err)), true
 		}
 		m.mu.RLock()
-		if cur, ok := m.servers[targetName]; ok {
-			client = cur.client
-		}
+		route = m.resolveToolRouteLocked(prefix, toolName)
 		m.mu.RUnlock()
-		if client == nil {
-			return core.ErrorResult(fmt.Errorf("MCP server %q unavailable", targetName)), true
+		if !route.found {
+			return core.ErrorResult(fmt.Errorf("upstream MCP route %q is no longer available", prefixedName)), true
+		}
+		if route.errResult != nil {
+			return *route.errResult, true
+		}
+		if route.client == nil || route.client.IsClosed() {
+			return core.ErrorResult(fmt.Errorf("MCP server %q unavailable", route.targetName)), true
 		}
 	}
+
+	targetName := route.targetName
+	client := route.client
+	timeout := route.timeout
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

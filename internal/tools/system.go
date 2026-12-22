@@ -154,7 +154,7 @@ func buildSystemTools(
 		{
 			Name:        "localmcp_info",
 			Description: "Inspect version, public domain URL, author info, call stats, issue report, or updates/reload.",
-			ReadOnly:    true,
+			Destructive: true,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

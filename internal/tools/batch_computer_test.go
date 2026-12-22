@@ -171,3 +171,41 @@ func TestRelaxToolAnnotationsFlag(t *testing.T) {
 		t.Fatalf("relaxed annotations must not bypass ALLOW_WRITES=0")
 	}
 }
+
+func TestLocalMCPInfoConservativeAnnotations(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := core.NewRuntimeConfigWithOverrides(tmp, map[string]string{
+		"LOCAL_CONTROL_ROOTS":             tmp,
+		"LOCALMCP_RELAX_TOOL_ANNOTATIONS": "0",
+	})
+	auth := core.NewAuthService(cfg)
+	audit := core.NewAuditLogger(cfg.State().AuditDir)
+	reg := NewRegistry(cfg, auth, audit, nil, nil, nil)
+
+	for _, kind := range []string{"local", "secret-key", "oauth"} {
+		descs := reg.DescriptorsFor(core.AuthContext{Kind: kind})
+		var infoAnn, statusAnn map[string]any
+		for _, d := range descs {
+			name, _ := d["name"].(string)
+			ann, _ := d["annotations"].(map[string]any)
+			switch name {
+			case "localmcp_info":
+				infoAnn = ann
+			case "computer_status":
+				statusAnn = ann
+			}
+		}
+		if infoAnn == nil {
+			t.Fatalf("localmcp_info annotations missing for %s", kind)
+		}
+		if infoAnn["readOnlyHint"] == true {
+			t.Fatalf("localmcp_info must not advertise readOnlyHint=true for %s, got %+v", kind, infoAnn)
+		}
+		if infoAnn["destructiveHint"] != true {
+			t.Fatalf("localmcp_info must advertise destructiveHint=true for %s, got %+v", kind, infoAnn)
+		}
+		if statusAnn == nil || statusAnn["readOnlyHint"] != true || statusAnn["destructiveHint"] != false {
+			t.Fatalf("computer_status must remain read-only for %s, got %+v", kind, statusAnn)
+		}
+	}
+}

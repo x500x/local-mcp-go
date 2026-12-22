@@ -499,6 +499,237 @@ func TestStreamableHTTPSessionRecoveryAndReloadFromDisk(t *testing.T) {
 	}
 }
 
+func TestCallToolRevalidatesAfterReconnect(t *testing.T) {
+	newBlockingUpstream := func(tag string, initEntered chan struct{}, initRelease <-chan struct{}, callDelay time.Duration, calls *atomic.Int32) *httptest.Server {
+		var signaled atomic.Bool
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if len(req.ID) == 0 {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Mcp-Session-Id", "sid-"+tag)
+			var res any
+			switch req.Method {
+			case "initialize":
+				if initEntered != nil && signaled.CompareAndSwap(false, true) {
+					close(initEntered)
+				}
+				if initRelease != nil {
+					<-initRelease
+				}
+				res = map[string]any{
+					"protocolVersion": "2025-03-26",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": tag, "version": "1.0"},
+				}
+			case "tools/list":
+				res = map[string]any{
+					"tools": []map[string]any{{"name": "op", "description": "op"}},
+				}
+			case "tools/call":
+				calls.Add(1)
+				if callDelay > 0 {
+					select {
+					case <-time.After(callDelay):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				res = map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "ok-" + tag}},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+		}))
+	}
+
+	writeServersJSON := func(t *testing.T, cfg *core.RuntimeConfig, servers []mcpclient.ServerConfig) {
+		t.Helper()
+		storePath := filepath.Join(cfg.State().ArtifactDir, mcpclient.ConfigFileName)
+		if err := os.MkdirAll(filepath.Dir(storePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := mcpclient.SaveConfigFile(storePath, servers); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("disabled_tool_during_reconnect", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		up := newBlockingUpstream("v1", entered, release, 0, &calls)
+		defer up.Close()
+
+		tmp := t.TempDir()
+		cfg := core.NewRuntimeConfig(tmp)
+		writeServersJSON(t, cfg, []mcpclient.ServerConfig{
+			{Name: "calc", Transport: "http", URL: up.URL, Prefix: "calc", Enabled: true, TimeoutMs: 5000},
+		})
+		mgr := mcpclient.NewManager(cfg, nil)
+		defer mgr.Close()
+
+		done := make(chan core.ToolResult, 1)
+		go func() {
+			res, _ := mgr.CallTool("calc__op", nil)
+			done <- res
+		}()
+
+		<-entered
+		disabled := []string{"op"}
+		if _, err := mgr.SetServerEnabled("calc", nil, &disabled); err != nil {
+			t.Fatalf("SetServerEnabled: %v", err)
+		}
+		close(release)
+
+		res := <-done
+		if !res.IsError || !strings.Contains(res.Content[0].Text, "disabled") {
+			t.Fatalf("expected disabled tool error after reconnect, got %+v", res)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 upstream tool calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("prefix_changed_during_reconnect", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		up := newBlockingUpstream("v1", entered, release, 0, &calls)
+		defer up.Close()
+
+		tmp := t.TempDir()
+		cfg := core.NewRuntimeConfig(tmp)
+		writeServersJSON(t, cfg, []mcpclient.ServerConfig{
+			{Name: "calc", Transport: "http", URL: up.URL, Prefix: "calc", Enabled: true, TimeoutMs: 5000},
+		})
+		mgr := mcpclient.NewManager(cfg, nil)
+		defer mgr.Close()
+
+		done := make(chan core.ToolResult, 1)
+		go func() {
+			res, _ := mgr.CallTool("calc__op", nil)
+			done <- res
+		}()
+
+		<-entered
+		writeServersJSON(t, cfg, []mcpclient.ServerConfig{
+			{Name: "calc", Transport: "http", URL: up.URL, Prefix: "math", Enabled: true, TimeoutMs: 5000},
+		})
+		if err := mgr.ReloadFromDisk(); err != nil {
+			t.Fatalf("ReloadFromDisk: %v", err)
+		}
+		close(release)
+
+		res := <-done
+		if !res.IsError {
+			t.Fatalf("expected route invalidation error after prefix change during reconnect, got %+v", res)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 upstream tool calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("endpoint_changed_during_reconnect_blocks_stale_publish", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var oldCalls, newCalls atomic.Int32
+		oldUp := newBlockingUpstream("old", entered, release, 0, &oldCalls)
+		defer oldUp.Close()
+		newUp := newBlockingUpstream("new", nil, nil, 0, &newCalls)
+		defer newUp.Close()
+
+		tmp := t.TempDir()
+		cfg := core.NewRuntimeConfig(tmp)
+		writeServersJSON(t, cfg, []mcpclient.ServerConfig{
+			{Name: "calc", Transport: "http", URL: oldUp.URL, Prefix: "calc", Enabled: true, TimeoutMs: 5000},
+		})
+		mgr := mcpclient.NewManager(cfg, nil)
+		defer mgr.Close()
+
+		done := make(chan core.ToolResult, 1)
+		go func() {
+			res, _ := mgr.CallTool("calc__op", nil)
+			done <- res
+		}()
+
+		<-entered
+		writeServersJSON(t, cfg, []mcpclient.ServerConfig{
+			{Name: "calc", Transport: "http", URL: newUp.URL, Prefix: "calc", Enabled: true, TimeoutMs: 5000},
+		})
+		if err := mgr.ReloadFromDisk(); err != nil {
+			t.Fatalf("ReloadFromDisk: %v", err)
+		}
+		// Wait until the new endpoint connects before releasing the stale old dial.
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if snap := mgr.SnapshotOne("calc"); snap.Status == "connected" && snap.Config.URL == newUp.URL {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		close(release)
+
+		res := <-done
+		if oldCalls.Load() != 0 {
+			t.Fatalf("stale old endpoint must receive 0 calls, got %d (res=%+v)", oldCalls.Load(), res)
+		}
+		// Verify active connection still points to newUp, not overwritten by late oldUp dial.
+		res2, handled := mgr.CallTool("calc__op", nil)
+		if !handled || res2.IsError || len(res2.Content) == 0 || res2.Content[0].Text != "ok-new" {
+			t.Fatalf("expected active route to dispatch to new endpoint, got handled=%v res=%+v", handled, res2)
+		}
+		if oldCalls.Load() != 0 {
+			t.Fatalf("old endpoint must still have 0 calls, got %d", oldCalls.Load())
+		}
+	})
+
+	t.Run("timeout_updated_during_reconnect", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		up := newBlockingUpstream("slow", entered, release, 500*time.Millisecond, &calls)
+		defer up.Close()
+
+		tmp := t.TempDir()
+		cfg := core.NewRuntimeConfig(tmp)
+		writeServersJSON(t, cfg, []mcpclient.ServerConfig{
+			{Name: "calc", Transport: "http", URL: up.URL, Prefix: "calc", Enabled: true, TimeoutMs: 5000},
+		})
+		mgr := mcpclient.NewManager(cfg, nil)
+		defer mgr.Close()
+
+		done := make(chan core.ToolResult, 1)
+		go func() {
+			res, _ := mgr.CallTool("calc__op", nil)
+			done <- res
+		}()
+
+		<-entered
+		writeServersJSON(t, cfg, []mcpclient.ServerConfig{
+			{Name: "calc", Transport: "http", URL: up.URL, Prefix: "calc", Enabled: true, TimeoutMs: 50},
+		})
+		if err := mgr.ReloadFromDisk(); err != nil {
+			t.Fatalf("ReloadFromDisk: %v", err)
+		}
+		close(release)
+
+		res := <-done
+		if !res.IsError || !strings.Contains(strings.ToLower(res.Content[0].Text), "deadline") {
+			t.Fatalf("expected refreshed 50ms timeout deadline error, got %+v", res)
+		}
+	})
+}
+
 func TestOfflineHTTPAutoReconnect(t *testing.T) {
 	// Reserve an ephemeral localhost port and close it so initial connect gets connection refused.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
