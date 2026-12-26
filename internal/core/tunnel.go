@@ -490,6 +490,7 @@ func ensureCloudflared(ctx context.Context, artifactDir string, onProgress func(
 		return "", fmt.Errorf(i18n.T("tunnel.err.unsupported_arch"), arch)
 	}
 	dest := targetBinPath(artifactDir, "cloudflared")
+	partPath := filepath.Join(filepath.Dir(dest), ".cloudflared.part")
 	switch runtime.GOOS {
 	case "windows":
 		u := fmt.Sprintf("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-%s.exe", arch)
@@ -497,6 +498,7 @@ func ensureCloudflared(ctx context.Context, artifactDir string, onProgress func(
 			Name:         "cloudflared",
 			URL:          u,
 			DestPath:     dest,
+			PartPath:     partPath,
 			MinBytes:     64 * 1024,
 			ExpectBinary: true,
 			OnProgress:   onProgress,
@@ -510,6 +512,7 @@ func ensureCloudflared(ctx context.Context, artifactDir string, onProgress func(
 			Name:         "cloudflared",
 			URL:          u,
 			DestPath:     dest,
+			PartPath:     partPath,
 			MinBytes:     64 * 1024,
 			ExpectBinary: true,
 			OnProgress:   onProgress,
@@ -523,6 +526,7 @@ func ensureCloudflared(ctx context.Context, artifactDir string, onProgress func(
 			Name:         "cloudflared",
 			URL:          u,
 			DestPath:     dest,
+			PartPath:     partPath,
 			MinBytes:     64 * 1024,
 			ExpectBinary: true,
 			OnProgress:   onProgress,
@@ -553,12 +557,14 @@ func ensureFrpc(ctx context.Context, artifactDir string, onProgress func(Downloa
 	}
 	const frpVer = "0.61.1"
 	dest := targetBinPath(artifactDir, "frpc")
+	partPath := filepath.Join(filepath.Dir(dest), ".frpc-"+frpVer+".part")
 	if runtime.GOOS == "windows" {
 		u := fmt.Sprintf("https://github.com/fatedier/frp/releases/download/v%s/frp_%s_windows_%s.zip", frpVer, frpVer, arch)
 		if _, err := DownloadAndExtractZipWithFallback(ctx, DownloadOptions{
 			Name:         "frpc",
 			URL:          u,
 			DestPath:     dest,
+			PartPath:     partPath,
 			MinBytes:     64 * 1024,
 			ExpectBinary: true,
 			OnProgress:   onProgress,
@@ -576,6 +582,7 @@ func ensureFrpc(ctx context.Context, artifactDir string, onProgress func(Downloa
 		Name:         "frpc",
 		URL:          u,
 		DestPath:     dest,
+		PartPath:     partPath,
 		MinBytes:     64 * 1024,
 		ExpectBinary: true,
 		OnProgress:   onProgress,
@@ -616,10 +623,12 @@ func ensureTailscaleOrTsfunnel(ctx context.Context, artifactDir string, onProgre
 	}
 	u := "https://github.com/ssesweb/local-mcp/releases/latest/download/" + asset
 	dest := targetBinPath(artifactDir, "localmcp-tsfunnel")
+	partPath := filepath.Join(filepath.Dir(dest), ".localmcp-tsfunnel.part")
 	if _, err := DownloadFileWithFallback(ctx, DownloadOptions{
 		Name:         "localmcp-tsfunnel",
 		URL:          u,
 		DestPath:     dest,
+		PartPath:     partPath,
 		MinBytes:     64 * 1024,
 		ExpectBinary: true,
 		OnProgress:   onProgress,
@@ -652,10 +661,12 @@ func ensureSSH(ctx context.Context, artifactDir string, onProgress func(Download
 	}
 	u := "https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/" + asset
 	dest := targetBinPath(artifactDir, "ssh")
+	partPath := filepath.Join(filepath.Dir(dest), ".ssh.part")
 	if _, err := DownloadAndExtractZipWithFallback(ctx, DownloadOptions{
 		Name:                 "ssh",
 		URL:                  u,
 		DestPath:             dest,
+		PartPath:             partPath,
 		MinBytes:             64 * 1024,
 		ExpectBinary:         true,
 		ExtractCompanionDLLs: true,

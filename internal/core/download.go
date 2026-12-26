@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,6 +56,9 @@ type DownloadOptions struct {
 	MinSpeedBytesPerSec  int64         // low-speed cutoff when fallback mirrors remain (0 = default 64 KB/s, <0 = disable)
 	MinSpeedWarmup       time.Duration // grace period before enforcing MinSpeedBytesPerSec (0 = default 6s)
 	DisableProbe         bool          // skip parallel fastest-mirror probe
+	MaxConcurrency       int           // max parallel Range workers (0 = default 6 or LOCALMCP_DOWNLOAD_CONCURRENCY, 1 = sequential)
+	ParallelMinBytes     int64         // minimum file size for parallel multi-range mode (0 = default 1 MiB)
+	DisableParallel      bool          // force sequential single-stream download
 	OnProgress           func(DownloadProgress)
 }
 
@@ -70,20 +74,35 @@ type downloadCandidate struct {
 	URL          string
 	MirrorPrefix string
 	Direct       bool
+	BypassProxy  bool
+	Custom       bool
+}
+
+type probedCandidateInfo struct {
+	OK               bool
+	RangeOK          bool
+	TotalBytes       int64
+	SampleBytes      int
+	Elapsed          time.Duration
+	SpeedBytesPerSec float64
 }
 
 var (
+	// Ordered Mainland China verified Range-capable GitHub mirrors (updated & benchmarked).
 	defaultGitHubMirrors = []string{
-		"https://gh-proxy.org/",
-		"https://gh-proxy.com/",
-		"https://hk.gh-proxy.com/",
-		"https://cdn.gh-proxy.com/",
+		"https://edgeone.gh-proxy.org/",
+		"https://cdn.gh-proxy.org/",
 		"https://ghproxy.net/",
-		"https://ghfast.top/",
+		"https://cdn.gh-proxy.com/",
+		"https://gh-proxy.com/",
+		"https://fastgit.cc/",
+		"https://hk.gh-proxy.com/",
+		"https://gh-proxy.org/",
 	}
 
 	preferredMirrorMu sync.RWMutex
-	preferredMirror   string // "" = none remembered, "direct" = direct worked, or mirror prefix URL
+	preferredMirror   string   // "" = none remembered, "direct" = direct worked, or mirror prefix URL
+	preferredMirrors  []string // ranked healthy sources from recent probes/downloads
 	failedMirrorUntil = map[string]time.Time{}
 )
 
@@ -98,15 +117,35 @@ func candidateSourceKey(c downloadCandidate) string {
 }
 
 func rememberDownloadSource(c downloadCandidate) {
-	key := candidateSourceKey(c)
-	preferredMirrorMu.Lock()
-	if c.Direct {
-		preferredMirror = "direct"
-	} else if c.MirrorPrefix != "" {
-		preferredMirror = c.MirrorPrefix
+	rememberDownloadSources([]downloadCandidate{c})
+}
+
+func rememberDownloadSources(cands []downloadCandidate) {
+	if len(cands) == 0 {
+		return
 	}
-	delete(failedMirrorUntil, key)
-	preferredMirrorMu.Unlock()
+	preferredMirrorMu.Lock()
+	defer preferredMirrorMu.Unlock()
+
+	ranked := make([]string, 0, len(cands))
+	seen := make(map[string]bool, len(cands))
+	for _, c := range cands {
+		key := candidateSourceKey(c)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		delete(failedMirrorUntil, key)
+		if c.Direct {
+			ranked = append(ranked, "direct")
+		} else if c.MirrorPrefix != "" {
+			ranked = append(ranked, c.MirrorPrefix)
+		}
+	}
+	if len(ranked) > 0 {
+		preferredMirror = ranked[0]
+		preferredMirrors = ranked
+	}
 }
 
 func markDownloadSourceFailed(c downloadCandidate) {
@@ -115,6 +154,15 @@ func markDownloadSourceFailed(c downloadCandidate) {
 	failedMirrorUntil[key] = time.Now().Add(5 * time.Minute)
 	if preferredMirror == key {
 		preferredMirror = ""
+	}
+	if len(preferredMirrors) > 0 {
+		filtered := preferredMirrors[:0]
+		for _, m := range preferredMirrors {
+			if m != key {
+				filtered = append(filtered, m)
+			}
+		}
+		preferredMirrors = filtered
 	}
 	preferredMirrorMu.Unlock()
 }
@@ -134,9 +182,17 @@ func getRememberedDownloadSource() string {
 	return v
 }
 
+func getRememberedDownloadSources() []string {
+	preferredMirrorMu.RLock()
+	cp := append([]string(nil), preferredMirrors...)
+	preferredMirrorMu.RUnlock()
+	return cp
+}
+
 func resetRememberedDownloadSource() {
 	preferredMirrorMu.Lock()
 	preferredMirror = ""
+	preferredMirrors = nil
 	failedMirrorUntil = map[string]time.Time{}
 	preferredMirrorMu.Unlock()
 }
@@ -227,34 +283,42 @@ func buildGitHubDownloadCandidates(rawURL string) []downloadCandidate {
 		seen[c.URL] = true
 		out = append(out, c)
 	}
-	makeMirror := func(prefix string) downloadCandidate {
+	makeMirror := func(prefix string, custom bool) downloadCandidate {
 		return downloadCandidate{
 			Label:        mirrorLabel(prefix),
 			URL:          prefix + rawURL,
 			MirrorPrefix: prefix,
+			// Public CN mirrors connect directly without double-hopping through an overseas proxy.
+			BypassProxy: !custom,
+			Custom:      custom,
 		}
 	}
 
 	// 1. Explicit custom mirrors first.
 	for _, m := range customMirrors {
-		add(makeMirror(m))
+		add(makeMirror(m, true))
 	}
 
-	// 2. Remembered working source (skip if system proxy is active and direct should lead).
+	// 2. Remembered working source(s) (if system proxy is active, direct stays competitive at the front).
 	hasProxy := DetectSystemProxy().HasProxy()
-	remembered := getRememberedDownloadSource()
-	if remembered == "direct" || hasProxy {
+	rememberedList := getRememberedDownloadSources()
+	if hasProxy {
 		add(direct)
-	} else if remembered != "" {
-		add(makeMirror(remembered))
+	}
+	for _, rem := range rememberedList {
+		if rem == "direct" {
+			add(direct)
+		} else if rem != "" {
+			add(makeMirror(rem, false))
+		}
 	}
 
-	// 3. Direct URL.
+	// 3. Direct URL (via system proxy when configured).
 	add(direct)
 
-	// 4. Built-in mirrors.
+	// 4. Built-in Mainland China acceleration mirrors (direct transport).
 	for _, m := range defaultGitHubMirrors {
-		add(makeMirror(m))
+		add(makeMirror(m, false))
 	}
 
 	// Demote recently failed sources to the end so healthy mirrors are tried first,
@@ -276,9 +340,24 @@ func buildGitHubDownloadCandidates(rawURL string) []downloadCandidate {
 	return out
 }
 
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
 // newDownloadHTTPClient constructs an HTTP client that respects env + OS system proxy
 // and uses bounded dial/TLS/header timeouts without prematurely killing long transfers.
 func newDownloadHTTPClient(dialTimeout, headerTimeout time.Duration) *http.Client {
+	return newDownloadHTTPClientWithOptions(dialTimeout, headerTimeout, false, true)
+}
+
+func newDownloadHTTPClientWithOptions(dialTimeout, headerTimeout time.Duration, bypassProxy, disableCompression bool) *http.Client {
 	if dialTimeout <= 0 {
 		dialTimeout = 8 * time.Second
 	}
@@ -293,22 +372,36 @@ func newDownloadHTTPClient(dialTimeout, headerTimeout time.Duration) *http.Clien
 	tr.DialContext = dialer.DialContext
 	tr.TLSHandshakeTimeout = dialTimeout
 	tr.ResponseHeaderTimeout = headerTimeout
-	tr.Proxy = func(req *http.Request) (*url.URL, error) {
-		if u, err := http.ProxyFromEnvironment(req); err == nil && u != nil {
-			return u, nil
+	tr.DisableCompression = disableCompression
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 12
+	tr.MaxConnsPerHost = 16
+	tr.ReadBufferSize = 128 * 1024
+	tr.WriteBufferSize = 64 * 1024
+	tr.ForceAttemptHTTP2 = true
+	if bypassProxy {
+		tr.Proxy = nil
+	} else {
+		tr.Proxy = func(req *http.Request) (*url.URL, error) {
+			if req != nil && req.URL != nil && isLoopbackHost(req.URL.Hostname()) {
+				return nil, nil
+			}
+			if u, err := http.ProxyFromEnvironment(req); err == nil && u != nil {
+				return u, nil
+			}
+			p := DetectSystemProxy()
+			if !p.HasProxy() {
+				return nil, nil
+			}
+			raw := p.HTTPSProxy
+			if req.URL != nil && req.URL.Scheme == "http" && p.HTTPProxy != "" {
+				raw = p.HTTPProxy
+			}
+			if raw == "" {
+				raw = p.EffectiveURL()
+			}
+			return url.Parse(raw)
 		}
-		p := DetectSystemProxy()
-		if !p.HasProxy() {
-			return nil, nil
-		}
-		raw := p.HTTPSProxy
-		if req.URL != nil && req.URL.Scheme == "http" && p.HTTPProxy != "" {
-			raw = p.HTTPProxy
-		}
-		if raw == "" {
-			raw = p.EffectiveURL()
-		}
-		return url.Parse(raw)
 	}
 	return &http.Client{Transport: tr}
 }
@@ -392,12 +485,12 @@ func copyStreamWithProgress(
 		cfg = extra[0]
 	}
 	if cfg.minSpeed > 0 && cfg.minSpeedWarmup <= 0 {
-		cfg.minSpeedWarmup = 12 * time.Second
+		cfg.minSpeedWarmup = 6 * time.Second
 	}
 
 	limited := io.LimitReader(body, maxBytes)
 	hasher := sha256.New()
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, 128*1024)
 	head = make([]byte, 0, 512)
 
 	startTime := time.Now()
@@ -484,101 +577,212 @@ func copyStreamWithProgress(
 	return written, head, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-// probeFastestCandidates races up to 5 candidates in parallel using a 1-byte Range GET
-// to quickly promote the fastest reachable mirror and demote dead/blocked sources.
+// probeFastestCandidates races candidate mirrors in parallel using a 64 KiB Range GET
+// to rank all reachable mirrors by real throughput + Range capability and demote dead sources.
 func probeFastestCandidates(ctx context.Context, candidates []downloadCandidate, expectNonHTML bool) []downloadCandidate {
-	if len(candidates) <= 1 {
-		return candidates
+	ordered, _ := probeCandidatesDetailed(ctx, candidates, expectNonHTML, "", false)
+	return ordered
+}
+
+func probeCandidatesDetailed(
+	ctx context.Context,
+	candidates []downloadCandidate,
+	expectNonHTML bool,
+	archiveFormat string,
+	expectBinary bool,
+) ([]downloadCandidate, map[string]probedCandidateInfo) {
+	if len(candidates) == 0 {
+		return candidates, nil
 	}
 	probeCount := len(candidates)
-	if probeCount > 5 {
-		probeCount = 5
+	if probeCount > 10 {
+		probeCount = 10
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	probeCtx, cancel := context.WithTimeout(ctx, 4200*time.Millisecond)
 	defer cancel()
 
 	type probeResult struct {
-		idx     int
-		ok      bool
-		rangeOK bool
+		idx  int
+		info probedCandidateInfo
 	}
 	resCh := make(chan probeResult, probeCount)
-	client := newDownloadHTTPClient(3*time.Second, 3*time.Second)
+	directClient := newDownloadHTTPClientWithOptions(3500*time.Millisecond, 3500*time.Millisecond, true, true)
+	proxyClient := newDownloadHTTPClientWithOptions(3500*time.Millisecond, 3500*time.Millisecond, false, true)
 
 	for i := 0; i < probeCount; i++ {
 		go func(idx int, c downloadCandidate) {
+			started := time.Now()
 			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, c.URL, nil)
 			if err != nil {
-				resCh <- probeResult{idx: idx, ok: false}
+				resCh <- probeResult{idx: idx}
 				return
 			}
 			req.Header.Set("User-Agent", "local-mcp-go/"+Version)
-			req.Header.Set("Range", "bytes=0-0")
+			req.Header.Set("Range", "bytes=0-65535")
+			client := proxyClient
+			if c.BypassProxy {
+				client = directClient
+			}
 			resp, err := client.Do(req)
 			if err != nil {
-				resCh <- probeResult{idx: idx, ok: false}
+				resCh <- probeResult{idx: idx}
 				return
 			}
-			ok := (resp.StatusCode == http.StatusPartialContent || resp.StatusCode == http.StatusOK) &&
-				!(expectNonHTML && isHTMLResponse(resp.Header.Get("Content-Type"), nil))
-			rangeOK := ok && resp.StatusCode == http.StatusPartialContent
+			if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
+				resCh <- probeResult{idx: idx}
+				return
+			}
+			if expectNonHTML && isHTMLResponse(resp.Header.Get("Content-Type"), nil) {
+				_ = resp.Body.Close()
+				resCh <- probeResult{idx: idx}
+				return
+			}
+			sample, rerr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 			_ = resp.Body.Close()
-			resCh <- probeResult{idx: idx, ok: ok, rangeOK: rangeOK}
+			if rerr != nil && len(sample) == 0 {
+				resCh <- probeResult{idx: idx}
+				return
+			}
+			if expectNonHTML && len(sample) > 0 && isHTMLResponse(resp.Header.Get("Content-Type"), sample[:min(len(sample), 512)]) {
+				resCh <- probeResult{idx: idx}
+				return
+			}
+			if archiveFormat != "" && len(sample) >= 4 && validateArchiveMagic(archiveFormat, sample) != nil {
+				resCh <- probeResult{idx: idx}
+				return
+			}
+			if expectBinary && len(sample) >= 4 && validateBinaryMagic(sample) != nil {
+				resCh <- probeResult{idx: idx}
+				return
+			}
+
+			elapsed := time.Since(started)
+			if elapsed < time.Millisecond {
+				elapsed = time.Millisecond
+			}
+			rangeOK := resp.StatusCode == http.StatusPartialContent
+			var totalBytes int64
+			if rangeOK {
+				if t, ok := parseContentRangeTotal(resp.Header.Get("Content-Range"), 0); ok && t > 0 {
+					totalBytes = t
+				}
+			} else if resp.ContentLength > 0 {
+				totalBytes = resp.ContentLength
+			}
+			spd := float64(len(sample)) / elapsed.Seconds()
+			resCh <- probeResult{
+				idx: idx,
+				info: probedCandidateInfo{
+					OK:               true,
+					RangeOK:          rangeOK,
+					TotalBytes:       totalBytes,
+					SampleBytes:      len(sample),
+					Elapsed:          elapsed,
+					SpeedBytesPerSec: spd,
+				},
+			}
 		}(i, candidates[i])
 	}
 
-	winner := -1
-	fallbackWinner := -1
+	results := make(map[int]probedCandidateInfo, probeCount)
+	rangeWinners := 0
+	var graceTimer <-chan time.Time
 	var fallbackTimer <-chan time.Time
-	failed := make(map[int]bool, probeCount)
+
 	for received := 0; received < probeCount; received++ {
 		select {
 		case r := <-resCh:
-			if r.rangeOK {
-				winner = r.idx
-				cancel()
-			} else if r.ok {
-				if fallbackWinner < 0 {
-					fallbackWinner = r.idx
-					// Wait briefly to see if a Range-capable (206) mirror responds right behind it.
-					fallbackTimer = time.After(400 * time.Millisecond)
+			results[r.idx] = r.info
+			if r.info.RangeOK {
+				rangeWinners++
+				if rangeWinners == 1 {
+					// After first 206 mirror responds, wait briefly so peer mirrors can also finish
+					// for multi-mirror striping (short grace if super fast, slightly longer for CN mirrors).
+					grace := 600 * time.Millisecond
+					if r.info.Elapsed < 80*time.Millisecond || r.info.SpeedBytesPerSec >= 2*1024*1024 {
+						grace = 140 * time.Millisecond
+					}
+					graceTimer = time.After(grace)
+				} else if rangeWinners >= 4 {
+					// Already have 4 live Range mirrors — plenty for full-speed striping!
+					cancel()
+					received = probeCount
 				}
-			} else {
-				failed[r.idx] = true
+			} else if r.info.OK && rangeWinners == 0 && fallbackTimer == nil {
+				fallbackTimer = time.After(450 * time.Millisecond)
 			}
-		case <-fallbackTimer:
-			winner = fallbackWinner
+		case <-graceTimer:
 			cancel()
+			received = probeCount
+		case <-fallbackTimer:
+			if rangeWinners == 0 {
+				cancel()
+				received = probeCount
+			}
 		case <-probeCtx.Done():
 			received = probeCount
 		}
-		if winner >= 0 {
-			break
-		}
-	}
-	if winner < 0 && fallbackWinner >= 0 {
-		winner = fallbackWinner
 	}
 
-	if winner <= 0 && len(failed) == 0 {
-		return candidates
+	probedMap := make(map[string]probedCandidateInfo, len(results))
+	var goodIdx []int
+	var failedIdx []int
+	for i := 0; i < probeCount; i++ {
+		info, seen := results[i]
+		if seen && info.OK {
+			probedMap[candidates[i].URL] = info
+			goodIdx = append(goodIdx, i)
+		} else if seen && !info.OK {
+			failedIdx = append(failedIdx, i)
+		}
 	}
+
+	if len(goodIdx) == 0 && len(failedIdx) == 0 {
+		return candidates, probedMap
+	}
+
+	sort.SliceStable(goodIdx, func(a, b int) bool {
+		ia := results[goodIdx[a]]
+		ib := results[goodIdx[b]]
+		if ia.RangeOK != ib.RangeOK {
+			return ia.RangeOK
+		}
+		// When both transferred real multi-KB samples, rank by actual measured throughput.
+		if ia.SampleBytes >= 8*1024 && ib.SampleBytes >= 8*1024 {
+			return ia.SpeedBytesPerSec > ib.SpeedBytesPerSec
+		}
+		return ia.Elapsed < ib.Elapsed
+	})
+
+	used := make(map[int]bool, len(candidates))
 	reordered := make([]downloadCandidate, 0, len(candidates))
-	if winner >= 0 {
-		reordered = append(reordered, candidates[winner])
+	for _, i := range goodIdx {
+		reordered = append(reordered, candidates[i])
+		used[i] = true
 	}
-	for i, c := range candidates {
-		if i == winner || failed[i] {
+	for i := 0; i < len(candidates); i++ {
+		if used[i] {
 			continue
 		}
-		reordered = append(reordered, c)
-	}
-	for i, c := range candidates {
-		if i != winner && failed[i] {
-			reordered = append(reordered, c)
+		isFailed := false
+		for _, fi := range failedIdx {
+			if fi == i {
+				isFailed = true
+				break
+			}
+		}
+		if !isFailed {
+			reordered = append(reordered, candidates[i])
+			used[i] = true
 		}
 	}
-	return reordered
+	for _, i := range failedIdx {
+		if !used[i] {
+			reordered = append(reordered, candidates[i])
+		}
+	}
+	return reordered, probedMap
 }
 
 func parseContentRangeTotal(header string, expectedStart int64) (int64, bool) {
@@ -684,7 +888,9 @@ func DownloadFileWithFallback(ctx context.Context, opts DownloadOptions) (Downlo
 	}
 
 	expectNonHTML := opts.ExpectBinary || opts.ArchiveFormat != ""
-	if len(candidates) > 1 && !opts.DisableProbe && getRememberedDownloadSource() == "" && isGitHubDownloadURL(opts.URL) {
+	var probed map[string]probedCandidateInfo
+	shouldProbe := !opts.DisableProbe && (len(candidates) > 1 && isGitHubDownloadURL(opts.URL) || (len(candidates) == 1 && (opts.ParallelMinBytes > 0 || opts.MaxConcurrency > 1)))
+	if shouldProbe {
 		if opts.OnProgress != nil {
 			opts.OnProgress(DownloadProgress{
 				Name:          opts.Name,
@@ -692,13 +898,13 @@ func DownloadFileWithFallback(ctx context.Context, opts DownloadOptions) (Downlo
 				Stage:         "probing",
 			})
 		}
-		candidates = probeFastestCandidates(ctx, candidates, expectNonHTML)
+		candidates, probed = probeCandidatesDetailed(ctx, candidates, expectNonHTML, opts.ArchiveFormat, opts.ExpectBinary)
 	}
 
 	defaultMinSpeed := opts.MinSpeedBytesPerSec == 0
 	minSpeed := opts.MinSpeedBytesPerSec
 	if minSpeed == 0 {
-		minSpeed = 32 * 1024 // 32 KB/s low-speed fallback when other mirrors remain
+		minSpeed = 64 * 1024 // 64 KB/s low-speed fallback when other mirrors remain
 	} else if minSpeed < 0 {
 		minSpeed = 0
 	}
@@ -710,6 +916,25 @@ func DownloadFileWithFallback(ctx context.Context, opts DownloadOptions) (Downlo
 		defer os.Remove(partPath)
 	} else if err := os.MkdirAll(filepath.Dir(partPath), 0o755); err != nil {
 		return DownloadResult{}, err
+	}
+
+	// Determine consensus total file size from probe results for parallel multi-range acceleration
+	// (prevents a single stale-cached mirror from poisoning the target size).
+	var probedTotal int64
+	sizeVotes := make(map[int64]int)
+	bestVotes := 0
+	for _, c := range candidates {
+		if info, ok := probed[c.URL]; ok && info.RangeOK && info.TotalBytes > 0 {
+			sizeVotes[info.TotalBytes]++
+			if sizeVotes[info.TotalBytes] > bestVotes {
+				bestVotes = sizeVotes[info.TotalBytes]
+				probedTotal = info.TotalBytes
+			}
+		}
+	}
+	parallelMinBytes := opts.ParallelMinBytes
+	if parallelMinBytes <= 0 {
+		parallelMinBytes = defaultParallelMinBytes
 	}
 
 	var partSize int64
@@ -735,6 +960,9 @@ func DownloadFileWithFallback(ctx context.Context, opts DownloadOptions) (Downlo
 	}
 
 	var knownTotal int64
+	if probedTotal > 0 {
+		knownTotal = probedTotal
+	}
 	var attemptErrs []string
 	var nonRangeFallbacks []downloadCandidate
 	nonRangeSeen := make(map[string]bool)
@@ -785,8 +1013,38 @@ func DownloadFileWithFallback(ctx context.Context, opts DownloadOptions) (Downlo
 			_ = os.Remove(partPath)
 			return DownloadResult{}, false, err
 		}
-		rememberDownloadSource(cand)
+		if cand.URL != "" {
+			rememberDownloadSource(cand)
+		}
 		return DownloadResult{Source: cand.Label, Bytes: finalBytes, SHA256: sumHex}, true, nil
+	}
+
+	// Fast path: Parallel Multi-Range Work-Stealing + Multi-Mirror Striping when >= parallelMinBytes.
+	// Skip parallel if a legacy sequential linear .part prefix already exists without .chunks.json.
+	hasLinearPrefix := persistentPart && partSize > 0
+	if hasLinearPrefix {
+		if _, err := os.Stat(partPath + ".chunks.json"); err == nil {
+			hasLinearPrefix = false
+		}
+	}
+	if !opts.DisableParallel && !hasLinearPrefix && probedTotal >= parallelMinBytes && resolveDownloadConcurrency(opts) > 1 {
+		if srcLabel, ok, pErr := downloadParallelMultiRange(ctx, opts, candidates, probed, probedTotal, partPath, persistentPart, expectNonHTML); pErr != nil {
+			return DownloadResult{}, pErr
+		} else if ok {
+			res, finOK, finErr := finalizePart(downloadCandidate{Label: srcLabel}, true, "", nil, "", probedTotal)
+			if finErr != nil {
+				return DownloadResult{}, finErr
+			}
+			if finOK {
+				return res, nil
+			}
+		} else {
+			// Parallel aborted; reset sparse part file before falling back cleanly to sequential pass.
+			if _, statErr := os.Stat(partPath + ".chunks.json"); statErr != nil {
+				_ = os.Remove(partPath)
+				partSize = 0
+			}
+		}
 	}
 
 	runAttempt := func(cand downloadCandidate, idx, totalCands int, allowRestartFromZero bool) (DownloadResult, bool, error) {
@@ -821,7 +1079,7 @@ func DownloadFileWithFallback(ctx context.Context, opts DownloadOptions) (Downlo
 			}
 
 			dialTimeout, headerTimeout := candidateTimeouts(cand, idx, totalCands)
-			client := newDownloadHTTPClient(dialTimeout, headerTimeout)
+			client := newDownloadHTTPClientWithOptions(dialTimeout, headerTimeout, cand.BypassProxy, true)
 
 			attemptCtx, attemptCancel := context.WithCancel(ctx)
 			req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, cand.URL, nil)
@@ -1231,53 +1489,98 @@ func DownloadAndExtractTarGzWithFallback(ctx context.Context, opts DownloadOptio
 }
 
 // FetchBytesWithFallback fetches small text/metadata resources (such as checksums.txt)
-// using system proxy and GitHub mirror fallback.
+// using parallel candidate racing with system proxy & GitHub mirror fallback so blocked direct
+// GitHub connections never stall Mainland China users.
 func FetchBytesWithFallback(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
 	if maxBytes <= 0 {
 		maxBytes = 2 * 1024 * 1024
 	}
 	candidates := buildGitHubDownloadCandidates(rawURL)
-	var attemptErrs []string
-	for idx, cand := range candidates {
-		if ctx.Err() != nil {
-			return nil, "", ctx.Err()
-		}
-		dialTimeout, headerTimeout := candidateTimeouts(cand, idx, len(candidates))
-		client := newDownloadHTTPClient(dialTimeout, headerTimeout)
-		reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cand.URL, nil)
+	if len(candidates) == 0 {
+		return nil, "", formatDownloadFailure("", rawURL, "", nil)
+	}
+
+	fetchOne := func(reqCtx context.Context, cand downloadCandidate, idx, total int) ([]byte, error) {
+		dialTimeout, headerTimeout := candidateTimeouts(cand, idx, total)
+		client := newDownloadHTTPClientWithOptions(dialTimeout, headerTimeout, cand.BypassProxy, false)
+		cCtx, cancel := context.WithTimeout(reqCtx, 15*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(cCtx, http.MethodGet, cand.URL, nil)
 		if err != nil {
-			cancel()
-			attemptErrs = append(attemptErrs, fmt.Sprintf("%s: %s", cand.Label, shortDownloadErr(err)))
-			continue
+			return nil, err
 		}
 		req.Header.Set("User-Agent", "local-mcp-go/"+Version)
 		resp, err := client.Do(req)
 		if err != nil {
-			cancel()
-			attemptErrs = append(attemptErrs, fmt.Sprintf("%s: %s", cand.Label, shortDownloadErr(err)))
-			continue
+			return nil, err
 		}
+		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			_ = resp.Body.Close()
-			cancel()
-			attemptErrs = append(attemptErrs, fmt.Sprintf("%s: HTTP %d", cand.Label, resp.StatusCode))
-			continue
+			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 		var buf bytes.Buffer
-		_, head, _, copyErr := copyStreamWithProgress(cancel, resp.Body, &buf, maxBytes, resp.ContentLength, 12*time.Second, nil)
-		_ = resp.Body.Close()
-		cancel()
+		_, head, _, copyErr := copyStreamWithProgress(cancel, resp.Body, &buf, maxBytes, resp.ContentLength, 10*time.Second, nil)
 		if copyErr != nil {
-			attemptErrs = append(attemptErrs, fmt.Sprintf("%s: %s", cand.Label, shortDownloadErr(copyErr)))
-			continue
+			return nil, copyErr
 		}
 		if isHTMLResponse(resp.Header.Get("Content-Type"), head) {
-			attemptErrs = append(attemptErrs, fmt.Sprintf("%s: unexpected HTML response", cand.Label))
-			continue
+			return nil, fmt.Errorf("unexpected HTML response")
 		}
-		rememberDownloadSource(cand)
-		return buf.Bytes(), cand.Label, nil
+		return buf.Bytes(), nil
+	}
+
+	// Race up to 4 top candidates in parallel (small 250ms head-start for candidate 0 if remembered).
+	raceCount := len(candidates)
+	if raceCount > 4 {
+		raceCount = 4
+	}
+	type raceRes struct {
+		cand downloadCandidate
+		data []byte
+		err  error
+	}
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+	ch := make(chan raceRes, raceCount)
+	stagger := getRememberedDownloadSource() != ""
+	for i := 0; i < raceCount; i++ {
+		go func(idx int, c downloadCandidate) {
+			if idx > 0 && stagger {
+				select {
+				case <-time.After(250 * time.Millisecond):
+				case <-raceCtx.Done():
+					ch <- raceRes{cand: c, err: raceCtx.Err()}
+					return
+				}
+			}
+			data, err := fetchOne(raceCtx, c, idx, len(candidates))
+			ch <- raceRes{cand: c, data: data, err: err}
+		}(i, candidates[i])
+	}
+
+	var attemptErrs []string
+	for received := 0; received < raceCount; received++ {
+		r := <-ch
+		if r.err == nil {
+			raceCancel()
+			rememberDownloadSource(r.cand)
+			return r.data, r.cand.Label, nil
+		}
+		attemptErrs = append(attemptErrs, fmt.Sprintf("%s: %s", r.cand.Label, shortDownloadErr(r.err)))
+	}
+
+	// Sequential fallback for any remaining candidates beyond the raced top 4.
+	for idx := raceCount; idx < len(candidates); idx++ {
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		cand := candidates[idx]
+		data, err := fetchOne(ctx, cand, idx, len(candidates))
+		if err == nil {
+			rememberDownloadSource(cand)
+			return data, cand.Label, nil
+		}
+		attemptErrs = append(attemptErrs, fmt.Sprintf("%s: %s", cand.Label, shortDownloadErr(err)))
 	}
 	return nil, "", formatDownloadFailure("", rawURL, "", attemptErrs)
 }

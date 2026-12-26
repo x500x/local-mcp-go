@@ -586,6 +586,7 @@ var (
 		"LOCALMCP_DEVICE_NAME":            {},
 		"LOCALMCP_GITHUB_MIRROR":          {},
 		"LOCAL_MCP_GITHUB_MIRROR":         {},
+		"LOCALMCP_DOWNLOAD_CONCURRENCY":   {},
 		"LOCALMCP_UPDATE_REPO":            {},
 		"LOCALMCP_UPDATE_API_BASE":        {},
 		"LOCAL_MCP_CF_PROTOCOL":           {},

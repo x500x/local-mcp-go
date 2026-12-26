@@ -257,80 +257,129 @@ func extractReleaseTagFromLocation(loc string) string {
 }
 
 // fetchGithubLatestReleaseViaRedirect discovers the latest release tag via HTTP 302 redirect
-// on github.com/<repo>/releases/latest (with mirror fallback), bypassing api.github.com blocks
-// and unauthenticated rate limits.
+// on github.com/<repo>/releases/latest by racing candidates in parallel (bypassing api.github.com
+// blocks, unauthenticated rate limits, and sequential dead-mirror timeouts in Mainland China).
 func fetchGithubLatestReleaseViaRedirect(ctx context.Context, repo string) (*githubReleasePayload, error) {
 	latestURL := fmt.Sprintf("https://github.com/%s/releases/latest", repo)
 	candidates := buildGitHubDownloadCandidates(latestURL)
-	var lastErr error
-	for idx, cand := range candidates {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		dialTimeout, headerTimeout := candidateTimeouts(cand, idx, len(candidates))
-		client := newDownloadHTTPClient(dialTimeout, headerTimeout)
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("redirect lookup failed: no candidates")
+	}
+
+	probeOne := func(reqCtx context.Context, cand downloadCandidate, idx, total int) (string, error) {
+		dialTimeout, headerTimeout := candidateTimeouts(cand, idx, total)
+		client := newDownloadHTTPClientWithOptions(dialTimeout, headerTimeout, cand.BypassProxy, false)
 		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cand.URL, nil)
+		cCtx, cancel := context.WithTimeout(reqCtx, 8*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(cCtx, http.MethodGet, cand.URL, nil)
 		if err != nil {
-			cancel()
-			lastErr = err
-			continue
+			return "", err
 		}
 		req.Header.Set("User-Agent", "local-mcp-go/"+Version)
 		resp, err := client.Do(req)
 		if err != nil {
-			cancel()
-			lastErr = err
-			continue
+			return "", err
 		}
 		loc := resp.Header.Get("Location")
 		_ = resp.Body.Close()
-		cancel()
 
 		tag := extractReleaseTagFromLocation(loc)
 		if tag == "" {
-			lastErr = fmt.Errorf("%s: HTTP %d (no release tag redirect)", cand.Label, resp.StatusCode)
-			continue
+			return "", fmt.Errorf("%s: HTTP %d (no release tag redirect)", cand.Label, resp.StatusCode)
 		}
-		rememberDownloadSource(cand)
-		assetName := expectedAssetNames()[0]
-		dlBase := fmt.Sprintf("https://github.com/%s/releases/download/%s", repo, tag)
-		rel := &githubReleasePayload{
-			TagName: tag,
-			HTMLURL: fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, tag),
+		return tag, nil
+	}
+
+	raceCount := len(candidates)
+	if raceCount > 6 {
+		raceCount = 6
+	}
+	type redirRes struct {
+		cand downloadCandidate
+		tag  string
+		err  error
+	}
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+	ch := make(chan redirRes, raceCount)
+	for i := 0; i < raceCount; i++ {
+		go func(idx int, c downloadCandidate) {
+			tag, err := probeOne(raceCtx, c, idx, len(candidates))
+			ch <- redirRes{cand: c, tag: tag, err: err}
+		}(i, candidates[i])
+	}
+
+	var lastErr error
+	var winTag string
+	var winCand downloadCandidate
+	for received := 0; received < raceCount; received++ {
+		r := <-ch
+		if r.err == nil && r.tag != "" {
+			winTag = r.tag
+			winCand = r.cand
+			raceCancel()
+			break
 		}
-		rel.Assets = append(rel.Assets,
-			struct {
-				Name               string `json:"name"`
-				Size               int64  `json:"size"`
-				BrowserDownloadURL string `json:"browser_download_url"`
-			}{
-				Name:               assetName,
-				BrowserDownloadURL: dlBase + "/" + assetName,
-			},
-			struct {
-				Name               string `json:"name"`
-				Size               int64  `json:"size"`
-				BrowserDownloadURL string `json:"browser_download_url"`
-			}{
-				Name:               "checksums.txt",
-				BrowserDownloadURL: dlBase + "/checksums.txt",
-			},
-		)
-		return rel, nil
+		lastErr = r.err
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("redirect lookup failed")
+
+	// Sequential fallback for any remaining candidates beyond the raced top 6.
+	if winTag == "" {
+		for idx := raceCount; idx < len(candidates); idx++ {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			tag, err := probeOne(ctx, candidates[idx], idx, len(candidates))
+			if err == nil && tag != "" {
+				winTag = tag
+				winCand = candidates[idx]
+				break
+			}
+			lastErr = err
+		}
 	}
-	return nil, lastErr
+
+	if winTag == "" {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("redirect lookup failed")
+		}
+		return nil, lastErr
+	}
+
+	rememberDownloadSource(winCand)
+	assetName := expectedAssetNames()[0]
+	dlBase := fmt.Sprintf("https://github.com/%s/releases/download/%s", repo, winTag)
+	rel := &githubReleasePayload{
+		TagName: winTag,
+		HTMLURL: fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, winTag),
+	}
+	rel.Assets = append(rel.Assets,
+		struct {
+			Name               string `json:"name"`
+			Size               int64  `json:"size"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+		}{
+			Name:               assetName,
+			BrowserDownloadURL: dlBase + "/" + assetName,
+		},
+		struct {
+			Name               string `json:"name"`
+			Size               int64  `json:"size"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+		}{
+			Name:               "checksums.txt",
+			BrowserDownloadURL: dlBase + "/checksums.txt",
+		},
+	)
+	return rel, nil
 }
 
 // CheckSelfUpdate queries GitHub Releases for the configured repo (default x500x/local-mcp-go),
-// falling back to redirect-based discovery (with mirror fallback) when api.github.com is unreachable
-// or rate-limited, and to ssesweb/local-mcp if the Go repo has no published release yet.
+// racing api.github.com with mirror-backed redirect discovery so Mainland China users without a
+// proxy get fast version checks instead of waiting for api.github.com timeouts.
 func CheckSelfUpdate(ctx context.Context) SelfUpdateStatus {
 	repo := updateRepo()
 	apiBase := updateAPIBase()
@@ -346,12 +395,78 @@ func CheckSelfUpdate(ctx context.Context) SelfUpdateStatus {
 		State:          "idle",
 	}
 
-	rel, statusCode, err := fetchGithubLatestRelease(ctx, apiBase, repo)
-	if err != nil && statusCode != http.StatusNotFound && apiBase == "https://api.github.com" {
-		if redirRel, redirErr := fetchGithubLatestReleaseViaRedirect(ctx, repo); redirErr == nil {
-			rel = redirRel
-			err = nil
+	var (
+		rel        *githubReleasePayload
+		statusCode int
+		err        error
+	)
+	if apiBase == "https://api.github.com" {
+		type apiOut struct {
+			rel  *githubReleasePayload
+			code int
+			err  error
 		}
+		type redirOut struct {
+			rel *githubReleasePayload
+			err error
+		}
+		raceCtx, raceCancel := context.WithCancel(ctx)
+		apiCh := make(chan apiOut, 1)
+		redirCh := make(chan redirOut, 1)
+
+		go func() {
+			r, c, e := fetchGithubLatestRelease(raceCtx, apiBase, repo)
+			apiCh <- apiOut{rel: r, code: c, err: e}
+		}()
+		// Give api.github.com a 1.2s head-start so fast direct/proxy paths still get rich release notes;
+		// if blocked or slow in Mainland China, mirror redirect race starts immediately after.
+		go func() {
+			select {
+			case <-time.After(1200 * time.Millisecond):
+			case <-raceCtx.Done():
+				redirCh <- redirOut{err: raceCtx.Err()}
+				return
+			}
+			r, e := fetchGithubLatestReleaseViaRedirect(raceCtx, repo)
+			redirCh <- redirOut{rel: r, err: e}
+		}()
+
+		var apiDone, redirDone bool
+		var apiRes apiOut
+		var redirRes redirOut
+		for !apiDone || !redirDone {
+			select {
+			case apiRes = <-apiCh:
+				apiDone = true
+				if apiRes.err == nil && apiRes.rel != nil {
+					rel, statusCode, err = apiRes.rel, apiRes.code, nil
+					raceCancel()
+					apiDone, redirDone = true, true
+				} else if apiRes.code == http.StatusNotFound {
+					// Explicit 404: repo has no releases yet; abort redirect race and allow upstream fallback.
+					statusCode, err = apiRes.code, apiRes.err
+					raceCancel()
+					apiDone, redirDone = true, true
+				}
+			case redirRes = <-redirCh:
+				redirDone = true
+				if redirRes.err == nil && redirRes.rel != nil {
+					rel, statusCode, err = redirRes.rel, http.StatusOK, nil
+					raceCancel()
+					apiDone, redirDone = true, true
+				}
+			}
+		}
+		raceCancel()
+		if rel == nil && err == nil {
+			if apiRes.err != nil {
+				statusCode, err = apiRes.code, apiRes.err
+			} else {
+				err = redirRes.err
+			}
+		}
+	} else {
+		rel, statusCode, err = fetchGithubLatestRelease(ctx, apiBase, repo)
 	}
 	if err != nil && statusCode == http.StatusNotFound && repo != UpstreamFallbackRepo && os.Getenv("LOCALMCP_UPDATE_REPO") == "" {
 		// No GitHub Release published on x500x/local-mcp-go yet; fall back to upstream for version visibility.
