@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -197,6 +196,10 @@ func main() {
 	if err := fs.Parse(flagArgs); err != nil {
 		os.Exit(2)
 	}
+	visitedFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visitedFlags[f.Name] = true
+	})
 	if *showHelp || *showHelpShort {
 		printHelp()
 		return
@@ -207,24 +210,20 @@ func main() {
 	}
 
 	cwd, _ := os.Getwd()
-	if cwd == "" || cwd == "/" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			cwd = home
-			_ = os.Chdir(home)
-		}
-	}
-	workDir := cwd
+	exePath, _ := os.Executable()
 	var cliRoots []string
 	if len(rootFlags) > 0 {
-		cliRoots = core.NormalizeRoots(cwd, rootFlags)
-		if len(cliRoots) == 1 {
-			cand := cliRoots[0]
-			_, hasEnv := os.Stat(filepath.Join(cand, ".env"))
-			_, hasArt := os.Stat(filepath.Join(cand, ".mcp-artifacts"))
-			if hasEnv == nil || hasArt == nil {
-				workDir = cand
+		baseForRoots := cwd
+		if isUnusableSystemWorkDir(baseForRoots) {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				baseForRoots = home
 			}
 		}
+		cliRoots = core.NormalizeRoots(baseForRoots, rootFlags)
+	}
+	workDir, shouldChdir := resolveWorkDir(cwd, exePath, cliRoots, os.Getenv)
+	if shouldChdir && workDir != "" {
+		_ = os.Chdir(workDir)
 	}
 
 	switch cmd {
@@ -341,8 +340,6 @@ func main() {
 			fmt.Fprintf(os.Stderr, "Error: --lang must be auto|%s\n", strings.Join(i18n.SupportedCodes(), "|"))
 			os.Exit(2)
 		}
-		_ = os.Setenv("LOCALMCP_UI_LANGUAGE", normLang)
-		_ = os.Setenv("UI_LANGUAGE", normLang)
 		i18n.SetDefault(normLang)
 	}
 	_ = *resumeFlag
@@ -364,7 +361,7 @@ func main() {
 		childArgs = append(childArgs, "--foreground", "--no-open", "--hide-window")
 		c := core.HideWindow(exec.Command(exe, childArgs...))
 		c.Dir = workDir
-		c.Env = os.Environ()
+		c.Env = origEnv
 		if err := c.Start(); err != nil {
 			fmt.Fprintln(os.Stderr, "Error starting daemon:", err)
 			os.Exit(1)
@@ -432,7 +429,7 @@ func main() {
 	if *frpServer != "" {
 		overrides["FRP_SERVER_ADDR"] = strings.TrimSpace(*frpServer)
 	}
-	if *frpPort != 7000 && *frpPort > 0 {
+	if visitedFlags["frp-port"] && *frpPort > 0 {
 		overrides["FRP_SERVER_PORT"] = fmt.Sprintf("%d", *frpPort)
 	}
 	if *frpToken != "" {
@@ -470,6 +467,9 @@ func main() {
 	} else if *showTaskWindowsFlag {
 		overrides["HIDE_TASK_WINDOWS"] = "0"
 	}
+	if *debugFlag {
+		overrides["LOCAL_MCP_DEBUG"] = "1"
+	}
 	if *readOnly {
 		overrides["ALLOW_WRITES"] = "0"
 		overrides["ALLOW_SHELL"] = "0"
@@ -489,6 +489,11 @@ func main() {
 	}
 
 	cfg := core.NewRuntimeConfigWithOverrides(workDir, overrides)
+	envSyncer := newProcessEnvSyncer(origEnv)
+	envSyncer.Sync(cfg)
+	cfg.OnReload(func(_ core.ConfigState) {
+		envSyncer.Sync(cfg)
+	})
 
 	// Local stdio MCP server mode (stdin/stdout JSON-RPC 2.0, zero HTTP ports, zero stdout logs)
 	if cmd == "stdio" {
@@ -505,7 +510,10 @@ func main() {
 
 	// Ensure initial .env exists (or save CLI-provided overrides) so config persists across restarts
 	if _, err := os.Stat(cfg.State().EnvFilePath); os.IsNotExist(err) || len(overrides) > 0 {
-		_ = cfg.PersistToEnv()
+		if err := cfg.PersistToEnv(); err != nil {
+			fmt.Fprintf(os.Stderr, "[local-mcp-go] Warning: failed to persist %s: %v\n", cfg.State().EnvFilePath, err)
+			core.LogWarn("config", "failed to persist %s: %v", cfg.State().EnvFilePath, err)
+		}
 	}
 	srv := server.New(cfg)
 
@@ -584,6 +592,7 @@ func main() {
 			fmt.Printf("LocalMCP Go v%s listening on %s\n", cs.Version, base)
 		}
 		fmt.Printf("  Device ID:        %s\n", cs.DeviceID)
+		fmt.Printf("  Config (.env):    %s\n", cs.EnvFilePath)
 		fmt.Printf("  MCP Endpoint:     %s\n", curMcpURL)
 		fmt.Printf("  Admin Console:    %s\n", curAdminURL)
 	}
@@ -619,7 +628,7 @@ func main() {
 				return envVal
 			}
 			effFrpPort := st.FRPServerPort
-			if effFrpPort <= 0 || *frpPort != 7000 {
+			if effFrpPort <= 0 || visitedFlags["frp-port"] {
 				effFrpPort = *frpPort
 			}
 			effP2PPort := st.P2PPort
@@ -695,14 +704,18 @@ func main() {
 				cfg.UpdateState(func(s *core.ConfigState) {
 					s.HideWindow = nextHidden
 				})
-				_ = cfg.PersistToEnv()
+				if err := cfg.PersistToEnv(); err != nil {
+					core.LogWarn("config", "failed to persist %s: %v", cfg.State().EnvFilePath, err)
+				}
 			},
 			IsHideTaskWindows: func() bool { return cfg.State().HideTaskWindows },
 			OnToggleTaskWindows: func() {
 				cfg.UpdateState(func(s *core.ConfigState) {
 					s.HideTaskWindows = !s.HideTaskWindows
 				})
-				_ = cfg.PersistToEnv()
+				if err := cfg.PersistToEnv(); err != nil {
+					core.LogWarn("config", "failed to persist %s: %v", cfg.State().EnvFilePath, err)
+				}
 			},
 			OnQuit:            cancel,
 			OnBeforeTerminate: cleanupResources,
@@ -732,10 +745,7 @@ func main() {
 			if *foregroundFlag {
 				childArgs = append(childArgs, "--foreground")
 			}
-			if *debugFlag {
-		overrides["LOCAL_MCP_DEBUG"] = "1"
-	}
-	if *hideWindowFlag {
+			if *hideWindowFlag {
 				childArgs = append(childArgs, "--hide-window")
 			}
 			if prof != "" {

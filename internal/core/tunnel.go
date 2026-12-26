@@ -217,20 +217,20 @@ func NewTunnelManager(cfg *RuntimeConfig) *TunnelManager {
 	if frpPort <= 0 {
 		frpPort = 7000
 	}
-	return &TunnelManager{
+	tm := &TunnelManager{
 		config:    cfg,
 		status:    status,
 		mode:      mode,
 		cfStorm:   newCFCancelStormTracker(),
 		publicURL: pubBase,
 		opts: TunnelOptions{
-			Mode:       mode,
-			CFToken:    st.CFTunnelToken,
-			CFHostname: st.CFTunnelHostname,
-			FRPServer:  st.FRPServerAddr,
-			FRPPort:    frpPort,
-			FRPToken:   st.FRPAuthToken,
-			FRPDomain:  st.FRPCustomDomain,
+			Mode:            mode,
+			CFToken:         st.CFTunnelToken,
+			CFHostname:      st.CFTunnelHostname,
+			FRPServer:       st.FRPServerAddr,
+			FRPPort:         frpPort,
+			FRPToken:        st.FRPAuthToken,
+			FRPDomain:       st.FRPCustomDomain,
 			TSAuthKey:       st.TSAuthKey,
 			TSHostname:      st.TSHostname,
 			P2PPort:         st.P2PPort,
@@ -240,6 +240,43 @@ func NewTunnelManager(cfg *RuntimeConfig) *TunnelManager {
 			P2PExternalHost: st.P2PExternalHost,
 			P2PExternalPort: st.P2PExternalPort,
 		},
+	}
+	if cfg != nil {
+		cfg.OnReload(func(next ConfigState) {
+			tm.syncFromConfig(next)
+		})
+	}
+	return tm
+}
+
+func (tm *TunnelManager) syncFromConfig(st ConfigState) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	frpPort := st.FRPServerPort
+	if frpPort <= 0 {
+		frpPort = 7000
+	}
+	mode := st.TunnelMode
+	if mode == "" || st.ConnectionMode == "local" {
+		mode = "local"
+	}
+	tm.opts.CFToken = st.CFTunnelToken
+	tm.opts.CFHostname = st.CFTunnelHostname
+	tm.opts.FRPServer = st.FRPServerAddr
+	tm.opts.FRPPort = frpPort
+	tm.opts.FRPToken = st.FRPAuthToken
+	tm.opts.FRPDomain = st.FRPCustomDomain
+	tm.opts.TSAuthKey = st.TSAuthKey
+	tm.opts.TSHostname = st.TSHostname
+	tm.opts.P2PPort = st.P2PPort
+	tm.opts.P2PSignalURL = st.P2PSignalURL
+	tm.opts.P2PSTUNServers = st.P2PSTUNServers
+	tm.opts.P2PUPnP = st.P2PUPnP
+	tm.opts.P2PExternalHost = st.P2PExternalHost
+	tm.opts.P2PExternalPort = st.P2PExternalPort
+	if tm.status != "connected" && tm.status != "connecting" {
+		tm.mode = mode
+		tm.opts.Mode = mode
 	}
 }
 
@@ -773,6 +810,7 @@ func (m *TunnelManager) Stop() {
 	m.stopLocked()
 	m.status = "local"
 	m.mode = "local"
+	m.opts.Mode = "local"
 	m.resolvedProvider = ""
 	m.publicURL = ""
 	m.lastError = ""
@@ -1122,7 +1160,7 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 			for _, edge := range edges {
 				args = append(args, "--edge", edge)
 			}
-		} else if proto := cloudflareTunnelProtocol(); proto != "" && proto != "auto" {
+		} else if proto := cloudflareTunnelProtocolFor(m.config); proto != "" && proto != "auto" {
 			args = append(args, "--protocol", proto)
 		} else {
 			m.mu.Lock()
@@ -1769,7 +1807,17 @@ func (m *TunnelManager) triggerCancelStormRebuild(expectedGen uint64) {
 }
 
 func cloudflareTunnelProtocol() string {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("LOCAL_MCP_CF_PROTOCOL")))
+	return cloudflareTunnelProtocolFor(nil)
+}
+
+func cloudflareTunnelProtocolFor(cfg *RuntimeConfig) string {
+	raw := ""
+	if cfg != nil {
+		raw = cfg.EnvLookup("LOCAL_MCP_CF_PROTOCOL")
+	} else {
+		raw = os.Getenv("LOCAL_MCP_CF_PROTOCOL")
+	}
+	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {
 	case "http2", "quic", "auto":
 		return v

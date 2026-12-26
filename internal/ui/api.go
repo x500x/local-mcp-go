@@ -788,7 +788,9 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		u.tunnel.SaveOptions(req)
 		snap, err := u.tunnel.Start(context.Background(), req)
 		if err != nil {
-			_ = u.config.PersistToEnv()
+			if pErr := u.config.PersistToEnv(); pErr != nil {
+				core.LogWarn("config", "failed to persist %s after tunnel start error: %v", u.config.State().EnvFilePath, pErr)
+			}
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "tunnel": snap}, nil)
 			return
 		}
@@ -801,8 +803,11 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && p == "/api/ui/admin/tunnel/stop":
 		core.LogInfo("webui", "tunnel stop requested")
 		u.tunnel.Stop()
-		_ = u.config.PersistToEnv()
-		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "tunnel": u.tunnel.Snapshot()}, nil)
+		if err := u.config.PersistToEnv(); err != nil {
+			core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": t("api.err.save_env_failed", err.Error()), "tunnel": u.tunnel.Snapshot()}, nil)
+			return
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "tunnel": u.tunnel.Snapshot(), "savedAt": time.Now().Format(time.RFC3339)}, nil)
 
 	case r.Method == http.MethodPost && p == "/api/ui/admin/service":
 		var req struct {
@@ -888,7 +893,10 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 				st.PinnedSkills = req.PinnedSkills
 			}
 		})
-		_ = u.config.PersistToEnv()
+		if err := u.config.PersistToEnv(); err != nil {
+			core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": t("api.err.save_env_failed", err.Error())}, nil)
+			return
+		}
 		_, skills, sources := core.DiscoverSkillsDetailed(u.config.State())
 		u.slowMu.Lock()
 		u.slowCache.skills = skills
@@ -900,6 +908,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			"pinnedSkills":  u.config.State().PinnedSkills,
 			"skills":        skills,
 			"sources":       sources,
+			"savedAt":       time.Now().Format(time.RFC3339),
 		}, nil)
 
 	case r.Method == http.MethodGet && p == "/api/ui/admin/skills/list":

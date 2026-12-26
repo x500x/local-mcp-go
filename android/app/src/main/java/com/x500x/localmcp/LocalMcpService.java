@@ -367,18 +367,24 @@ public class LocalMcpService extends Service {
                 int bridgePort = bridgeServer.start();
                 bridge = bridgeServer;
 
-                ProcessBuilder pb = new ProcessBuilder(
-                    bin.getAbsolutePath(),
-                    "start",
-                    "--foreground",
-                    "--no-open",
-                    "--no-tray",
-                    "--port",
-                    String.valueOf(DEFAULT_PORT),
-                    "--full-control",
-                    "--root",
-                    storageRoot
-                );
+                File envFile = new File(workDir, ".env");
+                List<String> cmdArgs = new ArrayList<>();
+                cmdArgs.add(bin.getAbsolutePath());
+                cmdArgs.add("start");
+                cmdArgs.add("--foreground");
+                cmdArgs.add("--no-open");
+                cmdArgs.add("--no-tray");
+                if (envFile.isFile() && envFile.length() > 0) {
+                    // Preserve user-saved .env settings (port, permissions, roots, tunnel) across restarts.
+                    cmdArgs.add("--resume");
+                } else {
+                    cmdArgs.add("--port");
+                    cmdArgs.add(String.valueOf(DEFAULT_PORT));
+                    cmdArgs.add("--full-control");
+                    cmdArgs.add("--root");
+                    cmdArgs.add(storageRoot);
+                }
+                ProcessBuilder pb = new ProcessBuilder(cmdArgs);
                 pb.directory(workDir);
                 pb.redirectErrorStream(true);
 
@@ -418,6 +424,10 @@ public class LocalMcpService extends Service {
                             String parsed = text.substring(idx + marker.length()).trim();
                             if (parsed.startsWith("http://") || parsed.startsWith("https://")) {
                                 adminUrl = parsed;
+                                int adminIdx = parsed.indexOf("/admin");
+                                if (adminIdx > 0) {
+                                    updateNotification("Running on " + parsed.substring(0, adminIdx));
+                                }
                                 notifyListeners();
                             }
                         }

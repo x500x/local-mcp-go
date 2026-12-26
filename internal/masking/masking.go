@@ -120,6 +120,15 @@ type Manager struct {
 // NewManager loads masking settings from artifactDir/masking.json (falling back
 // to REDACT_* environment variables when masking.json does not yet exist).
 func NewManager(artifactDir string) *Manager {
+	return NewManagerWithEnv(artifactDir, os.Getenv)
+}
+
+// NewManagerWithEnv loads masking settings from artifactDir/masking.json, falling back
+// to envLookup (e.g. RuntimeConfig.EnvLookup so .env REDACT_* keys take effect).
+func NewManagerWithEnv(artifactDir string, envLookup func(string) string) *Manager {
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
 	m := &Manager{}
 	if strings.TrimSpace(artifactDir) != "" {
 		m.path = filepath.Join(artifactDir, ConfigFileName)
@@ -133,17 +142,17 @@ func NewManager(artifactDir string) *Manager {
 			}
 		}
 	}
-	m.settings = loadFromEnv()
+	m.settings = loadFromEnv(envLookup)
 	return m
 }
 
-func envBool(key string) bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+func envBool(envLookup func(string) string, key string) bool {
+	v := strings.ToLower(strings.TrimSpace(envLookup(key)))
 	return v == "1" || v == "true" || v == "yes" || v == "on"
 }
 
-func envCSV(key string) []string {
-	raw := strings.TrimSpace(os.Getenv(key))
+func envCSV(envLookup func(string) string, key string) []string {
+	raw := strings.TrimSpace(envLookup(key))
 	if raw == "" {
 		return nil
 	}
@@ -156,17 +165,17 @@ func envCSV(key string) []string {
 	return out
 }
 
-func loadFromEnv() Settings {
+func loadFromEnv(envLookup func(string) string) Settings {
 	st := Settings{
-		Redact:             envBool("REDACT"),
-		RedactShape:        envBool("REDACT_SHAPE"),
-		RedactPersonal:     envBool("REDACT_PERSONAL"),
-		RedactWords:        envCSV("REDACT_WORDS"),
-		RedactWordsAnyCase: envBool("REDACT_WORDS_ANY_CASE"),
-		RedactWordsWhole:   envBool("REDACT_WORDS_WHOLE"),
-		RedactAllow:        envCSV("REDACT_ALLOW"),
-		RedactImagesOff:    envBool("REDACT_IMAGES_OFF"),
-		RedactImagesStrict: envBool("REDACT_IMAGES_STRICT"),
+		Redact:             envBool(envLookup, "REDACT"),
+		RedactShape:        envBool(envLookup, "REDACT_SHAPE"),
+		RedactPersonal:     envBool(envLookup, "REDACT_PERSONAL"),
+		RedactWords:        envCSV(envLookup, "REDACT_WORDS"),
+		RedactWordsAnyCase: envBool(envLookup, "REDACT_WORDS_ANY_CASE"),
+		RedactWordsWhole:   envBool(envLookup, "REDACT_WORDS_WHOLE"),
+		RedactAllow:        envCSV(envLookup, "REDACT_ALLOW"),
+		RedactImagesOff:    envBool(envLookup, "REDACT_IMAGES_OFF"),
+		RedactImagesStrict: envBool(envLookup, "REDACT_IMAGES_STRICT"),
 	}
 	if normalized, err := normalizeSettings(st); err == nil {
 		return normalized

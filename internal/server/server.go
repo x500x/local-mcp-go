@@ -58,7 +58,7 @@ func New(cfg *core.RuntimeConfig) *Server {
 		Shares:     core.NewFileShareManager(cfg),
 		Tunnel:     core.NewTunnelManager(cfg),
 		LocalTLS:   core.NewLocalTLSManager(cfg),
-		Masking:    masking.NewManager(cfg.State().ArtifactDir),
+		Masking:    masking.NewManagerWithEnv(cfg.State().ArtifactDir, cfg.EnvLookup),
 		sseClients: make(map[*sseClient]struct{}),
 	}
 	s.Hub = agents.NewHub(cfg, s.Sessions)

@@ -115,10 +115,16 @@ func randomAlphaNum(n int) string {
 
 // ResolveOrCreateDeviceID loads or creates a stable device ID under artifactDir.
 func ResolveOrCreateDeviceID(artifactDir, goos, instanceID string) DeviceIdentity {
+	return ResolveOrCreateDeviceIDWithEnv(artifactDir, goos, instanceID, nil)
+}
+
+// ResolveOrCreateDeviceIDWithEnv loads or creates a stable device ID under artifactDir,
+// consulting env (including loaded .env values) when resolving platform and device name.
+func ResolveOrCreateDeviceIDWithEnv(artifactDir, goos, instanceID string, env map[string]string) DeviceIdentity {
 	if goos == "" {
-		goos = DetectRuntimeOS(nil)
+		goos = DetectRuntimeOS(env)
 	}
-	deviceName := ResolveDeviceName(nil, goos)
+	deviceName := ResolveDeviceName(env, goos)
 	fileName := "device-id.json"
 	if slug := SanitizeProfileSlug(instanceID); slug != "" {
 		fileName = "device-id-" + slug + ".json"
