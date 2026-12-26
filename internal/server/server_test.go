@@ -653,8 +653,15 @@ func TestFileShareUploadAndLocalSkills(t *testing.T) {
 	}
 	readBundled := callMCP("local_skills", map[string]any{"action": "read", "name": "localmcp-bootstrap"})
 	readBundledText := readBundled["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	if !strings.Contains(readBundledText, ".localmcp-checkpoint.md") {
-		t.Fatalf("expected bundled localmcp-bootstrap content, got: %s", readBundledText)
+	for _, want := range []string{".localmcp-checkpoint.md", "offline", "inline fallback", "metered"} {
+		if !strings.Contains(readBundledText, want) {
+			t.Fatalf("expected bundled localmcp-bootstrap content to contain %q, got: %s", want, readBundledText)
+		}
+	}
+	for _, forbidden := range []string{`<user_extensions_catalog>`, `<builtin_skills_catalog>`, `skills:save_skill`, `schedules:create_one_off`} {
+		if strings.Contains(readBundledText, forbidden) {
+			t.Fatalf("expected bundled localmcp-bootstrap not to contain client-internal token %s, got: %s", forbidden, readBundledText)
+		}
 	}
 	req = httptest.NewRequest(http.MethodGet, "/api/ui/admin/skills/read?name=localmcp-bootstrap", nil)
 	req.AddCookie(cookie)
@@ -1431,7 +1438,7 @@ func TestGeminiBootstrapToolReturnsCloudBootstrapHintWithoutPollutingDefaults(t 
 		t.Fatalf("expected non-empty content in gemini_bootstrap response, got: %s", rec.Body.String())
 	}
 	payload := rpcResp.Result.Content[0].Text
-	for _, want := range []string{`"cloudBootstrapHint"`, `"localmcp-bootstrap"`, `"recommendedRules"`, `"continuationRules"`, `"autoReconnectEnabled":true`, `"checkpointRelayEnabled":true`, `"selfVerify"`} {
+	for _, want := range []string{`"cloudBootstrapHint"`, `"localmcp-bootstrap"`, `"recommendedRules"`, `"continuationRules"`, `"autoReconnectEnabled":true`, `"checkpointRelayEnabled":true`, `"selfVerify"`, `offline`, `inline handoff`, `metered`} {
 		if !strings.Contains(payload, want) {
 			t.Fatalf("expected gemini_bootstrap payload to contain %s, got: %s", want, payload)
 		}
