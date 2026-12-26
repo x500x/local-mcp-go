@@ -462,6 +462,9 @@ func main() {
 	if *p2pExtPort > 0 {
 		overrides["P2P_EXTERNAL_PORT"] = fmt.Sprintf("%d", *p2pExtPort)
 	}
+	if *hideWindowFlag {
+		overrides["HIDE_WINDOW"] = "1"
+	}
 	if *hideTaskWindowsFlag {
 		overrides["HIDE_TASK_WINDOWS"] = "1"
 	} else if *showTaskWindowsFlag {
@@ -515,6 +518,22 @@ func main() {
 			core.LogWarn("config", "failed to persist %s: %v", cfg.State().EnvFilePath, err)
 		}
 	}
+
+	// On Windows 11 with Windows Terminal (wt.exe) as Default Terminal or when invoked from
+	// an interactive shell tab, FreeConsole() alone cannot reliably close/hide the WT tab.
+	// Re-exec cleanly with CREATE_NO_WINDOW before starting the server and exit foreground 0.
+	if runtime.GOOS == "windows" && (*hideWindowFlag || cfg.State().HideWindow) && !*foregroundFlag && os.Getenv("LOCALMCP_DETACHED_HIDE") != "1" && core.ShouldDetachConsoleForHide() {
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			c := core.HideWindow(exec.Command(exe, os.Args[1:]...))
+			c.Dir = workDir
+			c.Env = append(append([]string(nil), origEnv...), "LOCALMCP_DETACHED_HIDE=1")
+			if err := c.Start(); err == nil {
+				fmt.Printf("LocalMCP started in background (PID %d)\n", c.Process.Pid)
+				return
+			}
+		}
+	}
+
 	srv := server.New(cfg)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -598,7 +617,14 @@ func main() {
 	}
 
 	core.SetWindowVisibilityHook(func(hidden bool) {
-		visible, allocated := core.SetConsoleWindowVisible(!hidden)
+		if hidden {
+			if _, needsRestart := core.HideConsoleWindowForRuntime(); needsRestart {
+				core.LogInfo("window", "console hosted in shared Windows Terminal tab; restarting silently in background")
+				core.TriggerRestart()
+			}
+			return
+		}
+		visible, allocated := core.SetConsoleWindowVisible(true)
 		if visible && allocated {
 			printBanner()
 		}
@@ -697,15 +723,22 @@ func main() {
 			IsWindowVisible: core.IsConsoleWindowVisible,
 			OnToggleWindow: func() {
 				nextHidden := core.IsConsoleWindowVisible()
-				visible, allocated := core.SetConsoleWindowVisible(!nextHidden)
-				if visible && allocated {
-					printBanner()
-				}
 				cfg.UpdateState(func(s *core.ConfigState) {
 					s.HideWindow = nextHidden
 				})
 				if err := cfg.PersistToEnv(); err != nil {
 					core.LogWarn("config", "failed to persist %s: %v", cfg.State().EnvFilePath, err)
+				}
+				if nextHidden {
+					if _, needsRestart := core.HideConsoleWindowForRuntime(); needsRestart {
+						core.LogInfo("window", "console hosted in shared Windows Terminal tab; restarting silently in background")
+						core.TriggerRestart()
+					}
+					return
+				}
+				visible, allocated := core.SetConsoleWindowVisible(true)
+				if visible && allocated {
+					printBanner()
 				}
 			},
 			IsHideTaskWindows: func() bool { return cfg.State().HideTaskWindows },
@@ -745,7 +778,8 @@ func main() {
 			if *foregroundFlag {
 				childArgs = append(childArgs, "--foreground")
 			}
-			if *hideWindowFlag {
+			hideOnRestart := cfg.State().HideWindow
+			if hideOnRestart {
 				childArgs = append(childArgs, "--hide-window")
 			}
 			if prof != "" {
@@ -754,8 +788,14 @@ func main() {
 			if *langFlag != "" {
 				childArgs = append(childArgs, "--lang", *langFlag)
 			}
-			hideOnRestart := cfg.State().HideWindow || *hideWindowFlag
-			pid, err := core.StartRestartProcess(exe, childArgs, workDir, origEnv, hideOnRestart)
+			restartEnv := make([]string, 0, len(origEnv))
+			for _, kv := range origEnv {
+				if strings.HasPrefix(kv, "LOCALMCP_DETACHED_HIDE=") {
+					continue
+				}
+				restartEnv = append(restartEnv, kv)
+			}
+			pid, err := core.StartRestartProcess(exe, childArgs, workDir, restartEnv, hideOnRestart)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "[local-mcp-go] Restart failed:", err)
 				os.Exit(1)

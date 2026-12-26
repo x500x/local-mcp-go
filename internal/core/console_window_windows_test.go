@@ -18,6 +18,12 @@ func TestConsoleWindowHelpers(t *testing.T) {
 	if target, classic := resolveConsoleDisplayWindow(0); target != 0 || classic {
 		t.Fatalf("resolveConsoleDisplayWindow(0) = (%v, %v), want (0, false)", target, classic)
 	}
+	if count := countPseudoConsolesForOwner(0); count != 0 {
+		t.Fatalf("countPseudoConsolesForOwner(0) = %d, want 0", count)
+	}
+	if isDedicatedTerminalWindow(0, 0) {
+		t.Fatal("isDedicatedTerminalWindow(0, 0) = true, want false")
+	}
 	if isConsoleHandle(0) || isConsoleHandle(syscall.InvalidHandle) {
 		t.Fatal("expected invalid handles not to be console handles")
 	}
@@ -37,12 +43,26 @@ func TestConsoleWindowToggleInHiddenDesktop(t *testing.T) {
 		if IsConsoleWindowVisible() {
 			t.Fatal("expected no visible console under CREATE_NO_WINDOW")
 		}
+		if ShouldDetachConsoleForHide() {
+			t.Fatal("expected ShouldDetachConsoleForHide() = false when no console window exists")
+		}
 		vis, alloc := SetConsoleWindowVisible(true)
 		if !vis || !alloc {
 			t.Fatalf("SetConsoleWindowVisible(true) = (%v, %v), want (true, true)", vis, alloc)
 		}
 		if !IsConsoleWindowVisible() {
 			t.Fatal("expected console window to be visible after AllocConsole")
+		}
+		hidden, needsRestart := HideConsoleWindowForRuntime()
+		if !hidden || needsRestart {
+			t.Fatalf("HideConsoleWindowForRuntime() = (%v, %v), want (true, false) for dedicated console", hidden, needsRestart)
+		}
+		if IsConsoleWindowVisible() {
+			t.Fatal("expected console window to be hidden after HideConsoleWindowForRuntime()")
+		}
+		vis, alloc = SetConsoleWindowVisible(true)
+		if !vis || alloc {
+			t.Fatalf("re-showing hidden console = (%v, %v), want (true, false)", vis, alloc)
 		}
 		vis, alloc = SetConsoleWindowVisible(false)
 		if vis || alloc {

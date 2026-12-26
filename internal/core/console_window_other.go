@@ -35,6 +35,16 @@ func IsConsoleWindowVisible() bool {
 	return false
 }
 
+// ShouldDetachConsoleForHide is a no-op on non-Windows platforms.
+func ShouldDetachConsoleForHide() bool {
+	return false
+}
+
+// HideConsoleWindowForRuntime is a no-op on non-Windows platforms.
+func HideConsoleWindowForRuntime() (bool, bool) {
+	return false, false
+}
+
 // SetConsoleWindowVisible is a no-op on non-Windows platforms.
 func SetConsoleWindowVisible(_ bool) (bool, bool) {
 	return false, false
