@@ -74,110 +74,131 @@ window.localMcpI18n=__I18N_INIT__;
 <style>
 :root{
   color-scheme:light dark;
-  --bg:#f8f9fa;--surface:#ffffff;--surface-2:#f1f3f5;--surface-3:#e2e8f0;
-  --border:rgba(15,23,42,.08);--border-strong:rgba(15,23,42,.15);
-  --text:#0f172a;--text-2:#475569;--text-3:#64748b;
-  --accent:#0f172a;--accent-hover:#1e293b;--accent-fg:#ffffff;
-  --focus:#2563eb;--ring:rgba(37,99,235,.22);--focus-soft:rgba(37,99,235,.09);
-  --ok:#15803d;--ok-bg:rgba(22,163,74,.10);
-  --warn:#b45309;--warn-bg:rgba(217,119,6,.11);
-  --err:#dc2626;--err-bg:rgba(220,38,38,.09);--err-border:rgba(220,38,38,.24);
-  --code-bg:#f1f5f9;
-  --shadow-sm:0 1px 2px rgba(15,23,42,.04);
-  --shadow-lg:0 14px 36px -10px rgba(15,23,42,.14),0 2px 6px rgba(15,23,42,.05);
-  --radius:12px;--radius-sm:8px;
+  --bg:#f5f5f3;--sidebar-bg:#eeeeea;--surface:#ffffff;--surface-2:#f1f1ed;--surface-3:#e4e4df;
+  --bg-1:#ffffff;--bg-2:#f1f1ed;
+  --border:rgba(24,24,27,.085);--border-strong:rgba(24,24,27,.16);
+  --text:#18181b;--text-2:#52525b;--text-3:#71717a;
+  --accent:#18181b;--accent-hover:#27272a;--accent-fg:#fafafa;
+  --focus:#1d4ed8;--ring:rgba(29,78,216,.18);--focus-soft:rgba(29,78,216,.08);
+  --ok:#15803d;--ok-bg:rgba(21,128,61,.09);
+  --warn:#b45309;--warn-bg:rgba(180,83,9,.10);
+  --err:#b91c1c;--err-bg:rgba(185,28,28,.08);--err-border:rgba(185,28,28,.24);
+  --code-bg:#f4f4f1;
+  --shadow-sm:0 1px 2px rgba(24,24,27,.04);
+  --shadow-lg:0 14px 36px -12px rgba(24,24,27,.16),0 2px 6px rgba(24,24,27,.05);
+  --radius:10px;--radius-sm:7px;
   --mono:"JetBrains Mono","Cascadia Code","SFMono-Regular",ui-monospace,Consolas,monospace;
-  --sans:"Inter","Segoe UI Variable","SF Pro Text","PingFang SC","Hiragino Sans GB","Microsoft YaHei UI",-apple-system,BlinkMacSystemFont,sans-serif;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI Variable","Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei UI",sans-serif;
 }
 @media(prefers-color-scheme:dark){
   :root:not([data-theme="light"]){
-    --bg:#0b0d10;--surface:#12161c;--surface-2:#191f28;--surface-3:#262f3d;
-    --border:rgba(241,245,249,.08);--border-strong:rgba(241,245,249,.15);
-    --text:#f1f5f9;--text-2:#94a3b8;--text-3:#64748b;
-    --accent:#f8fafc;--accent-hover:#e2e8f0;--accent-fg:#0f172a;
-    --focus:#3b82f6;--ring:rgba(59,130,246,.28);--focus-soft:rgba(59,130,246,.14);
-    --ok:#4ade80;--ok-bg:rgba(34,197,94,.14);
-    --warn:#fbbf24;--warn-bg:rgba(245,158,11,.15);
-    --err:#f87171;--err-bg:rgba(248,113,113,.13);--err-border:rgba(248,113,113,.28);
-    --code-bg:#0d1117;
-    --shadow-sm:0 1px 2px rgba(0,0,0,.32);
-    --shadow-lg:0 18px 44px -12px rgba(0,0,0,.64);
+    --bg:#111214;--sidebar-bg:#151619;--surface:#181a1e;--surface-2:#202329;--surface-3:#2a2e36;
+    --bg-1:#181a1e;--bg-2:#1f2228;
+    --border:rgba(244,244,245,.075);--border-strong:rgba(244,244,245,.15);
+    --text:#f4f4f5;--text-2:#a1a1aa;--text-3:#71717a;
+    --accent:#f4f4f5;--accent-hover:#e4e4e7;--accent-fg:#111214;
+    --focus:#60a5fa;--ring:rgba(96,165,250,.22);--focus-soft:rgba(96,165,250,.12);
+    --ok:#4ade80;--ok-bg:rgba(74,222,128,.12);
+    --warn:#fbbf24;--warn-bg:rgba(251,191,36,.12);
+    --err:#f87171;--err-bg:rgba(248,113,113,.11);--err-border:rgba(248,113,113,.26);
+    --code-bg:#131519;
+    --shadow-sm:0 1px 2px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.025);
+    --shadow-lg:0 18px 44px -12px rgba(0,0,0,.68);
   }
 }
 :root[data-theme="dark"]{
   color-scheme:dark;
-  --bg:#0b0d10;--surface:#12161c;--surface-2:#191f28;--surface-3:#262f3d;
-  --border:rgba(241,245,249,.08);--border-strong:rgba(241,245,249,.15);
-  --text:#f1f5f9;--text-2:#94a3b8;--text-3:#64748b;
-  --accent:#f8fafc;--accent-hover:#e2e8f0;--accent-fg:#0f172a;
-  --focus:#3b82f6;--ring:rgba(59,130,246,.28);--focus-soft:rgba(59,130,246,.14);
-  --ok:#4ade80;--ok-bg:rgba(34,197,94,.14);
-  --warn:#fbbf24;--warn-bg:rgba(245,158,11,.15);
-  --err:#f87171;--err-bg:rgba(248,113,113,.13);--err-border:rgba(248,113,113,.28);
-  --code-bg:#0d1117;
-  --shadow-sm:0 1px 2px rgba(0,0,0,.32);
-  --shadow-lg:0 18px 44px -12px rgba(0,0,0,.64);
+  --bg:#111214;--sidebar-bg:#151619;--surface:#181a1e;--surface-2:#202329;--surface-3:#2a2e36;
+  --bg-1:#181a1e;--bg-2:#1f2228;
+  --border:rgba(244,244,245,.075);--border-strong:rgba(244,244,245,.15);
+  --text:#f4f4f5;--text-2:#a1a1aa;--text-3:#71717a;
+  --accent:#f4f4f5;--accent-hover:#e4e4e7;--accent-fg:#111214;
+  --focus:#60a5fa;--ring:rgba(96,165,250,.22);--focus-soft:rgba(96,165,250,.12);
+  --ok:#4ade80;--ok-bg:rgba(74,222,128,.12);
+  --warn:#fbbf24;--warn-bg:rgba(251,191,36,.12);
+  --err:#f87171;--err-bg:rgba(248,113,113,.11);--err-border:rgba(248,113,113,.26);
+  --code-bg:#131519;
+  --shadow-sm:0 1px 2px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.025);
+  --shadow-lg:0 18px 44px -12px rgba(0,0,0,.68);
 }
 :root[data-theme="light"]{color-scheme:light}
-:is(button,a,input,textarea,.switch):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+:is(button,a,input,textarea,select,.switch):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 .input:focus-visible,.textarea:focus-visible{outline:none}
 
 *{box-sizing:border-box}
 html,body{height:100%}
 body{
   margin:0;background:var(--bg);color:var(--text);
-  font:14px/1.55 var(--sans);
+  font:13.5px/1.55 var(--sans);
   -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
 }
+::-webkit-scrollbar{width:7px;height:7px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:999px}
+::-webkit-scrollbar-thumb:hover{background:var(--text-3)}
 .mono{font-family:var(--mono)}
 .tnum{font-variant-numeric:tabular-nums}
 
 /* App Shell */
-.app{display:grid;grid-template-columns:236px minmax(0,1fr);min-height:100vh}
+.app{display:grid;grid-template-columns:244px minmax(0,1fr);min-height:100vh}
 .sidebar{
   position:sticky;top:0;height:100vh;display:flex;flex-direction:column;
-  background:var(--surface);border-right:1px solid var(--border);padding:16px 12px;
+  background:var(--sidebar-bg);border-right:1px solid var(--border);padding:14px 10px 12px;
 }
-.brand{display:flex;align-items:center;gap:10px;padding:4px 8px 16px}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 8px 10px}
 .mark{
-  width:30px;height:30px;border-radius:8px;background:var(--accent);color:var(--accent-fg);
-  display:grid;place-items:center;flex:none;
+  width:28px;height:28px;border-radius:7px;background:var(--accent);color:var(--accent-fg);
+  display:grid;place-items:center;flex:none;overflow:hidden;border:1px solid var(--border);
 }
-.brand-title{font-size:14px;font-weight:600;letter-spacing:-.015em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.brand-ver{font-size:11.5px;color:var(--text-3);font-family:var(--mono)}
-.nav{display:flex;flex-direction:column;gap:2px;flex:1;overflow-y:auto}
-.nav-group{font-size:11px;font-weight:600;color:var(--text-3);padding:12px 10px 4px;letter-spacing:.03em;user-select:none}
-.nav-group:first-child{padding-top:2px}
+.brand-title{font-size:13.5px;font-weight:600;letter-spacing:-.015em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.brand-ver{font-size:11px;color:var(--text-3);font-family:var(--mono)}
+.side-status{
+  margin:0 4px 10px;padding:8px 10px;border-radius:var(--radius-sm);
+  background:var(--surface);border:1px solid var(--border);
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  font-size:12px;color:var(--text-2);cursor:pointer;transition:border-color .12s;
+}
+.side-status:hover{border-color:var(--border-strong)}
+.side-status-left{display:flex;align-items:center;gap:7px;min-width:0}
+.side-status-dot{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none}
+.side-status-dot.warn{background:var(--warn)}
+.side-status-dot.err{background:var(--err)}
+.side-status-text{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500;color:var(--text)}
+.side-status-port{font-family:var(--mono);font-size:11px;color:var(--text-3);flex:none}
+.nav{display:flex;flex-direction:column;gap:1px;flex:1;overflow-y:auto;padding-right:2px}
+.nav-group{font-size:10.5px;font-weight:600;color:var(--text-3);padding:12px 10px 4px;letter-spacing:.04em;text-transform:uppercase;user-select:none}
+.nav-group:first-child{padding-top:4px}
 .nav-btn{
-  position:relative;display:flex;align-items:center;gap:10px;width:100%;height:36px;padding:0 10px;
+  position:relative;display:flex;align-items:center;gap:9px;width:100%;height:34px;padding:0 10px;
   border:0;border-radius:var(--radius-sm);background:transparent;color:var(--text-2);
-  font:500 13.5px/1 var(--sans);cursor:pointer;text-align:left;transition:background .12s,color .12s;
+  font:500 13px/1 var(--sans);cursor:pointer;text-align:left;transition:background .1s,color .1s;
 }
-.nav-btn:hover{background:var(--surface-2);color:var(--text)}
-.nav-btn.active{background:var(--surface-2);color:var(--text);font-weight:600}
-.nav-btn.active::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:3px;border-radius:0 3px 3px 0;background:var(--focus)}
-.nav-btn svg{flex:none;opacity:.75}
+.nav-btn:hover{background:color-mix(in srgb, var(--text) 5%, transparent);color:var(--text)}
+.nav-btn.active{background:var(--surface);color:var(--text);font-weight:600;box-shadow:var(--shadow-sm);border:1px solid var(--border)}
+.nav-btn.active::before{content:"";position:absolute;left:-1px;top:7px;bottom:7px;width:2.5px;border-radius:0 2px 2px 0;background:var(--accent)}
+.nav-btn svg{flex:none;opacity:.68}
 .nav-btn.active svg{opacity:1}
 .nav-badge{
-  margin-left:auto;padding:1px 7px;border-radius:999px;font-size:11px;font-family:var(--mono);
-  background:var(--surface-3);color:var(--text-2);
+  margin-left:auto;padding:1px 6px;border-radius:5px;font-size:11px;font-family:var(--mono);
+  background:var(--surface-2);color:var(--text-3);border:1px solid var(--border);
 }
+.nav-btn.active .nav-badge{background:var(--surface-2);color:var(--text-2)}
 .side-foot{
-  margin-top:auto;padding-top:12px;border-top:1px solid var(--border);
-  display:flex;flex-direction:column;gap:8px;
+  margin-top:auto;padding:10px 4px 0;border-top:1px solid var(--border);
+  display:flex;flex-direction:column;gap:7px;
 }
 .theme-seg{
-  display:grid;grid-template-columns:repeat(3,1fr);gap:2px;padding:3px;
+  display:grid;grid-template-columns:repeat(3,1fr);gap:2px;padding:2px;
   background:var(--surface-2);border-radius:var(--radius-sm);border:1px solid var(--border);
 }
 .theme-seg button{
-  height:26px;border:0;border-radius:6px;background:transparent;color:var(--text-3);
-  font:500 12px var(--sans);cursor:pointer;transition:background .12s,color .12s;
+  height:25px;border:0;border-radius:5px;background:transparent;color:var(--text-3);
+  font:500 11.5px var(--sans);cursor:pointer;transition:background .12s,color .12s;
 }
 .theme-seg button.active{background:var(--surface);color:var(--text);box-shadow:var(--shadow-sm)}
 .lang-select{
-  width:100%;height:30px;padding:0 8px;margin-bottom:8px;
-  background:var(--surface-2);color:var(--text-2);
+  width:100%;height:30px;padding:0 8px;
+  background:var(--surface);color:var(--text-2);
   border:1px solid var(--border);border-radius:var(--radius-sm);
   font:500 12px var(--sans);cursor:pointer;outline:none;
 }
@@ -186,20 +207,28 @@ body{
 /* Main Area */
 .main-wrap{display:flex;flex-direction:column;min-width:0}
 .topbar{
-  position:sticky;top:0;z-index:20;height:56px;padding:0 28px;
-  display:flex;align-items:center;justify-content:space-between;gap:16px;
-  background:color-mix(in srgb, var(--bg) 86%, transparent);
-  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+  position:sticky;top:0;z-index:20;height:52px;padding:0 28px;
+  display:flex;align-items:center;justify-content:space-between;gap:14px;
+  background:color-mix(in srgb, var(--bg) 90%, transparent);
+  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
   border-bottom:1px solid var(--border);
 }
-.topbar-left{display:flex;align-items:center;gap:12px;min-width:0}
-.page-title{font-size:15px;font-weight:600;letter-spacing:-.015em;margin:0}
+.topbar-left{display:flex;align-items:center;gap:10px;min-width:0}
+.page-title{font-size:14.5px;font-weight:600;letter-spacing:-.015em;margin:0;white-space:nowrap}
 .status-pill{
-  display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;
-  font-size:12px;font-weight:500;background:var(--ok-bg);color:var(--ok);white-space:nowrap;
+  display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;
+  font-size:11.5px;font-weight:500;background:var(--ok-bg);color:var(--ok);white-space:nowrap;
 }
 .status-pill.offline{background:var(--err-bg);color:var(--err);border:1px solid var(--err-border)}
 .status-dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.cmdk-trigger{
+  height:30px;padding:0 10px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);
+  background:var(--surface);color:var(--text-3);font:400 12px var(--sans);
+  cursor:pointer;display:inline-flex;align-items:center;gap:8px;min-width:170px;justify-content:space-between;
+  transition:border-color .12s,color .12s;
+}
+.cmdk-trigger:hover{border-color:var(--text-3);color:var(--text-2)}
+.cmdk-trigger-l{display:inline-flex;align-items:center;gap:6px}
 .shutdown-banner{
   display:none;align-items:center;gap:12px;padding:12px 16px;margin-bottom:16px;
   border-radius:var(--radius);background:var(--err-bg);border:1px solid var(--err-border);
@@ -208,28 +237,32 @@ body{
 .shutdown-banner.show{display:flex}
 .shutdown-banner svg{flex:none}
 .shutdown-banner .sub{font-weight:400;color:var(--text-2);font-size:12.5px;margin-top:2px}
-.topbar-right{display:flex;align-items:center;gap:8px;flex:none}
+.topbar-right{display:flex;align-items:center;gap:7px;flex:none}
 
-.content{width:100%;max-width:960px;margin:0 auto;padding:24px 28px 56px}
+.content{width:100%;max-width:1080px;margin:0 auto;padding:22px 28px 60px}
 .section{display:none}
 .section.active{display:block}
-.sec-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:18px;flex-wrap:wrap}
-.sec-head h2{margin:0;font-size:20px;font-weight:600;letter-spacing:-.025em}
-.sec-head p{margin:4px 0 0;font-size:13.5px;color:var(--text-2)}
+.sec-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:16px;flex-wrap:wrap}
+.sec-head h2{margin:0;font-size:19px;font-weight:600;letter-spacing:-.025em}
+.sec-head p{margin:3px 0 0;font-size:13px;color:var(--text-2);max-width:680px}
+
+/* Grid Systems */
+.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+.overview-grid{display:grid;grid-template-columns:minmax(0,1.42fr) minmax(0,1fr);gap:16px;align-items:start}
 
 /* Metrics */
-.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:20px}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}
 .metric{
   background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
-  padding:14px 16px;box-shadow:var(--shadow-sm);text-align:left;width:100%;color:inherit;font:inherit;
-  transition:border-color .14s,transform .14s,box-shadow .14s;
+  padding:13px 15px;box-shadow:var(--shadow-sm);text-align:left;width:100%;color:inherit;font:inherit;
+  transition:border-color .12s,background-color .12s;
 }
 .metric.clickable{cursor:pointer}
-.metric.clickable:hover{border-color:var(--border-strong);transform:translateY(-1px);box-shadow:var(--shadow-lg)}
-.metric-k{font-size:12px;color:var(--text-3);margin-bottom:6px;display:flex;align-items:center;justify-content:space-between}
-.metric-k .arr{opacity:.45;transition:transform .14s,opacity .14s}
+.metric.clickable:hover{border-color:var(--border-strong);background:var(--surface)}
+.metric-k{font-size:11.5px;font-weight:500;color:var(--text-3);margin-bottom:6px;display:flex;align-items:center;justify-content:space-between}
+.metric-k .arr{opacity:.4;transition:transform .12s,opacity .12s}
 .metric.clickable:hover .arr{opacity:1;transform:translateX(2px)}
-.metric-v{font-size:19px;font-weight:600;letter-spacing:-.02em;line-height:1.2}
+.metric-v{font-size:18px;font-weight:600;letter-spacing:-.02em;line-height:1.2}
 .metric-s{font-size:12px;color:var(--text-3);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 /* Cards & Helpers */
@@ -239,85 +272,162 @@ body{
 }
 .card.danger{border-color:var(--err-border)}
 .card-h{
-  padding:14px 18px;border-bottom:1px solid var(--border);
+  padding:12px 16px;border-bottom:1px solid var(--border);
+  background:color-mix(in srgb, var(--surface-2) 48%, var(--surface));
   display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
 }
-.card-h h3{margin:0;font-size:14.5px;font-weight:600;letter-spacing:-.01em}
-.card-h .sub{font-size:12.5px;color:var(--text-3)}
-.card-b{padding:18px}
+.card-h h3{margin:0;font-size:13.5px;font-weight:600;letter-spacing:-.01em}
+.card-h .sub{font-size:12px;color:var(--text-3)}
+.card-b{padding:16px}
 .hint-bar{
   margin-top:12px;padding:9px 12px;border-radius:var(--radius-sm);
   background:var(--surface-2);border:1px solid var(--border);
   display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
   font-size:12.5px;color:var(--text-2);
 }
-.side-hint{font-size:11.5px;color:var(--text-3);display:flex;align-items:center;justify-content:center;gap:10px;padding:2px 4px}
+.side-hint{font-size:11px;color:var(--text-3);display:flex;align-items:center;justify-content:center;gap:10px;padding:2px 2px 0}
 .kbd{
   display:inline-block;padding:0 5px;border-radius:4px;border:1px solid var(--border-strong);
-  background:var(--surface-2);font:500 11px/1.5 var(--mono);color:var(--text-2);
+  background:var(--surface);font:500 10.5px/1.55 var(--mono);color:var(--text-2);
 }
+
+/* Overview Security Posture & Quick Actions */
+.posture-row{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:9px 0;border-bottom:1px solid var(--border);font-size:13px;
+}
+.posture-row:first-child{padding-top:0}
+.posture-row:last-child{border-bottom:0;padding-bottom:0}
+.posture-l{display:flex;align-items:center;gap:9px;min-width:0}
+.posture-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--text-3)}
+.posture-dot.ok{background:var(--ok)}
+.posture-dot.warn{background:var(--warn)}
+.posture-label{font-weight:500;color:var(--text)}
+.posture-meta{font-size:12px;color:var(--text-3)}
+.quick-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.quick-btn{
+  display:flex;align-items:center;gap:8px;padding:9px 11px;border-radius:var(--radius-sm);
+  border:1px solid var(--border);background:var(--bg);color:var(--text);
+  font:500 12.5px/1.2 var(--sans);cursor:pointer;text-align:left;
+  transition:border-color .12s,background-color .12s;
+}
+.quick-btn:hover{border-color:var(--border-strong);background:var(--surface-2)}
+.quick-btn svg{flex:none;color:var(--text-3)}
+
+/* Settings Sub-Tabs */
+.sub-tabs{
+  display:flex;gap:4px;margin-bottom:16px;padding-bottom:10px;border-bottom:1px solid var(--border);
+  flex-wrap:wrap;
+}
+.sub-tab{
+  height:32px;padding:0 13px;border:1px solid transparent;border-radius:var(--radius-sm);
+  background:transparent;color:var(--text-2);font:500 13px/1 var(--sans);cursor:pointer;
+  transition:background .12s,color .12s,border-color .12s;
+}
+.sub-tab:hover{background:var(--surface-2);color:var(--text)}
+.sub-tab.active{background:var(--surface);color:var(--text);font-weight:600;border-color:var(--border-strong);box-shadow:var(--shadow-sm)}
+.settings-pane{display:none}
+.settings-pane.active{display:block}
+
+/* Permission Preset Cards */
+.preset-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.preset-card{
+  text-align:left;padding:12px 14px;border:1px solid var(--border);border-radius:var(--radius);
+  background:var(--surface);color:var(--text);cursor:pointer;display:flex;flex-direction:column;gap:4px;
+  transition:border-color .12s,background-color .12s,box-shadow .12s;
+}
+.preset-card:hover{border-color:var(--border-strong)}
+.preset-card.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.preset-card-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13.5px;font-weight:600}
+.preset-card-desc{font-size:12px;color:var(--text-3);line-height:1.45}
+
+/* File Breadcrumbs */
+.breadcrumbs{
+  display:flex;align-items:center;gap:4px;flex:1;min-width:200px;flex-wrap:wrap;
+  padding:5px 10px;background:var(--code-bg);border:1px solid var(--border);border-radius:var(--radius-sm);
+  font:12.5px/1.4 var(--mono);
+}
+.crumb{
+  border:0;background:transparent;color:var(--text-2);font:inherit;padding:2px 5px;border-radius:4px;cursor:pointer;
+}
+.crumb:hover{background:var(--surface-2);color:var(--text)}
+.crumb.current{color:var(--text);font-weight:600;cursor:default}
+.crumb.current:hover{background:transparent}
+.crumb-sep{color:var(--text-3);user-select:none}
+
+/* Colored Diagnostic Logs */
+.log-viewer{
+  margin:0;max-height:280px;overflow:auto;padding:8px 0;border-radius:var(--radius-sm);
+  background:var(--code-bg);border:1px solid var(--border);font:12px/1.55 var(--mono);
+}
+.log-line{padding:1px 12px;white-space:pre-wrap;word-break:break-word;color:var(--text-2)}
+.log-line:hover{background:color-mix(in srgb, var(--text) 4%, transparent)}
+.log-line.lv-err{color:var(--err);background:color-mix(in srgb, var(--err) 5%, transparent)}
+.log-line.lv-warn{color:var(--warn)}
+.log-line.lv-dbg{color:var(--text-3)}
 
 /* Buttons & Inputs */
 .btn{
-  height:34px;padding:0 13px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);
-  background:var(--surface);color:var(--text);font:500 13px/1 var(--sans);
+  height:32px;padding:0 12px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);
+  background:var(--surface);color:var(--text);font:500 12.5px/1 var(--sans);
   cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;
-  text-decoration:none;white-space:nowrap;transition:background .12s,border-color .12s,opacity .12s;
+  text-decoration:none;white-space:nowrap;transition:background .1s,border-color .1s,opacity .1s,transform .08s;
 }
-.btn:hover{background:var(--surface-2)}
-.btn:disabled{opacity:.48;cursor:not-allowed}
+.btn:hover:not(:disabled){background:var(--surface-2)}
+.btn:active:not(:disabled){transform:scale(.985)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
 .btn.primary{background:var(--accent);color:var(--accent-fg);border-color:transparent}
-.btn.primary:hover{background:var(--accent-hover)}
+.btn.primary:hover:not(:disabled){background:var(--accent-hover)}
 .btn.danger{color:var(--err);border-color:var(--err-border);background:transparent}
-.btn.danger:hover{background:var(--err-bg)}
+.btn.danger:hover:not(:disabled){background:var(--err-bg)}
 .btn.danger-solid{
-  background:#dc2626;color:#ffffff;border-color:#b91c1c;
-  box-shadow:0 1px 2px rgba(220,38,38,.22);
+  background:#b91c1c;color:#ffffff;border-color:#991b1b;
 }
-.btn.danger-solid:hover{background:#b91c1c;border-color:#991b1b}
+.btn.danger-solid:hover:not(:disabled){background:#991b1b;border-color:#7f1d1d}
 .btn.danger-solid:focus-visible{outline:2px solid #ef4444;outline-offset:2px}
 @media(prefers-color-scheme:dark){
-  :root:not([data-theme="light"]) .btn.danger-solid{background:#dc2626;border-color:#ef4444;color:#ffffff}
-  :root:not([data-theme="light"]) .btn.danger-solid:hover{background:#ef4444;border-color:#f87171}
+  :root:not([data-theme="light"]) .btn.danger-solid{background:#b91c1c;border-color:#dc2626;color:#ffffff}
+  :root:not([data-theme="light"]) .btn.danger-solid:hover:not(:disabled){background:#dc2626;border-color:#ef4444}
 }
-:root[data-theme="dark"] .btn.danger-solid{background:#dc2626;border-color:#ef4444;color:#ffffff}
-:root[data-theme="dark"] .btn.danger-solid:hover{background:#ef4444;border-color:#f87171}
+:root[data-theme="dark"] .btn.danger-solid{background:#b91c1c;border-color:#dc2626;color:#ffffff}
+:root[data-theme="dark"] .btn.danger-solid:hover:not(:disabled){background:#dc2626;border-color:#ef4444}
 .btn.copied{color:var(--ok);border-color:var(--ok);background:var(--ok-bg)}
 .btn.sm{height:28px;padding:0 10px;font-size:12px}
-.btn.icon{width:32px;padding:0}
-.btn-group{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.btn.icon{width:30px;padding:0}
+.btn-group{display:flex;flex-wrap:wrap;gap:7px;align-items:center}
 
 .input{
-  width:100%;height:36px;padding:0 12px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);
-  background:var(--bg);color:var(--text);font:13.5px var(--sans);outline:none;
-  transition:border-color .15s,box-shadow .15s;
+  width:100%;height:34px;padding:0 11px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);
+  background:var(--bg);color:var(--text);font:13px var(--sans);outline:none;
+  transition:border-color .14s,box-shadow .14s,background-color .14s;
 }
-.input.mono{font-family:var(--mono);font-size:13px}
-.input:focus{border-color:var(--focus);box-shadow:0 0 0 3px var(--ring)}
+.input.mono{font-family:var(--mono);font-size:12.5px}
+.input:focus{border-color:var(--focus);box-shadow:0 0 0 3px var(--ring);background:var(--surface)}
 .input-row{display:flex;gap:8px;align-items:center}
 
 /* Endpoint Box */
 .endpoint-box{
-  display:flex;align-items:center;gap:8px;padding:10px 12px;
+  display:flex;align-items:center;gap:8px;padding:8px 10px;
   background:var(--code-bg);border:1px solid var(--border);border-radius:var(--radius-sm);
-  font:13px/1.4 var(--mono);word-break:break-all;
+  font:12.5px/1.4 var(--mono);word-break:break-all;
 }
 .endpoint-text{flex:1;min-width:0;user-select:all}
 
 /* Segmented Tabs */
 .tabs{
-  display:inline-flex;gap:2px;padding:3px;background:var(--surface-2);
+  display:inline-flex;gap:2px;padding:2px;background:var(--surface-2);
   border:1px solid var(--border);border-radius:var(--radius-sm);flex-wrap:wrap;
 }
 .tab{
-  height:26px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:var(--text-2);
-  font:500 12px var(--sans);cursor:pointer;transition:background .12s,color .12s;
+  height:25px;padding:0 9px;border:0;border-radius:5px;background:transparent;color:var(--text-2);
+  font:500 12px var(--sans);cursor:pointer;transition:background .1s,color .1s;
 }
+.tab:hover{color:var(--text)}
 .tab.active{background:var(--surface);color:var(--text);box-shadow:var(--shadow-sm)}
 .code-block{
-  margin:12px 0 0;padding:14px;background:var(--code-bg);border:1px solid var(--border);
-  border-radius:var(--radius-sm);font:12.5px/1.6 var(--mono);color:var(--text);
-  overflow:auto;max-height:240px;white-space:pre;
+  margin:0;padding:13px 14px;background:var(--code-bg);border:1px solid var(--border);
+  border-radius:var(--radius-sm);font:12px/1.6 var(--mono);color:var(--text);
+  overflow:auto;max-height:250px;white-space:pre;
 }
 
 /* QR */
@@ -325,7 +435,7 @@ body{
   display:flex;flex-direction:column;align-items:center;text-align:center;gap:12px;
 }
 .qr-frame{
-  padding:10px;background:#ffffff;border-radius:10px;border:1px solid var(--border);
+  padding:10px;background:#ffffff;border-radius:8px;border:1px solid var(--border);
   display:inline-block;
 }
 .qr-frame img{display:block;width:152px;height:152px}
@@ -333,12 +443,12 @@ body{
 /* List Rows & Switches */
 .row{
   display:flex;align-items:center;justify-content:space-between;gap:16px;
-  padding:13px 0;border-bottom:1px solid var(--border);
+  padding:12px 0;border-bottom:1px solid var(--border);
 }
-.row:first-child{padding-top:2px}
-.row:last-child{border-bottom:0;padding-bottom:2px}
-.row-title{font-size:13.5px;font-weight:500;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.row-desc{font-size:12.5px;color:var(--text-3);margin-top:2px}
+.row:first-child{padding-top:0}
+.row:last-child{border-bottom:0;padding-bottom:0}
+.row-title{font-size:13.5px;font-weight:500;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.row-desc,.row-sub{font-size:12.5px;color:var(--text-3);margin-top:2px;line-height:1.45}
 .tag{
   display:inline-flex;align-items:center;padding:1px 7px;border-radius:5px;
   font:500 11px var(--mono);background:var(--surface-2);color:var(--text-2);border:1px solid var(--border);
@@ -349,84 +459,85 @@ body{
 .tag.rec{background:var(--focus-soft);color:var(--focus);border-color:transparent}
 
 .switch{
-  position:relative;width:40px;height:22px;border-radius:999px;border:0;padding:0;flex:none;
-  background:var(--surface-3);cursor:pointer;transition:background .18s;
+  position:relative;width:38px;height:21px;border-radius:999px;border:1px solid var(--border-strong);padding:0;flex:none;
+  background:var(--surface-3);cursor:pointer;transition:background .16s,border-color .16s;
 }
 .switch::after{
-  content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;
-  background:#ffffff;box-shadow:0 1px 3px rgba(0,0,0,.22);transition:transform .18s;
+  content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;
+  background:#ffffff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .16s cubic-bezier(.22,1,.36,1);
 }
-.switch[aria-checked="true"]{background:var(--ok)}
-.switch[aria-checked="true"]::after{transform:translateX(18px)}
+.switch[aria-checked="true"]{background:var(--ok);border-color:transparent}
+.switch[aria-checked="true"]::after{transform:translateX(17px)}
 
 /* Engines Grid */
-.engines-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:10px}
+.engines-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:9px}
 .engine-item{
-  padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);
+  padding:9px 11px;border:1px solid var(--border);border-radius:var(--radius-sm);
   background:var(--bg);display:flex;align-items:center;justify-content:space-between;gap:8px;
 }
-.engine-name{font-size:13px;font-weight:500}
+.engine-name{font-size:12.5px;font-weight:500}
 
 /* Tunnel Providers Grid */
-.provider-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-@media(max-width:640px){.provider-grid{grid-template-columns:1fr}}
+.provider-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}
+@media(max-width:860px){.provider-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){.provider-grid{grid-template-columns:1fr}}
 .provider-card{
-  text-align:left;width:100%;padding:13px 14px;border:1px solid var(--border);border-radius:var(--radius-sm);
-  background:var(--bg);color:var(--text);cursor:pointer;display:flex;flex-direction:column;gap:5px;
-  transition:border-color .14s,background .14s,box-shadow .14s;
+  text-align:left;width:100%;padding:12px 13px;border:1px solid var(--border);border-radius:var(--radius-sm);
+  background:var(--bg);color:var(--text);cursor:pointer;display:flex;flex-direction:column;gap:4px;
+  transition:border-color .12s,background .12s,box-shadow .12s;
 }
 .provider-card:hover{border-color:var(--border-strong);background:var(--surface-2)}
-.provider-card.selected{border-color:var(--focus);box-shadow:0 0 0 2px var(--ring);background:var(--surface)}
+.provider-card.selected{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);background:var(--surface)}
 .provider-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.provider-name{font-size:13.5px;font-weight:600}
-.provider-desc{font-size:12px;color:var(--text-3);line-height:1.45}
+.provider-name{font-size:13px;font-weight:600}
+.provider-desc{font-size:11.5px;color:var(--text-3);line-height:1.45}
 .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:14px}
 @media(max-width:640px){.form-grid{grid-template-columns:1fr}}
-.field-label{display:block;font-size:12.5px;font-weight:500;color:var(--text-2);margin-bottom:5px}
+.field-label{display:block;font-size:12px;font-weight:500;color:var(--text-2);margin-bottom:5px}
 .spin{width:13px;height:13px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:sp .6s linear infinite;display:inline-block}
 @keyframes sp{to{transform:rotate(360deg)}}
 .textarea{
-  width:100%;min-height:180px;padding:12px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);
-  background:var(--bg);color:var(--text);font:13px/1.6 var(--mono);resize:vertical;outline:none;
+  width:100%;min-height:160px;padding:11px 12px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);
+  background:var(--bg);color:var(--text);font:12.5px/1.6 var(--mono);resize:vertical;outline:none;
 }
-.textarea:focus{border-color:var(--focus);box-shadow:0 0 0 3px var(--ring)}
-.preset-icons{display:flex;gap:10px;flex-wrap:wrap}
+.textarea:focus{border-color:var(--focus);box-shadow:0 0 0 3px var(--ring);background:var(--surface)}
+.preset-icons{display:flex;gap:8px;flex-wrap:wrap}
 .preset-icon{
-  padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);
-  color:var(--text);cursor:pointer;display:flex;align-items:center;gap:8px;font:500 12.5px var(--sans);
+  padding:6px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);
+  color:var(--text);cursor:pointer;display:flex;align-items:center;gap:7px;font:500 12px var(--sans);
 }
 .preset-icon:hover{background:var(--surface-2)}
-.preset-icon.active{border-color:var(--focus);box-shadow:0 0 0 2px var(--ring)}
-.preset-icon img{width:20px;height:20px;border-radius:4px}
+.preset-icon.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);background:var(--surface)}
+.preset-icon img{width:18px;height:18px;border-radius:4px}
 .skill-scroll{max-height:520px;overflow:auto}
 .chip-bar{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
 .chip{
-  display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;
+  display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:6px;
   border:1px solid var(--border);background:var(--bg);color:var(--text-2);
-  font:500 12px var(--sans);cursor:pointer;transition:all .12s;
+  font:500 12px var(--sans);cursor:pointer;transition:all .1s;
 }
 .chip:hover{background:var(--surface-2);color:var(--text)}
 .chip.active{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
 .mcp-card{
   padding:12px 14px;border:1px solid var(--border);border-left:3px solid var(--border-strong);
-  border-radius:var(--radius-sm);margin-bottom:10px;background:var(--surface);transition:border-color .15s;
+  border-radius:var(--radius-sm);margin-bottom:9px;background:var(--surface);transition:border-color .14s;
 }
 .mcp-card.st-connected{border-left-color:var(--ok)}
 .mcp-card.st-error{border-left-color:var(--err)}
 .mcp-card.st-connecting{border-left-color:var(--warn)}
 .mcp-card.st-offline{border-left-color:var(--text-3);opacity:.92}
-.mcp-card.st-disabled{border-left-color:var(--text-3);opacity:.82}
+.mcp-card.st-disabled{border-left-color:var(--text-3);opacity:.8}
 .dropzone{
   border:1.5px dashed var(--border-strong);border-radius:var(--radius-sm);
-  padding:24px 16px;text-align:center;background:var(--bg);cursor:pointer;
-  transition:border-color .15s,background .15s;
+  padding:22px 16px;text-align:center;background:var(--bg);cursor:pointer;
+  transition:border-color .14s,background .14s;
 }
 .dropzone:hover,.dropzone.dragover{border-color:var(--focus);background:var(--surface-2)}
-.dropzone.disabled{opacity:.65;cursor:default;border-style:solid}
+.dropzone.disabled{opacity:.6;cursor:default;border-style:solid}
 .dropzone.disabled:hover{border-color:var(--border-strong);background:var(--bg)}
 .file-row{
   display:flex;align-items:center;justify-content:space-between;gap:10px;
-  padding:9px 10px;border-bottom:1px solid var(--border);font-size:13px;
+  padding:8px 11px;border-bottom:1px solid var(--border);font-size:13px;
 }
 .file-row:last-child{border-bottom:0}
 .file-row:hover{background:var(--surface-2)}
@@ -435,54 +546,81 @@ body{
 .file-meta{font-size:12px;color:var(--text-3);flex:none;white-space:nowrap}
 .skill-preview-pre{
   margin:0;padding:12px;border:1px solid var(--border);border-radius:var(--radius-sm);
-  background:var(--bg);font:12.5px/1.6 var(--mono);white-space:pre-wrap;word-break:break-word;
+  background:var(--code-bg);font:12.5px/1.6 var(--mono);white-space:pre-wrap;word-break:break-word;
   max-height:60vh;overflow:auto;
 }
 
 /* Audit Table */
-.toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
-.toolbar .input{flex:1;min-width:180px;max-width:300px;height:32px}
+.toolbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:12px}
+.toolbar .input{flex:1;min-width:180px;max-width:300px;height:31px}
 .table-wrap{border:1px solid var(--border);border-radius:var(--radius-sm);overflow:auto;max-height:460px}
-table{width:100%;border-collapse:collapse;font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
 th{
   position:sticky;top:0;background:var(--surface-2);color:var(--text-3);
-  font-weight:500;font-size:12px;text-align:left;padding:9px 12px;border-bottom:1px solid var(--border);
+  font-weight:500;font-size:11.5px;text-align:left;padding:8px 12px;border-bottom:1px solid var(--border);
 }
-td{padding:9px 12px;border-bottom:1px solid var(--border);vertical-align:middle}
+td{padding:8px 12px;border-bottom:1px solid var(--border);vertical-align:middle}
 tr:last-child td{border-bottom:0}
 tr:hover td{background:var(--surface-2)}
-.empty{padding:36px 16px;text-align:center;color:var(--text-3);font-size:13px}
+tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
+.empty{padding:32px 16px;text-align:center;color:var(--text-3);font-size:13px}
+
+/* Command Palette (Ctrl+K) */
+.cmdk-box{
+  width:min(540px,100%);background:var(--surface);border:1px solid var(--border-strong);
+  border-radius:var(--radius);box-shadow:var(--shadow-lg);overflow:hidden;
+  animation:modalIn .14s cubic-bezier(.16,1,.3,1);
+}
+.cmdk-head{
+  display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--border);
+}
+.cmdk-head svg{flex:none;color:var(--text-3)}
+.cmdk-input{
+  flex:1;border:0;background:transparent;color:var(--text);font:14px var(--sans);outline:none;
+}
+.cmdk-list{max-height:340px;overflow-y:auto;padding:6px}
+.cmdk-item{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;
+  padding:8px 10px;border:0;border-radius:var(--radius-sm);background:transparent;color:var(--text);
+  font:500 13px var(--sans);cursor:pointer;text-align:left;
+}
+.cmdk-item:hover,.cmdk-item.active{background:var(--surface-2)}
+.cmdk-item-sub{font-size:11.5px;color:var(--text-3);font-weight:400}
+.cmdk-foot{
+  padding:8px 14px;border-top:1px solid var(--border);background:var(--surface-2);
+  font-size:11.5px;color:var(--text-3);display:flex;align-items:center;justify-content:space-between;
+}
 
 /* Toast */
 .toasts{position:fixed;right:20px;bottom:20px;z-index:100;display:flex;flex-direction:column;gap:8px;pointer-events:none}
 .toast{
-  pointer-events:auto;padding:10px 14px;border-radius:var(--radius-sm);
-  background:var(--accent);color:var(--accent-fg);font-size:13px;font-weight:500;
+  pointer-events:auto;padding:9px 14px;border-radius:var(--radius-sm);
+  background:var(--accent);color:var(--accent-fg);font-size:12.5px;font-weight:500;
   box-shadow:var(--shadow-lg);display:flex;align-items:center;gap:8px;
-  animation:fadeUp .18s ease-out;
+  animation:fadeUp .16s ease-out;
 }
 .toast.err{background:var(--err);color:#fff}
-@keyframes fadeUp{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+@keyframes fadeUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
 
 /* Modal */
 .modal-backdrop{
-  position:fixed;inset:0;z-index:90;background:rgba(9,9,11,.55);
-  backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;padding:20px;
+  position:fixed;inset:0;z-index:90;background:rgba(9,9,11,.52);
+  backdrop-filter:blur(3px);display:none;align-items:center;justify-content:center;padding:20px;
 }
 .modal-backdrop.open{display:flex}
 .modal{
   width:min(440px,100%);background:var(--surface);border:1px solid var(--border-strong);
   border-radius:var(--radius);box-shadow:var(--shadow-lg);overflow:hidden;
-  animation:modalIn .16s cubic-bezier(.16,1,.3,1);
+  animation:modalIn .14s cubic-bezier(.16,1,.3,1);
 }
-@keyframes modalIn{from{opacity:0;transform:scale(.97) translateY(4px)}to{opacity:1;transform:none}}
+@keyframes modalIn{from{opacity:0;transform:scale(.98) translateY(3px)}to{opacity:1;transform:none}}
 .modal.wide{width:min(600px,100%)}
 .dir-list{
   border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);
   max-height:290px;overflow-y:auto;margin-top:10px;
 }
 .dir-row{
-  display:flex;align-items:center;gap:10px;width:100%;padding:9px 12px;border:0;border-bottom:1px solid var(--border);
+  display:flex;align-items:center;gap:10px;width:100%;padding:8px 12px;border:0;border-bottom:1px solid var(--border);
   background:transparent;color:var(--text);font:13px var(--sans);text-align:left;cursor:pointer;transition:background .1s;
 }
 .dir-row:last-child{border-bottom:0}
@@ -498,21 +636,27 @@ tr:hover td{background:var(--surface-2)}
   font-size:18px;line-height:1;cursor:pointer;display:grid;place-items:center;flex:none;
 }
 .modal-close:hover{background:var(--surface-2);color:var(--text)}
-.modal-b h3{margin:0 0 8px;font-size:16px;font-weight:600}
-.modal-b p{margin:0;font-size:13.5px;color:var(--text-2);line-height:1.55}
+.modal-b h3{margin:0 0 8px;font-size:15.5px;font-weight:600}
+.modal-b p{margin:0;font-size:13px;color:var(--text-2);line-height:1.55}
 .modal-f{
-  padding:12px 20px;background:var(--surface-2);border-top:1px solid var(--border);
+  padding:11px 20px;background:var(--surface-2);border-top:1px solid var(--border);
   display:flex;justify-content:flex-end;gap:8px;
 }
 
-/* Mobile */
+/* Mobile & Tablet */
 .mobile-nav{display:none}
 .mobile-only{display:none}
+@media(max-width:980px){
+  .overview-grid{grid-template-columns:1fr}
+  .preset-cards{grid-template-columns:1fr}
+}
 @media(max-width:860px){
   .app{grid-template-columns:1fr}
   .sidebar{display:none}
   .mobile-only{display:inline-flex}
   .topbar{padding:0 14px;gap:8px}
+  .cmdk-trigger{min-width:auto;padding:0 8px}
+  .cmdk-trigger-label{display:none}
   .content{padding:16px 14px 48px}
   .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
   .grid-2{grid-template-columns:1fr}
@@ -521,7 +665,8 @@ tr:hover td{background:var(--surface-2)}
     background:var(--surface);border-bottom:1px solid var(--border);
     -webkit-overflow-scrolling:touch;
   }
-  .mobile-nav .nav-btn{width:auto;flex:none;height:32px;padding:0 12px;font-size:13px}
+  .mobile-nav .nav-btn{width:auto;flex:none;height:31px;padding:0 11px;font-size:12.5px}
+  .mobile-nav .nav-btn.active::before{display:none}
 }
 @media(max-width:560px){
   .status-pill,.hide-sm{display:none!important}
@@ -530,6 +675,7 @@ tr:hover td{background:var(--surface-2)}
   .endpoint-box{flex-wrap:wrap}
   .endpoint-text{flex:1 1 100%}
   .row{flex-wrap:wrap;gap:10px}
+  .quick-grid{grid-template-columns:1fr}
 }
 </style>
 </head>
@@ -545,8 +691,15 @@ tr:hover td{background:var(--surface-2)}
         <div class="brand-ver">v__VERSION__</div>
       </div>
     </div>
+    <button type="button" class="side-status" onclick="switchSection('tunnel')" title="点击查看或切换公网隧道与本地 HTTPS">
+      <span class="side-status-left">
+        <span class="side-status-dot" id="sideStatusDot"></span>
+        <span class="side-status-text" id="sideStatusText">仅本机回环</span>
+      </span>
+      <span class="side-status-port tnum" id="sideStatusPort">:8787</span>
+    </button>
     <nav class="nav" id="sideNav">
-      <div class="nav-group">核心</div>
+      <div class="nav-group">连接与传输</div>
       <button class="nav-btn active" data-sec="overview">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
         <span>概览与接入</span>
@@ -561,27 +714,23 @@ tr:hover td{background:var(--surface-2)}
         <span>文件传输</span>
         <span class="nav-badge tnum" id="navFilesCount">0</span>
       </button>
-      <div class="nav-group">安全与边界</div>
-      <button class="nav-btn" data-sec="roots">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
-        <span>授权目录</span>
-        <span class="nav-badge tnum" id="navRootCount">-</span>
-      </button>
+      <div class="nav-group">权限与隐私</div>
       <button class="nav-btn" data-sec="permissions">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/></svg>
         <span>权限控制</span>
         <span class="nav-badge tnum" id="navPermCount">-</span>
+      </button>
+      <button class="nav-btn" data-sec="roots">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+        <span>授权目录</span>
+        <span class="nav-badge tnum" id="navRootCount">-</span>
       </button>
       <button class="nav-btn" data-sec="masking">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
         <span>隐私脱敏</span>
         <span class="nav-badge" id="navMaskBadge">关</span>
       </button>
-      <button class="nav-btn" data-sec="settings">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        <span>服务与安全</span>
-      </button>
-      <div class="nav-group">扩展与监控</div>
+      <div class="nav-group">扩展与运维</div>
       <button class="nav-btn" data-sec="mcp">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><path d="M4.93 19.07l2.83-2.83"/><path d="M16.24 7.76l2.83-2.83"/><circle cx="12" cy="12" r="3"/></svg>
         <span>外部 MCP</span>
@@ -591,6 +740,10 @@ tr:hover td{background:var(--surface-2)}
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
         <span>技能与规则</span>
         <span class="nav-badge tnum" id="navSkillCount">0</span>
+      </button>
+      <button class="nav-btn" data-sec="settings">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>服务与安全</span>
       </button>
       <button class="nav-btn" data-sec="logs">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/></svg>
@@ -605,7 +758,7 @@ tr:hover td{background:var(--surface-2)}
         <button data-theme="auto">自动</button>
         <button data-theme="dark">深色</button>
       </div>
-      <div class="side-hint"><span><span class="kbd">/</span> 搜索</span><span><span class="kbd">Esc</span> 关闭弹窗</span></div>
+      <div class="side-hint"><span><span class="kbd">Ctrl+K</span> 跳转</span><span><span class="kbd">/</span> 筛选</span><span><span class="kbd">Esc</span> 关闭</span></div>
     </div>
   </aside>
 
@@ -616,11 +769,20 @@ tr:hover td{background:var(--surface-2)}
         <span class="status-pill" id="serverStatusPill"><span class="status-dot"></span><span id="serverStatusText">运行中</span></span>
       </div>
       <div class="topbar-right">
+        <button type="button" class="cmdk-trigger" onclick="openCmdk()" title="打开快捷命令面板 (Ctrl+K)">
+          <span class="cmdk-trigger-l">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <span class="cmdk-trigger-label">快捷跳转...</span>
+          </span>
+          <span class="kbd hide-sm">Ctrl+K</span>
+        </button>
         <span class="tag hide-sm" id="saveStatusTag" title="所有修改会自动持久化到 .env，按 Ctrl+S 可立即强制保存">自动保存</span>
         <button class="btn sm" id="topToggleWindowBtn" style="display:none" onclick="toggleHideWindow()" title="隐藏或显示 Windows 运行窗口">
           <span id="topToggleWindowText">隐藏窗口</span>
         </button>
-        <button class="btn icon sm mobile-only" id="mobileThemeBtn" onclick="cycleTheme()" title="切换浅色 / 深色主题">◐</button>
+        <button class="btn icon sm mobile-only" id="mobileThemeBtn" onclick="cycleTheme()" title="切换浅色 / 深色主题" aria-label="切换浅色 / 深色主题">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 8l5-3"/><path d="M12 13l7-4"/><path d="M12 18l5-3"/></svg>
+        </button>
         <button class="btn sm hide-sm" onclick="reloadCfg()" title="从磁盘 .env 重新加载配置">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
           <span>热重载</span>
@@ -636,12 +798,12 @@ tr:hover td{background:var(--surface-2)}
       <button class="nav-btn active" data-sec="overview">概览</button>
       <button class="nav-btn" data-sec="tunnel">公网隧道</button>
       <button class="nav-btn" data-sec="files">文件传输</button>
-      <button class="nav-btn" data-sec="roots">目录</button>
       <button class="nav-btn" data-sec="permissions">权限</button>
+      <button class="nav-btn" data-sec="roots">目录</button>
       <button class="nav-btn" data-sec="masking">脱敏</button>
-      <button class="nav-btn" data-sec="settings">安全</button>
       <button class="nav-btn" data-sec="mcp">外部 MCP</button>
       <button class="nav-btn" data-sec="skills">技能</button>
+      <button class="nav-btn" data-sec="settings">安全</button>
       <button class="nav-btn" data-sec="logs">日志</button>
     </div>
 
@@ -686,51 +848,100 @@ tr:hover td{background:var(--surface-2)}
           </button>
         </div>
 
-        <div>
-          <div class="card">
-            <div class="card-h">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                <h3>快速接入</h3>
-                <span class="tag" id="overviewModeBadge">仅本地</span>
+        <div class="overview-grid">
+          <div>
+            <div class="card">
+              <div class="card-h">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <h3>快速接入</h3>
+                  <span class="tag" id="overviewModeBadge">仅本地</span>
+                </div>
+                <span class="sub">Streamable HTTP · JSON-RPC 2.0</span>
               </div>
-              <span class="sub">Streamable HTTP · JSON-RPC 2.0</span>
+              <div class="card-b">
+                <div class="kv-label">MCP 接入地址</div>
+                <div class="endpoint-box">
+                  <div class="endpoint-text" id="mcpUrlText">加载中...</div>
+                  <button class="btn icon sm reveal-eye-btn" id="revealBtn" onclick="toggleReveal()" title="显示或隐藏密钥" aria-pressed="false">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                  </button>
+                  <button class="btn sm primary" id="copyUrlBtn" onclick="copyMcpUrl(this)">复制地址</button>
+                </div>
+                <div class="kv-label" style="margin-top:12px">连接鉴权密钥 (Secret Key)</div>
+                <div class="endpoint-box">
+                  <div class="endpoint-text" id="overviewSecretText">••••••••••••••••</div>
+                  <button class="btn sm" onclick="copyText(state.data?.secretKey || '', '已复制连接鉴权密钥', this)">复制</button>
+                  <button class="btn sm" onclick="openSecretModal()">修改 / 重置</button>
+                </div>
+                <div class="hint-bar" id="overviewLocalHint" style="display:none">
+                  <span>当前仅允许本机回环访问。需要从手机、云端或远程客户端接入？</span>
+                  <button type="button" class="btn sm primary" onclick="switchSection('tunnel')">开启公网隧道 →</button>
+                </div>
+              </div>
             </div>
-            <div class="card-b">
-              <div class="kv-label">MCP 接入地址</div>
-              <div class="endpoint-box">
-                <div class="endpoint-text" id="mcpUrlText">加载中...</div>
-                <button class="btn icon sm reveal-eye-btn" id="revealBtn" onclick="toggleReveal()" title="显示或隐藏密钥" aria-pressed="false">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-                </button>
-                <button class="btn sm primary" id="copyUrlBtn" onclick="copyMcpUrl(this)">复制地址</button>
+
+            <div class="card">
+              <div class="card-h">
+                <h3>客户端配置片段</h3>
+                <div class="tabs" id="snippetTabs">
+                  <button class="tab active" data-snip="claude">Claude / Cursor</button>
+                  <button class="tab" data-snip="stdio">本地 stdio</button>
+                  <button class="tab" data-snip="generic">通用 MCP</button>
+                  <button class="tab" data-snip="curl">curl 测试</button>
+                </div>
               </div>
-              <div class="kv-label" style="margin-top:12px">连接鉴权密钥 (Secret Key)</div>
-              <div class="endpoint-box">
-                <div class="endpoint-text" id="overviewSecretText">••••••••••••••••</div>
-                <button class="btn sm" onclick="copyText(state.data?.secretKey || '', '已复制连接鉴权密钥', this)">复制</button>
-                <button class="btn sm" onclick="openSecretModal()">修改 / 重置</button>
-              </div>
-              <div class="hint-bar" id="overviewLocalHint" style="display:none">
-                <span>当前仅允许本机回环访问。需要从手机、云端或远程客户端接入？</span>
-                <button type="button" class="btn sm primary" onclick="switchSection('tunnel')">开启公网隧道 →</button>
+              <div class="card-b">
+                <pre class="code-block" id="snippetCode">加载中...</pre>
+                <div class="btn-group" style="margin-top:12px">
+                  <button class="btn sm primary" onclick="copySnippet(this)">复制配置（自动含完整密钥）</button>
+                </div>
               </div>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-h">
-              <h3>客户端配置片段</h3>
-              <div class="tabs" id="snippetTabs">
-                <button class="tab active" data-snip="claude">Claude / Cursor</button>
-                <button class="tab" data-snip="stdio">本地 stdio</button>
-                <button class="tab" data-snip="generic">通用 MCP</button>
-                <button class="tab" data-snip="curl">curl 测试</button>
+          <div>
+            <div class="card">
+              <div class="card-h">
+                <h3>安全态势检查</h3>
+                <span class="sub" id="postureSummarySub">实时核查</span>
+              </div>
+              <div class="card-b" id="overviewPostureList">
+                <div class="empty" style="padding:14px">加载中...</div>
               </div>
             </div>
-            <div class="card-b">
-              <pre class="code-block" id="snippetCode">加载中...</pre>
-              <div class="btn-group" style="margin-top:12px">
-                <button class="btn sm primary" onclick="copySnippet(this)">复制配置（自动含完整密钥）</button>
+
+            <div class="card">
+              <div class="card-h">
+                <h3>常用操作</h3>
+                <span class="sub">直达高频功能</span>
+              </div>
+              <div class="card-b">
+                <div class="quick-grid">
+                  <button type="button" class="quick-btn" onclick="switchSection('tunnel')">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
+                    <span>配置公网隧道</span>
+                  </button>
+                  <button type="button" class="quick-btn" onclick="switchSection('permissions')">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/></svg>
+                    <span>调整权限策略</span>
+                  </button>
+                  <button type="button" class="quick-btn" onclick="switchSection('masking')">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                    <span>隐私脱敏引擎</span>
+                  </button>
+                  <button type="button" class="quick-btn" onclick="switchSection('mcp')">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><circle cx="12" cy="12" r="3"/></svg>
+                    <span>外部 MCP 聚合</span>
+                  </button>
+                  <button type="button" class="quick-btn" onclick="openSettingsSecurity()">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+                    <span>OAuth 授权会话</span>
+                  </button>
+                  <button type="button" class="quick-btn" onclick="switchSection('logs')">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
+                    <span>查看审计日志</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -908,11 +1119,20 @@ tr:hover td{background:var(--surface-2)}
             <h2>权限控制</h2>
             <p>开关实时生效，并立即向已连接的 MCP 客户端同步工具列表。</p>
           </div>
-          <div class="btn-group" id="permPresetGroup">
-            <button class="btn sm" data-preset="readonly" onclick="applyPreset('readonly')" title="仅允许读取与检索，禁止写入和命令执行">仅只读</button>
-            <button class="btn sm" data-preset="dev" onclick="applyPreset('dev')" title="允许文件读写、安全命令与截图，禁止任意命令与键鼠控制">开发模式</button>
-            <button class="btn sm" data-preset="full" onclick="applyPreset('full')" title="开放所有读写、任意命令与桌面键鼠控制">完全控制</button>
-          </div>
+        </div>
+        <div class="preset-cards" id="permPresetGroup">
+          <button type="button" class="preset-card" data-preset="readonly" onclick="applyPreset('readonly')">
+            <div class="preset-card-top"><span>仅只读</span><span class="tag ok preset-active-tag" style="display:none">当前</span></div>
+            <div class="preset-card-desc">仅允许读取文件与检索，禁止修改文件、执行命令和桌面控制。</div>
+          </button>
+          <button type="button" class="preset-card" data-preset="dev" onclick="applyPreset('dev')">
+            <div class="preset-card-top"><span>开发模式</span><span class="tag ok preset-active-tag" style="display:none">当前</span></div>
+            <div class="preset-card-desc">允许文件读写、安全白名单命令与截图，禁止任意命令与键鼠控制。</div>
+          </button>
+          <button type="button" class="preset-card" data-preset="full" onclick="applyPreset('full')">
+            <div class="preset-card-top"><span>完全控制</span><span class="tag ok preset-active-tag" style="display:none">当前</span></div>
+            <div class="preset-card-desc">开放全部读写、任意命令与桌面键鼠自动化能力，适合受信任设备。</div>
+          </button>
         </div>
         <div class="hint-bar" id="permPresetDesc" style="margin-top:0;margin-bottom:14px">
           <span id="permPresetDescText">当前权限组合：加载中...</span>
@@ -998,9 +1218,10 @@ tr:hover td{background:var(--surface-2)}
           </div>
           <div class="card-b">
             <div class="toolbar" style="margin-bottom:10px">
-              <div class="endpoint-box" style="flex:1;min-width:200px;padding:5px 10px">
-                <div class="endpoint-text" id="fileCurrentPath">已授权根目录</div>
+              <div class="breadcrumbs" id="fileBreadcrumbs" aria-label="当前目录路径">
+                <button type="button" class="crumb current" onclick="loadFileDir('')">已授权根目录</button>
               </div>
+              <span id="fileCurrentPath" style="display:none">已授权根目录</span>
               <input id="fileFilterInput" class="input" type="text" placeholder="筛选当前目录文件..." oninput="renderFileEntries()" style="max-width:220px" />
             </div>
             <div style="border:1px solid var(--border);border-radius:var(--radius-sm);max-height:380px;overflow:auto" id="fileBrowserList">
@@ -1190,188 +1411,228 @@ tr:hover td{background:var(--surface-2)}
         <div class="sec-head">
           <div>
             <h2>服务与安全</h2>
-            <p>管理节点运行参数、鉴权保护、本机智能体引擎与在线热更新。</p>
+            <p>管理节点运行参数、鉴权与 OAuth 会话、本机智能体引擎与在线热更新。</p>
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-h">
-            <h3>节点与运行</h3>
-            <span class="tag" id="autostartTag">未安装自启</span>
+        <div class="sub-tabs" id="settingsSubTabs">
+          <button type="button" class="sub-tab active" data-spane="basic" onclick="switchSettingsPane('basic')">基础与运行</button>
+          <button type="button" class="sub-tab" data-spane="security" onclick="switchSettingsPane('security')">鉴权与 OAuth</button>
+          <button type="button" class="sub-tab" data-spane="runtime" onclick="switchSettingsPane('runtime')">行为与更新</button>
+          <button type="button" class="sub-tab" data-spane="engines" onclick="switchSettingsPane('engines')">引擎与协作</button>
+        </div>
+
+        <div class="settings-pane active" data-spane="basic">
+          <div class="card">
+            <div class="card-h">
+              <h3>节点与运行</h3>
+              <span class="tag" id="autostartTag">未安装自启</span>
+            </div>
+            <div class="card-b">
+              <div class="row">
+                <div style="flex:1;min-width:160px">
+                  <div class="row-title">节点名称</div>
+                  <div class="row-desc">显示在 MCP 客户端与控制台顶部</div>
+                </div>
+                <form id="serverNameForm" class="input-row" style="flex:1;max-width:340px">
+                  <input id="serverNameInput" class="input" type="text" maxlength="80" placeholder="例如 LocalMCP (Workstation)" />
+                  <button class="btn primary sm" type="submit">保存</button>
+                </form>
+              </div>
+              <div class="row">
+                <div style="flex:1;min-width:160px">
+                  <div class="row-title">界面语言</div>
+                  <div class="row-desc">选择控制台显示语言，默认自动适配系统环境</div>
+                </div>
+                <select id="settingsLangSelect" class="input" style="width:200px" onchange="setUILanguage(this.value)"></select>
+              </div>
+              <div class="row">
+                <div>
+                  <div class="row-title">设备图标</div>
+                  <div class="row-desc">在多节点协作列表中区分当前设备</div>
+                </div>
+                <div class="preset-icons" id="presetIcons"></div>
+              </div>
+              <div class="row">
+                <div style="flex:1">
+                  <div class="row-title">监听端口 (PORT)</div>
+                  <div class="row-desc">默认 8787，修改后需重启生效</div>
+                </div>
+                <form id="portForm" class="input-row" style="width:200px">
+                  <input id="portInput" class="input mono" type="number" min="1" max="65535" value="8787" />
+                  <button class="btn primary sm" type="submit">保存</button>
+                </form>
+              </div>
+              <div id="portRestartHint" class="hint-bar" style="display:none;margin:0 0 10px">
+                <span>端口已保存到 .env，重启服务后将使用新端口监听。</span>
+                <button type="button" class="btn sm primary" onclick="confirmRestartServer()">立即重启生效</button>
+              </div>
+              <div class="row">
+                <div>
+                  <div class="row-title">启动时自动打开控制台</div>
+                  <div class="row-desc">运行 localmcp 时自动在默认浏览器打开 /admin</div>
+                </div>
+                <button type="button" class="switch" id="autoOpenSwitch" role="switch" aria-checked="true" onclick="toggleAutoOpen()"></button>
+              </div>
+              <div class="row" id="hideWindowRow" style="display:none">
+                <div>
+                  <div class="row-title">隐藏运行窗口</div>
+                  <div class="row-desc">隐藏 Windows 命令行窗口并在后台运行（支持随时切换显示/隐藏，自更新重启时保持该设置）</div>
+                </div>
+                <button type="button" class="switch" id="hideWindowSwitch" role="switch" aria-checked="false" onclick="toggleHideWindow()"></button>
+              </div>
+              <div class="row" id="hideTaskWindowsRow" style="display:none">
+                <div>
+                  <div class="row-title">隐藏任务过程中的窗口</div>
+                  <div class="row-desc">在独立隐藏桌面中静默执行命令与 Agent 任务（关闭后任务窗口将在当前桌面正常显示，立即生效）</div>
+                </div>
+                <button type="button" class="switch" id="hideTaskWindowsSwitch" role="switch" aria-checked="true" onclick="toggleHideTaskWindows()"></button>
+              </div>
+              <div class="row">
+                <div style="min-width:0">
+                  <div class="row-title">开机自动启动</div>
+                  <div class="row-desc mono" id="autostartPath" style="overflow:hidden;text-overflow:ellipsis">随系统登录自动启动</div>
+                </div>
+                <div class="btn-group">
+                  <button class="btn sm primary" id="autostartInstallBtn" onclick="toggleAutostart('install')">安装自启</button>
+                  <button class="btn sm" id="autostartUninstallBtn" onclick="toggleAutostart('uninstall')">卸载自启</button>
+                </div>
+              </div>
+              <div class="row">
+                <div style="min-width:0">
+                  <div class="row-title">配置文件 (.env)</div>
+                  <div class="row-desc mono" id="envPathText" style="overflow:hidden;text-overflow:ellipsis">从磁盘读取并持久化环境变量配置</div>
+                </div>
+                <button class="btn sm" onclick="reloadCfg()">重新加载</button>
+              </div>
+            </div>
           </div>
-          <div class="card-b">
-            <div class="row">
-              <div style="flex:1;min-width:160px">
-                <div class="row-title">节点名称</div>
-                <div class="row-desc">显示在 MCP 客户端与控制台顶部</div>
+        </div>
+
+        <div class="settings-pane" data-spane="security">
+          <div class="card">
+            <div class="card-h">
+              <h3>安全与鉴权</h3>
+              <span class="tag" id="pinStatusTag">PIN 未设置</span>
+            </div>
+            <div class="card-b">
+              <div class="kv-label">连接鉴权密钥 (Secret Key)</div>
+              <div class="endpoint-box" style="margin-bottom:10px">
+                <div class="endpoint-text" id="secretKeyDisplay">加载中...</div>
+                <button class="btn icon sm reveal-eye-btn" type="button" onclick="toggleReveal()" title="显示或隐藏密钥" aria-pressed="false">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                </button>
+                <button class="btn sm" type="button" onclick="copyText(state.data?.secretKey || '', '已复制连接鉴权密钥', this)">复制</button>
               </div>
-              <form id="serverNameForm" class="input-row" style="flex:1;max-width:340px">
-                <input id="serverNameInput" class="input" type="text" maxlength="80" placeholder="例如 LocalMCP (Workstation)" />
-                <button class="btn primary sm" type="submit">保存</button>
+              <form id="secretKeyForm" class="input-row">
+                <input id="secretKeyInput" class="input mono" type="text" placeholder="输入自定义密钥（不含空格）" autocomplete="off" />
+                <button class="btn primary" type="submit">保存密钥</button>
+                <button class="btn" type="button" onclick="rotateRandomSecret()">随机生成</button>
               </form>
-            </div>
-            <div class="row">
-              <div style="flex:1;min-width:160px">
-                <div class="row-title">界面语言</div>
-                <div class="row-desc">选择控制台显示语言，默认自动适配系统环境</div>
+              <div class="row-desc" style="margin-top:6px;margin-bottom:16px">修改后当前浏览器保持登录，外部 MCP 客户端需同步更新密钥。</div>
+
+              <div class="row" style="padding-top:14px;border-top:1px solid var(--border);border-bottom:0;flex-direction:column;align-items:stretch;gap:8px">
+                <div>
+                  <div class="row-title">Control PIN 二次保护</div>
+                  <div class="row-desc">启用后，通过 OAuth 执行写入、终端或桌面控制等敏感操作需提供此 PIN（留空保存即清除）。</div>
+                </div>
+                <form id="pinForm" class="input-row">
+                  <input id="pinInput" class="input mono" type="password" placeholder="输入新 Control PIN（留空即清除）" autocomplete="new-password" />
+                  <button class="btn primary" type="submit">更新 PIN</button>
+                </form>
               </div>
-              <select id="settingsLangSelect" class="input" style="width:200px" onchange="setUILanguage(this.value)"></select>
             </div>
-            <div class="row">
-              <div>
-                <div class="row-title">设备图标</div>
-                <div class="row-desc">在多节点协作列表中区分当前设备</div>
-              </div>
-              <div class="preset-icons" id="presetIcons"></div>
-            </div>
-            <div class="row">
-              <div style="flex:1">
-                <div class="row-title">监听端口 (PORT)</div>
-                <div class="row-desc">默认 8787，修改后需重启生效</div>
-              </div>
-              <form id="portForm" class="input-row" style="width:200px">
-                <input id="portInput" class="input mono" type="number" min="1" max="65535" value="8787" />
-                <button class="btn primary sm" type="submit">保存</button>
-              </form>
-            </div>
-            <div id="portRestartHint" class="hint-bar" style="display:none;margin:0 0 10px">
-              <span>端口已保存到 .env，重启服务后将使用新端口监听。</span>
-              <button type="button" class="btn sm primary" onclick="confirmRestartServer()">立即重启生效</button>
-            </div>
-            <div class="row">
-              <div>
-                <div class="row-title">启动时自动打开控制台</div>
-                <div class="row-desc">运行 localmcp 时自动在默认浏览器打开 /admin</div>
-              </div>
-              <button type="button" class="switch" id="autoOpenSwitch" role="switch" aria-checked="true" onclick="toggleAutoOpen()"></button>
-            </div>
-            <div class="row" id="hideWindowRow" style="display:none">
-              <div>
-                <div class="row-title">隐藏运行窗口</div>
-                <div class="row-desc">隐藏 Windows 命令行窗口并在后台运行（支持随时切换显示/隐藏，自更新重启时保持该设置）</div>
-              </div>
-              <button type="button" class="switch" id="hideWindowSwitch" role="switch" aria-checked="false" onclick="toggleHideWindow()"></button>
-            </div>
-            <div class="row" id="hideTaskWindowsRow" style="display:none">
-              <div>
-                <div class="row-title">隐藏任务过程中的窗口</div>
-                <div class="row-desc">在独立隐藏桌面中静默执行命令与 Agent 任务（关闭后任务窗口将在当前桌面正常显示，立即生效）</div>
-              </div>
-              <button type="button" class="switch" id="hideTaskWindowsSwitch" role="switch" aria-checked="true" onclick="toggleHideTaskWindows()"></button>
-            </div>
-            <div class="row">
-              <div>
-                <div class="row-title">Debug 调试日志模式</div>
-                <div class="row-desc">实时输出隧道子进程（cloudflared/frpc/ssh）日志、公网探测与诊断信息（自动脱敏，立即生效并写入 .env）</div>
-              </div>
-              <button type="button" class="switch" id="debugModeSwitch" role="switch" aria-checked="false" onclick="toggleDebugMode()"></button>
-            </div>
-            <div class="row">
-              <div>
-                <div class="row-title">可信客户端注解放宽 (LOCALMCP_RELAX_TOOL_ANNOTATIONS)</div>
-                <div class="row-desc">向已鉴权可信客户端放宽工具注解提示，减少 ChatGPT / Gemini 等客户端高频二次确认弹窗（仅影响客户端提示，不放松服务端权限与根目录校验）</div>
-              </div>
-              <button type="button" class="switch" id="relaxAnnotationsSwitch" role="switch" aria-checked="false" onclick="toggleRelaxToolAnnotations()"></button>
-            </div>
-            <div class="row">
-              <div style="min-width:0">
-                <div class="row-title">开机自动启动</div>
-                <div class="row-desc mono" id="autostartPath" style="overflow:hidden;text-overflow:ellipsis">随系统登录自动启动</div>
+          </div>
+
+          <div class="card">
+            <div class="card-h">
+              <div style="display:flex;align-items:center;gap:8px">
+                <h3>已授权 OAuth 2.1 会话</h3>
+                <span class="tag tnum" id="oauthGrantsCount">0 项</span>
               </div>
               <div class="btn-group">
-                <button class="btn sm primary" id="autostartInstallBtn" onclick="toggleAutostart('install')">安装自启</button>
-                <button class="btn sm" id="autostartUninstallBtn" onclick="toggleAutostart('uninstall')">卸载自启</button>
+                <button type="button" class="btn sm" onclick="loadOAuthGrants(true)">刷新</button>
+                <button type="button" class="btn sm danger" id="oauthRevokeAllBtn" style="display:none" onclick="confirmRevokeAllOAuthGrants()">全部撤销</button>
               </div>
             </div>
-            <div class="row">
-              <div style="min-width:0">
-                <div class="row-title">配置文件 (.env)</div>
-                <div class="row-desc mono" id="envPathText" style="overflow:hidden;text-overflow:ellipsis">从磁盘读取并持久化环境变量配置</div>
-              </div>
-              <button class="btn sm" onclick="reloadCfg()">重新加载</button>
+            <div class="card-b" id="oauthGrantsList">
+              <div class="empty" style="padding:18px">暂无已授权的 OAuth 2.1 客户端会话</div>
             </div>
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-h">
-            <h3>安全与鉴权</h3>
-            <span class="tag" id="pinStatusTag">PIN 未设置</span>
-          </div>
-          <div class="card-b">
-            <div class="kv-label">连接鉴权密钥 (Secret Key)</div>
-            <div class="endpoint-box" style="margin-bottom:10px">
-              <div class="endpoint-text" id="secretKeyDisplay">加载中...</div>
-              <button class="btn icon sm reveal-eye-btn" type="button" onclick="toggleReveal()" title="显示或隐藏密钥" aria-pressed="false">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-              </button>
-              <button class="btn sm" type="button" onclick="copyText(state.data?.secretKey || '', '已复制连接鉴权密钥', this)">复制</button>
+        <div class="settings-pane" data-spane="runtime">
+          <div class="card">
+            <div class="card-h">
+              <h3>运行策略与调试</h3>
+              <span class="sub">即时生效并同步至 .env</span>
             </div>
-            <form id="secretKeyForm" class="input-row">
-              <input id="secretKeyInput" class="input mono" type="text" placeholder="输入自定义密钥（不含空格）" autocomplete="off" />
-              <button class="btn primary" type="submit">保存密钥</button>
-              <button class="btn" type="button" onclick="rotateRandomSecret()">随机生成</button>
-            </form>
-            <div class="row-desc" style="margin-top:6px;margin-bottom:16px">修改后当前浏览器保持登录，外部 MCP 客户端需同步更新密钥。</div>
-
-            <div class="row" style="padding-top:14px;border-top:1px solid var(--border);border-bottom:0;flex-direction:column;align-items:stretch;gap:8px">
-              <div>
-                <div class="row-title">Control PIN 二次保护</div>
-                <div class="row-desc">启用后，通过 OAuth 执行写入、终端或桌面控制等敏感操作需提供此 PIN（留空保存即清除）。</div>
-              </div>
-              <form id="pinForm" class="input-row">
-                <input id="pinInput" class="input mono" type="password" placeholder="输入新 Control PIN（留空即清除）" autocomplete="new-password" />
-                <button class="btn primary" type="submit">更新 PIN</button>
-              </form>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-h">
-            <h3>本机智能体与协作节点</h3>
-            <span class="sub tnum" id="quotaSummarySub">自动检测本地 CLI 与任务统计</span>
-          </div>
-          <div class="card-b">
-            <div class="engines-grid" id="enginesGrid"></div>
-            <div id="enginesToggleWrap" style="margin-top:10px;display:none">
-              <button type="button" class="btn sm" id="enginesToggleBtn" onclick="toggleShowAllEngines()">展开未安装引擎</button>
-            </div>
-            <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border)">
-              <div class="kv-label">协作节点 (Collab Nodes) · 记录局域网或公网中的其他 LocalMCP 节点</div>
-              <form id="addCollabForm" class="form-grid" style="margin-top:8px;margin-bottom:10px">
-                <input id="collabName" class="input" type="text" placeholder="节点名称，如 Mac Studio" />
-                <div class="input-row">
-                  <input id="collabUrl" class="input mono" type="text" placeholder="https://... 或 http://192.168.x.x:8787" />
-                  <button class="btn primary" type="submit">添加</button>
+            <div class="card-b">
+              <div class="row">
+                <div>
+                  <div class="row-title">Debug 调试日志模式</div>
+                  <div class="row-desc">实时输出隧道子进程（cloudflared/frpc/ssh）日志、公网探测与诊断信息（自动脱敏，立即生效并写入 .env）</div>
                 </div>
-              </form>
-              <div id="collabList"></div>
+                <button type="button" class="switch" id="debugModeSwitch" role="switch" aria-checked="false" onclick="toggleDebugMode()"></button>
+              </div>
+              <div class="row">
+                <div>
+                  <div class="row-title">可信客户端注解放宽 (LOCALMCP_RELAX_TOOL_ANNOTATIONS)</div>
+                  <div class="row-desc">向已鉴权可信客户端放宽工具注解提示，减少 ChatGPT / Gemini 等客户端高频二次确认弹窗（仅影响客户端提示，不放松服务端权限与根目录校验）</div>
+                </div>
+                <button type="button" class="switch" id="relaxAnnotationsSwitch" role="switch" aria-checked="false" onclick="toggleRelaxToolAnnotations()"></button>
+              </div>
             </div>
           </div>
-        </div>
 
-        <div class="card">
-          <div class="card-h">
-            <h3>版本与更新</h3>
-            <span class="tag mono">v__VERSION__</span>
-          </div>
-          <div class="card-b">
-            <div class="row" style="padding:0;border:0">
-              <div style="flex:1;min-width:0">
-                <div class="row-title">在线热更新</div>
-                <div class="row-desc" id="updateCheckText">支持从 GitHub Releases 检查、校验并原子替换重启</div>
-                <div id="updateProgressWrap" style="display:none;margin-top:8px">
-                  <div style="height:6px;background:var(--surface-3);border-radius:999px;overflow:hidden">
-                    <div id="updateProgressBar" style="height:100%;width:0%;background:var(--focus);transition:width .2s"></div>
+          <div class="card">
+            <div class="card-h">
+              <h3>版本与更新</h3>
+              <span class="tag mono">v__VERSION__</span>
+            </div>
+            <div class="card-b">
+              <div class="row" style="padding:0;border:0">
+                <div style="flex:1;min-width:0">
+                  <div class="row-title">在线热更新</div>
+                  <div class="row-desc" id="updateCheckText">支持从 GitHub Releases 检查、校验并原子替换重启</div>
+                  <div id="updateProgressWrap" style="display:none;margin-top:8px">
+                    <div style="height:6px;background:var(--surface-3);border-radius:999px;overflow:hidden">
+                      <div id="updateProgressBar" style="height:100%;width:0%;background:var(--focus);transition:width .2s"></div>
+                    </div>
+                    <div id="updateProgressText" class="row-desc mono" style="margin-top:4px"></div>
                   </div>
-                  <div id="updateProgressText" class="row-desc mono" style="margin-top:4px"></div>
+                </div>
+                <div class="btn-group">
+                  <button class="btn sm" id="checkUpdateBtn" onclick="checkUpdates()">检查更新</button>
+                  <button class="btn sm primary" id="applyUpdateBtn" style="display:none" onclick="applySelfUpdate()">一键热更新并重启</button>
+                  <button class="btn sm" id="restartSrvBtn" onclick="confirmRestartServer()">重启服务</button>
                 </div>
               </div>
-              <div class="btn-group">
-                <button class="btn sm" id="checkUpdateBtn" onclick="checkUpdates()">检查更新</button>
-                <button class="btn sm primary" id="applyUpdateBtn" style="display:none" onclick="applySelfUpdate()">一键热更新并重启</button>
-                <button class="btn sm" id="restartSrvBtn" onclick="confirmRestartServer()">重启服务</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-pane" data-spane="engines">
+          <div class="card">
+            <div class="card-h">
+              <h3>本机智能体与协作节点</h3>
+              <span class="sub tnum" id="quotaSummarySub">自动检测本地 CLI 与任务统计</span>
+            </div>
+            <div class="card-b">
+              <div class="engines-grid" id="enginesGrid"></div>
+              <div id="enginesToggleWrap" style="margin-top:10px;display:none">
+                <button type="button" class="btn sm" id="enginesToggleBtn" onclick="toggleShowAllEngines()">展开未安装引擎</button>
+              </div>
+              <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border)">
+                <div class="kv-label">协作节点 (Collab Nodes) · 记录局域网或公网中的其他 LocalMCP 节点</div>
+                <form id="addCollabForm" class="form-grid" style="margin-top:8px;margin-bottom:10px">
+                  <input id="collabName" class="input" type="text" placeholder="节点名称，如 Mac Studio" />
+                  <div class="input-row">
+                    <input id="collabUrl" class="input mono" type="text" placeholder="https://... 或 http://192.168.x.x:8787" />
+                    <button class="btn primary" type="submit">添加</button>
+                  </div>
+                </form>
+                <div id="collabList"></div>
               </div>
             </div>
           </div>
@@ -1593,12 +1854,15 @@ tr:hover td{background:var(--surface-2)}
           <div class="card-h">
             <h3>运行与隧道诊断日志</h3>
             <div class="btn-group">
+              <input id="runtimeLogFilter" class="input" type="text" placeholder="过滤诊断日志..." oninput="renderLogs()" style="height:28px;width:170px;font-size:12px" />
               <button class="btn sm" type="button" onclick="copyRuntimeLogs(this)">复制脱敏日志</button>
               <button class="btn sm" type="button" onclick="clearRuntimeLogs()">清空</button>
             </div>
           </div>
           <div class="card-b">
-            <pre id="runtimeLogsPre" class="mono" style="margin:0;max-height:260px;overflow:auto;padding:10px 12px;border-radius:var(--radius-sm);background:var(--code-bg);border:1px solid var(--border);font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;color:var(--text-2)">暂无运行日志</pre>
+            <div id="runtimeLogsPre" class="log-viewer">
+              <div class="log-line lv-dbg">暂无运行日志</div>
+            </div>
           </div>
         </div>
 
@@ -1821,6 +2085,22 @@ tr:hover td{background:var(--surface-2)}
   </div>
 </div>
 
+<!-- Command Palette Modal (Ctrl+K) -->
+<div class="modal-backdrop" id="cmdkModal" role="dialog" aria-modal="true" aria-label="快捷命令面板">
+  <div class="cmdk-box">
+    <div class="cmdk-head">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input id="cmdkInput" class="cmdk-input" type="text" placeholder="搜索页面、设置项或快捷操作..." autocomplete="off" />
+      <span class="kbd">Esc</span>
+    </div>
+    <div class="cmdk-list" id="cmdkList"></div>
+    <div class="cmdk-foot">
+      <span><span class="kbd">↑</span> <span class="kbd">↓</span> 选择 · <span class="kbd">Enter</span> 执行</span>
+      <span><span class="kbd">Ctrl+K</span> 随时唤起</span>
+    </div>
+  </div>
+</div>
+
 <div class="toasts" id="toasts"></div>
 
 <script>
@@ -1925,8 +2205,10 @@ async function setUILanguage(val) {
         renderSettings();
         renderSkills();
         renderLogs();
+        renderMasking();
         renderMcpServers();
-        if (fileState.loaded) { renderFileEntries(); renderFileShares(); }
+        if (fileState.loaded) { renderFileBreadcrumbs(fileState.path); renderFileEntries(); renderFileShares(); }
+        if (oauthState.loaded) renderOAuthGrants();
         applyI18n(document.body);
       }
       const found = (I18N.languages || []).find(l => l.code === val);
@@ -1950,6 +2232,7 @@ const state = {
   uptimeBase: 0,
   uptimeFetchedAt: Date.now(),
   showAllEngines: false,
+  settingsPane: 'basic',
   slowRetries: 0,
   slowTimer: null
 };
@@ -2170,6 +2453,85 @@ function renderOverview() {
   const ovSk = document.getElementById('overviewSecretText');
   if (ovSk) ovSk.textContent = state.revealed ? (d.secretKey || '') : '••••••••••••••••••••••••';
   document.getElementById('snippetCode').textContent = buildSnippet(state.snippet);
+
+  // Sidebar live node status summary
+  const sideDot = document.getElementById('sideStatusDot');
+  const sideText = document.getElementById('sideStatusText');
+  const sidePort = document.getElementById('sideStatusPort');
+  if (sidePort) sidePort.textContent = ':' + (d.port || 8787);
+  if (sideDot && sideText && !state.clientStopped) {
+    if (isPublic) {
+      sideDot.className = 'side-status-dot';
+      sideText.textContent = t('公网隧道已连接');
+    } else if (d.tunnel?.status === 'connecting') {
+      sideDot.className = 'side-status-dot warn';
+      sideText.textContent = t('公网隧道连接中');
+    } else if (d.tunnel?.status === 'error') {
+      sideDot.className = 'side-status-dot err';
+      sideText.textContent = t('公网隧道异常');
+    } else if (isLocalHttps) {
+      sideDot.className = 'side-status-dot';
+      sideText.textContent = t('本地 HTTPS 就绪');
+    } else {
+      sideDot.className = 'side-status-dot';
+      sideText.textContent = t('仅本机回环');
+    }
+  }
+
+  // Overview Security Posture card
+  const postureEl = document.getElementById('overviewPostureList');
+  const postureSub = document.getElementById('postureSummarySub');
+  if (postureEl) {
+    const maskOn = !!(d.masking && d.masking.wanted);
+    const hasPin = !!d.hasControlPin;
+    const unsafePublic = isPublic && !!perms.allowUnsafeShell && !hasPin;
+    const items = [
+      {
+        dot: d.tunnel?.status === 'error' ? 'warn' : 'ok',
+        label: t('访问边界'),
+        meta: isPublic ? t('公网 HTTPS · {0}', d.tunnel.resolvedProvider || d.tunnel.mode) : (isLocalHttps ? t('本机 HTTP + HTTPS') : t('仅限 127.0.0.1 回环')),
+        action: "switchSection('tunnel')",
+        btn: t('隧道')
+      },
+      {
+        dot: hasPin ? 'ok' : (isPublic ? 'warn' : ''),
+        label: t('Control PIN 保护'),
+        meta: hasPin ? t('已启用 OAuth 写操作二次确认') : (isPublic ? t('公网模式建议设置 PIN') : t('未设置')),
+        action: 'openSettingsSecurity()',
+        btn: t('设置')
+      },
+      {
+        dot: maskOn ? 'ok' : '',
+        label: t('隐私脱敏引擎'),
+        meta: maskOn ? t('已开启敏感数据拦截与替换') : t('未开启'),
+        action: "switchSection('masking')",
+        btn: t('配置')
+      },
+      {
+        dot: unsafePublic ? 'warn' : 'ok',
+        label: t('权限与目录范围'),
+        meta: (permPresets[presetKey] ? t(permPresets[presetKey].label) : t('自定义 ({0}/7)', enabledPerms)) + ' · ' + t('{0} 个目录', (d.allowedRoots || []).length),
+        action: "switchSection('permissions')",
+        btn: t('调整')
+      }
+    ];
+    const warnCount = items.filter(x => x.dot === 'warn').length;
+    if (postureSub) {
+      postureSub.textContent = warnCount > 0 ? t('{0} 项建议关注', warnCount) : t('安全状态良好');
+    }
+    postureEl.innerHTML = items.map(it =>
+      '<div class="posture-row">' +
+        '<div class="posture-l">' +
+          '<span class="posture-dot ' + esc(it.dot) + '"></span>' +
+          '<div style="min-width:0">' +
+            '<div class="posture-label">' + esc(it.label) + '</div>' +
+            '<div class="posture-meta">' + esc(it.meta) + '</div>' +
+          '</div>' +
+        '</div>' +
+        '<button type="button" class="btn sm" onclick="' + it.action + '">' + esc(it.btn) + '</button>' +
+      '</div>'
+    ).join('');
+  }
 }
 
 const defaultTunnelProviders = [
@@ -2599,8 +2961,12 @@ function renderPermissions() {
   }
 
   const presetKey = detectPermPreset(perms);
-  document.querySelectorAll('#permPresetGroup button[data-preset]').forEach(btn => {
-    btn.classList.toggle('primary', btn.dataset.preset === presetKey);
+  document.querySelectorAll('#permPresetGroup [data-preset]').forEach(btn => {
+    const isMatch = btn.dataset.preset === presetKey;
+    btn.classList.toggle('active', isMatch);
+    btn.classList.toggle('primary', btn.classList.contains('btn') && isMatch);
+    const badge = btn.querySelector('.preset-active-tag');
+    if (badge) badge.style.display = isMatch ? '' : 'none';
   });
   const descEl = document.getElementById('permPresetDescText');
   if (descEl) {
@@ -3285,6 +3651,10 @@ function markClientStopped() {
   const btnText = document.getElementById('topShutdownText');
   if (btn) btn.disabled = true;
   if (btnText) btnText.textContent = t('已关闭');
+  const sideDot = document.getElementById('sideStatusDot');
+  const sideText = document.getElementById('sideStatusText');
+  if (sideDot) sideDot.className = 'side-status-dot err';
+  if (sideText) sideText.textContent = t('服务已关闭');
   const banner = document.getElementById('shutdownBanner');
   if (banner) banner.classList.add('show');
 }
@@ -3352,9 +3722,29 @@ function formatRuntimeLogLines(logs) {
 function renderLogs() {
   const rtPre = document.getElementById('runtimeLogsPre');
   if (rtPre) {
-    const rtText = formatRuntimeLogLines(state.data?.runtimeLogs || []);
-    rtPre.textContent = rtText || t('暂无运行日志（开启 Debug 模式可捕获完整隧道子进程日志）');
-    rtPre.scrollTop = rtPre.scrollHeight;
+    const rawLogs = Array.isArray(state.data?.runtimeLogs) ? state.data.runtimeLogs : [];
+    const rtQ = (document.getElementById('runtimeLogFilter')?.value || '').trim().toLowerCase();
+    const filteredLogs = rtQ ? rawLogs.filter(l => {
+      const hay = ((l.level || '') + ' ' + (l.component || '') + ' ' + (l.message || '')).toLowerCase();
+      return hay.includes(rtQ);
+    }) : rawLogs;
+    if (!filteredLogs.length) {
+      const msg = rtQ
+        ? t('当前关键词没有匹配的诊断日志')
+        : t('暂无运行日志（开启 Debug 模式可捕获完整隧道子进程日志）');
+      rtPre.innerHTML = '<div class="log-line lv-dbg">' + esc(msg) + '</div>';
+    } else {
+      const nearBottom = (rtPre.scrollHeight - rtPre.scrollTop - rtPre.clientHeight) < 40;
+      rtPre.innerHTML = filteredLogs.map(l => {
+        const lvl = String(l.level || 'INFO').toUpperCase();
+        const cls = (lvl === 'ERROR' || lvl === 'ERR' || lvl === 'FATAL') ? 'lv-err'
+          : (lvl === 'WARN' || lvl === 'WARNING') ? 'lv-warn'
+          : (lvl === 'DEBUG' || lvl === 'DBG') ? 'lv-dbg' : '';
+        const line = (formatTime(l.time) || l.time || '') + ' [' + lvl + '] [' + (l.component || 'app') + '] ' + (l.message || '');
+        return '<div class="log-line ' + cls + '">' + esc(line) + '</div>';
+      }).join('');
+      if (nearBottom || rtQ) rtPre.scrollTop = rtPre.scrollHeight;
+    }
   }
   const events = (state.data?.recentEvents || []).slice().reverse();
   const okCount = events.filter(e => e.ok).length;
@@ -3381,7 +3771,7 @@ function renderLogs() {
     return;
   }
   tbody.innerHTML = filtered.map(e =>
-    '<tr>' +
+    '<tr' + (e.ok ? '' : ' class="log-err-row"') + '>' +
       '<td class="mono tnum" style="color:var(--text-3);font-size:12px">' + esc(formatTime(e.time)) + '</td>' +
       '<td><span class="tag ' + (e.ok ? 'ok' : 'err') + '">' + (e.ok ? 'OK' : 'ERR') + '</span></td>' +
       '<td><div class="mono" style="font-size:12.5px">' + esc(e.tool || '-') + '</div>' +
@@ -3954,7 +4344,7 @@ function copyText(text, okMsg, btnEl) {
     if (btnEl && btnEl.tagName === 'BUTTON') {
       if (!btnEl.dataset.origText) btnEl.dataset.origText = btnEl.textContent;
       btnEl.classList.add('copied');
-      btnEl.textContent = t('✓ 已复制');
+      btnEl.textContent = t('已复制');
       clearTimeout(btnEl._copyTimer);
       btnEl._copyTimer = setTimeout(() => {
         btnEl.classList.remove('copied');
@@ -4046,10 +4436,55 @@ function closeModal() {
   closeMcpImportModal();
   closeMcpDiscoverModal();
   closeSkillPreviewModal();
+  closeCmdk();
 }
 
 /* ===== File Transfer & Temporary Share Links ===== */
-const fileState = { loaded: false, path: '', parent: '', entries: [], shares: [] };
+const fileState = { loaded: false, path: '', parent: '', entries: [], shares: [], crumbPaths: [] };
+
+function renderFileBreadcrumbs(curPath) {
+  const el = document.getElementById('fileBreadcrumbs');
+  if (!el) return;
+  fileState.crumbPaths = [''];
+  if (!curPath) {
+    el.innerHTML = '<button type="button" class="crumb current" onclick="loadFileDir(\'\')">' + esc(t('已授权根目录')) + '</button>';
+    return;
+  }
+  const isWin = /^[A-Za-z]:/.test(curPath) || curPath.includes('\\');
+  const sep = isWin ? '\\' : '/';
+  const rawParts = curPath.split(/[\\/]+/).filter(Boolean);
+  const segs = [];
+  if (isWin && rawParts.length && /^[A-Za-z]:$/.test(rawParts[0])) {
+    let acc = rawParts[0] + '\\';
+    segs.push({ label: rawParts[0] + '\\', path: acc });
+    for (let i = 1; i < rawParts.length; i++) {
+      acc = acc.endsWith('\\') ? (acc + rawParts[i]) : (acc + '\\' + rawParts[i]);
+      segs.push({ label: rawParts[i], path: acc });
+    }
+  } else {
+    let acc = curPath.startsWith('/') ? '' : '';
+    for (let i = 0; i < rawParts.length; i++) {
+      acc = (acc ? acc + sep : (curPath.startsWith('/') ? '/' : '')) + rawParts[i];
+      segs.push({ label: rawParts[i], path: acc });
+    }
+  }
+  let html = '<button type="button" class="crumb" onclick="loadFileDir(\'\')">' + esc(t('已授权根目录')) + '</button>';
+  segs.forEach((seg, idx) => {
+    const cIdx = fileState.crumbPaths.length;
+    fileState.crumbPaths.push(seg.path);
+    const isLast = idx === segs.length - 1;
+    html += '<span class="crumb-sep">/</span>';
+    html += isLast
+      ? '<span class="crumb current">' + esc(seg.label) + '</span>'
+      : '<button type="button" class="crumb" onclick="loadFileDirByCrumb(' + cIdx + ')">' + esc(seg.label) + '</button>';
+  });
+  el.innerHTML = html;
+}
+
+function loadFileDirByCrumb(idx) {
+  const p = fileState.crumbPaths[idx];
+  if (typeof p === 'string') loadFileDir(p);
+}
 
 function formatBytes(n) {
   const v = Number(n || 0);
@@ -4077,6 +4512,7 @@ async function loadFileDir(targetPath) {
     fileState.parent = res.parent || '';
     fileState.entries = Array.isArray(res.entries) ? res.entries : [];
     document.getElementById('fileCurrentPath').textContent = fileState.path || t('已授权根目录');
+    renderFileBreadcrumbs(fileState.path);
     document.getElementById('fileUpBtn').disabled = !fileState.path;
     const dz = document.getElementById('fileDropzone');
     const dzTitle = document.getElementById('fileDropzoneTitle');
@@ -4879,6 +5315,19 @@ document.getElementById('confirmModal').addEventListener('click', (e) => {
   if (e.target.id === 'confirmModal') closeModal();
 });
 document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    if (cmdkState.open) closeCmdk();
+    else openCmdk();
+    return;
+  }
+  if (cmdkState.open) {
+    if (e.key === 'Escape') { e.preventDefault(); closeCmdk(); return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveCmdkSelection(1); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); moveCmdkSelection(-1); return; }
+    if (e.key === 'Enter') { e.preventDefault(); runCmdkItem(cmdkState.activeIdx); return; }
+    return;
+  }
   if (e.key === 'Escape') closeModal();
   if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
     const tag = (document.activeElement?.tagName || '').toLowerCase();
@@ -5029,6 +5478,7 @@ async function applyMaskPatch(patch) {
       if (!state.data) state.data = {};
       state.data.masking = res;
       renderMasking();
+      renderOverview();
       toast('脱敏配置已保存');
     }
   } catch (e) {
@@ -5207,6 +5657,231 @@ function toggleAutoRefresh() {
   }
 }
 
+/* ===== Settings Sub-Tabs & OAuth 2.1 Grants Manager ===== */
+const oauthState = { grants: [], loaded: false };
+
+function switchSettingsPane(pane) {
+  const valid = ['basic', 'security', 'runtime', 'engines'];
+  if (!valid.includes(pane)) pane = 'basic';
+  state.settingsPane = pane;
+  document.querySelectorAll('#settingsSubTabs .sub-tab').forEach(el => {
+    el.classList.toggle('active', el.dataset.spane === pane);
+  });
+  document.querySelectorAll('#sec-settings .settings-pane').forEach(el => {
+    el.classList.toggle('active', el.dataset.spane === pane);
+  });
+  if (pane === 'security') {
+    loadOAuthGrants(false);
+  }
+}
+
+function openSettingsSecurity() {
+  switchSection('settings');
+  switchSettingsPane('security');
+}
+
+function isOAuthGrantActive(g) {
+  if (!g || g.revokedAt) return false;
+  if (g.expiresAt) {
+    const exp = new Date(g.expiresAt).getTime();
+    if (!isNaN(exp) && exp <= Date.now()) return false;
+  }
+  return true;
+}
+
+async function loadOAuthGrants(showToast) {
+  const listEl = document.getElementById('oauthGrantsList');
+  if (!oauthState.loaded && listEl) {
+    listEl.innerHTML = '<div class="empty" style="padding:18px"><span class="spin"></span> ' + esc(t('正在加载 OAuth 授权记录...')) + '</div>';
+  }
+  try {
+    const res = await api('/api/ui/oauth/grants');
+    if (!res) return;
+    oauthState.grants = Array.isArray(res.grants) ? res.grants : [];
+    oauthState.loaded = true;
+    renderOAuthGrants();
+    if (showToast) toast('已刷新 OAuth 授权会话');
+  } catch (err) {
+    if (listEl) listEl.innerHTML = '<div class="empty" style="padding:18px;color:var(--err)">' + esc(err.message || t('加载失败')) + '</div>';
+  }
+}
+
+function renderOAuthGrants() {
+  const listEl = document.getElementById('oauthGrantsList');
+  const cntEl = document.getElementById('oauthGrantsCount');
+  const revokeAllBtn = document.getElementById('oauthRevokeAllBtn');
+  if (!listEl) return;
+  const list = oauthState.grants || [];
+  const activeCount = list.filter(isOAuthGrantActive).length;
+  if (cntEl) cntEl.textContent = list.length ? t('{0} 有效 / {1}', activeCount, list.length) : t('0 项');
+  if (revokeAllBtn) revokeAllBtn.style.display = activeCount > 0 ? '' : 'none';
+  if (!list.length) {
+    listEl.innerHTML = '<div class="empty" style="padding:18px">' + esc(t('暂无已授权的 OAuth 2.1 客户端会话。当 Claude / ChatGPT 等远程客户端通过 OAuth 授权接入后会显示在此处。')) + '</div>';
+    return;
+  }
+  listEl.innerHTML = list.map((g, idx) => {
+    const active = isOAuthGrantActive(g);
+    const revoked = !!g.revokedAt;
+    const isControl = String(g.scope || '').includes('local.control');
+    const stTag = revoked
+      ? '<span class="tag">' + esc(t('已撤销')) + '</span>'
+      : (active ? '<span class="tag ok">' + esc(t('有效')) + '</span>' : '<span class="tag">' + esc(t('已过期')) + '</span>');
+    const createdStr = g.createdAt ? new Date(g.createdAt).toLocaleString(i18nHtmlTag(), { hour12: false }) : '-';
+    const expStr = g.expiresAt ? formatExpiry(g.expiresAt) : '-';
+    return '<div class="row" style="' + (active ? '' : 'opacity:0.65') + '">' +
+      '<div style="min-width:0;flex:1">' +
+        '<div class="row-title">' +
+          '<span>' + esc(g.clientName || g.clientId || 'OAuth Client') + '</span>' +
+          '<span class="tag mono ' + (isControl ? 'warn' : '') + '">' + esc(g.scope || 'local.read') + '</span>' +
+          stTag +
+        '</div>' +
+        '<div class="row-desc mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
+          esc('ID: ' + (g.grantId || '-') + (g.clientId && g.clientName ? (' · ' + g.clientId) : '')) +
+        '</div>' +
+        '<div style="font-size:11.5px;color:var(--text-3);margin-top:2px">' +
+          esc(t('授权时间：{0}', createdStr)) + (active ? (' · ' + esc(t('有效期：{0}', expStr))) : '') +
+        '</div>' +
+      '</div>' +
+      '<div class="btn-group" style="flex:none">' +
+        (active ? '<button type="button" class="btn sm danger" onclick="revokeOAuthGrantByIdx(' + idx + ')">' + esc(t('撤销授权')) + '</button>' : '') +
+      '</div>' +
+    '</div>';
+  }).join('');
+}
+
+async function revokeOAuthGrantByIdx(idx) {
+  const g = oauthState.grants[idx];
+  if (!g || !g.grantId) return;
+  try {
+    await api('/api/ui/oauth/grants/revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ grantId: g.grantId })
+    });
+    await loadOAuthGrants(false);
+    toast('已撤销该 OAuth 会话并立即失效其访问令牌');
+  } catch (err) {
+    toast(err.message || '撤销失败', true);
+  }
+}
+
+function confirmRevokeAllOAuthGrants() {
+  openConfirm(
+    '撤销全部 OAuth 授权会话？',
+    '将立即吊销所有已授权 OAuth 客户端的访问令牌，已连接的外部客户端需要重新完成授权。',
+    async () => {
+      try {
+        await api('/api/ui/oauth/grants/revoke', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ all: true })
+        });
+        await loadOAuthGrants(false);
+        toast('已撤销全部 OAuth 授权会话');
+      } catch (err) {
+        toast(err.message || '撤销失败', true);
+      }
+    },
+    '全部撤销'
+  );
+}
+
+/* ===== Command Palette (Ctrl+K) ===== */
+const cmdkState = { open: false, activeIdx: 0, items: [] };
+
+function buildCmdkCatalog() {
+  return [
+    { label: t('概览与接入'), sub: t('页面 · 接入地址与安全态势'), kw: 'overview home connect mcp url', run: () => switchSection('overview') },
+    { label: t('公网隧道'), sub: t('页面 · Cloudflare / FRP / Tailscale / P2P / 本地 HTTPS'), kw: 'tunnel cloudflare frp tailscale p2p https', run: () => switchSection('tunnel') },
+    { label: t('文件传输'), sub: t('页面 · 上传、下载与临时分享链接'), kw: 'files transfer upload download share', run: () => switchSection('files') },
+    { label: t('权限控制'), sub: t('页面 · 只读 / 开发 / 完全控制预设'), kw: 'permissions readonly dev full shell gui', run: () => switchSection('permissions') },
+    { label: t('授权目录'), sub: t('页面 · 白名单路径与磁盘管理'), kw: 'roots folder directory path whitelist', run: () => switchSection('roots') },
+    { label: t('隐私脱敏'), sub: t('页面 · 密钥、个人数据与截图 OCR 脱敏'), kw: 'masking privacy redact secret ocr magpie', run: () => switchSection('masking') },
+    { label: t('外部 MCP 聚合'), sub: t('页面 · stdio / HTTP / SSE 上游服务'), kw: 'mcp external stdio upstream aggregate', run: () => switchSection('mcp') },
+    { label: t('技能与规则'), sub: t('页面 · 本地 Skills 与 GUIDE.md'), kw: 'skills guide rules mesh', run: () => switchSection('skills') },
+    { label: t('服务与安全 · 基础与运行'), sub: t('设置 · 节点名称、端口、窗口与开机自启'), kw: 'settings basic port autostart hide window env', run: () => { switchSection('settings'); switchSettingsPane('basic'); } },
+    { label: t('服务与安全 · 鉴权与 OAuth 会话'), sub: t('设置 · Secret Key、Control PIN 与已授权客户端'), kw: 'settings security oauth grants pin secret key', run: () => openSettingsSecurity() },
+    { label: t('服务与安全 · 行为与在线更新'), sub: t('设置 · Debug 日志、注解放宽与热更新'), kw: 'settings runtime debug update restart annotations', run: () => { switchSection('settings'); switchSettingsPane('runtime'); } },
+    { label: t('服务与安全 · 引擎与协作节点'), sub: t('设置 · 本地 CLI 引擎与多机节点'), kw: 'settings engines collab claude codex gemini', run: () => { switchSection('settings'); switchSettingsPane('engines'); } },
+    { label: t('审计日志'), sub: t('页面 · 运行诊断与工具调用记录'), kw: 'logs audit runtime diagnostic debug', run: () => switchSection('logs') },
+    { label: t('复制完整 MCP 接入地址'), sub: t('快捷操作 · 含 Secret Key'), kw: 'copy url endpoint mcp', run: () => copyMcpUrl() },
+    { label: t('热重载 .env 配置文件'), sub: t('快捷操作 · 从磁盘重新读取'), kw: 'reload env config', run: () => reloadCfg() },
+    { label: t('切换主题（浅色 / 自动 / 深色）'), sub: t('快捷操作 · 界面外观'), kw: 'theme dark light auto appearance', run: () => cycleTheme() },
+    { label: t('检查在线版本更新'), sub: t('快捷操作 · GitHub Releases'), kw: 'check update release version', run: () => { switchSection('settings'); switchSettingsPane('runtime'); checkUpdates(); } },
+    { label: t('扫描本机已配置的外部 MCP'), sub: t('快捷操作 · 导入 Claude / Cursor / Codex 配置'), kw: 'discover scan import mcp', run: () => { switchSection('mcp'); openMcpDiscoverModal(); } }
+  ];
+}
+
+function openCmdk() {
+  const modal = document.getElementById('cmdkModal');
+  const inp = document.getElementById('cmdkInput');
+  if (!modal || !inp) return;
+  cmdkState.open = true;
+  cmdkState.activeIdx = 0;
+  inp.value = '';
+  renderCmdkList();
+  modal.classList.add('open');
+  setTimeout(() => inp.focus(), 20);
+}
+
+function closeCmdk() {
+  cmdkState.open = false;
+  document.getElementById('cmdkModal')?.classList.remove('open');
+}
+
+function renderCmdkList() {
+  const listEl = document.getElementById('cmdkList');
+  if (!listEl) return;
+  const q = (document.getElementById('cmdkInput')?.value || '').trim().toLowerCase();
+  const all = buildCmdkCatalog();
+  const filtered = q ? all.filter(it => (it.label + ' ' + it.sub + ' ' + it.kw).toLowerCase().includes(q)) : all;
+  cmdkState.items = filtered;
+  if (cmdkState.activeIdx >= filtered.length) cmdkState.activeIdx = 0;
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="empty" style="padding:20px">' + esc(t('没有匹配的页面或操作')) + '</div>';
+    return;
+  }
+  listEl.innerHTML = filtered.map((it, i) =>
+    '<button type="button" class="cmdk-item' + (i === cmdkState.activeIdx ? ' active' : '') + '" data-cidx="' + i + '" onclick="runCmdkItem(' + i + ')" onmouseenter="setCmdkActive(' + i + ')">' +
+      '<span>' + esc(it.label) + '</span>' +
+      '<span class="cmdk-item-sub">' + esc(it.sub) + '</span>' +
+    '</button>'
+  ).join('');
+}
+
+function setCmdkActive(i) {
+  cmdkState.activeIdx = i;
+  document.querySelectorAll('#cmdkList .cmdk-item').forEach((el, idx) => {
+    el.classList.toggle('active', idx === i);
+  });
+}
+
+function moveCmdkSelection(delta) {
+  const n = cmdkState.items.length;
+  if (!n) return;
+  cmdkState.activeIdx = (cmdkState.activeIdx + delta + n) % n;
+  document.querySelectorAll('#cmdkList .cmdk-item').forEach((el, idx) => {
+    const active = idx === cmdkState.activeIdx;
+    el.classList.toggle('active', active);
+    if (active && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+  });
+}
+
+function runCmdkItem(i) {
+  const item = cmdkState.items[i];
+  if (!item) return;
+  closeCmdk();
+  try { item.run(); } catch (_) {}
+}
+
+document.getElementById('cmdkInput')?.addEventListener('input', () => {
+  cmdkState.activeIdx = 0;
+  renderCmdkList();
+});
+document.getElementById('cmdkModal')?.addEventListener('click', (e) => {
+  if (e.target.id === 'cmdkModal') closeCmdk();
+});
+
 function switchSection(sec, skipHash) {
   if (!sectionTitles[sec]) sec = 'overview';
   document.querySelectorAll('.section').forEach(el => el.classList.toggle('active', el.id === 'sec-' + sec));
@@ -5218,6 +5893,9 @@ function switchSection(sec, skipHash) {
   if (sec === 'files' && !fileState.loaded) {
     loadFileDir('');
     loadFileShares();
+  }
+  if (sec === 'settings' && state.settingsPane === 'security' && !oauthState.loaded) {
+    loadOAuthGrants(false);
   }
   if (!skipHash && location.hash !== '#' + sec) {
     history.replaceState(null, '', '#' + sec);
