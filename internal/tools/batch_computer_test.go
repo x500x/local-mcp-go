@@ -209,3 +209,102 @@ func TestLocalMCPInfoConservativeAnnotations(t *testing.T) {
 		}
 	}
 }
+
+func TestComputerAutoBatchAndGranularOAuthScope(t *testing.T) {
+	tmp := t.TempDir()
+	sampleFile := filepath.Join(tmp, "sample.txt")
+	_ = os.WriteFile(sampleFile, []byte("hello"), 0o644)
+
+	cfg := core.NewRuntimeConfigWithOverrides(tmp, map[string]string{
+		"LOCAL_CONTROL_ROOTS": tmp,
+		"ALLOW_WRITES":        "1",
+		"ALLOW_DESKTOP":       "1",
+	})
+	auth := core.NewAuthService(cfg)
+	audit := core.NewAuditLogger(cfg.State().AuditDir)
+	reg := NewRegistry(cfg, auth, audit, nil, nil, nil)
+
+	oauthRead := core.AuthContext{Kind: "oauth", CallerID: "ro-client", Scope: core.OAuthScopeRead}
+	oauthControl := core.AuthContext{Kind: "oauth", CallerID: "rw-client", Scope: core.OAuthScopeRead + " " + core.OAuthScopeControl}
+
+	// 1. Auto-batch when action is omitted (both `steps` and `actions` alias)
+	resSteps := reg.CallTool("computer", map[string]any{
+		"steps": []any{
+			map[string]any{"action": "wait", "wait_ms": 1},
+			map[string]any{"action": "wait", "wait_ms": 1},
+		},
+	}, oauthRead)
+	if resSteps.IsError || !strings.Contains(resSteps.Content[0].Text, `"batch":true`) {
+		t.Fatalf("expected auto-batch with steps under local.read to succeed, got %+v", resSteps)
+	}
+
+	resActions := reg.CallTool("computer", map[string]any{
+		"actions": []any{
+			map[string]any{"action": "wait", "wait_ms": 1},
+		},
+	}, oauthRead)
+	if resActions.IsError || !strings.Contains(resActions.Content[0].Text, `"batch":true`) {
+		t.Fatalf("expected auto-batch with actions alias under local.read to succeed, got %+v", resActions)
+	}
+
+	// 2. IsReadOnlyComputerCall classification edge cases
+	if !IsReadOnlyComputerCall(map[string]any{"action": "screenshot"}) {
+		t.Fatalf("screenshot must be read-only")
+	}
+	if IsReadOnlyComputerCall(map[string]any{"action": "click", "x": 10, "y": 10}) {
+		t.Fatalf("click must NOT be read-only")
+	}
+	if IsReadOnlyComputerCall(map[string]any{"action": "batch", "steps": []any{}}) {
+		t.Fatalf("empty batch must NOT be read-only")
+	}
+	if IsReadOnlyComputerCall(map[string]any{
+		"steps": []any{
+			map[string]any{"action": "wait"},
+			map[string]any{"action": "batch", "steps": []any{map[string]any{"action": "wait"}}},
+		},
+	}) {
+		t.Fatalf("nested batch must NOT be read-only")
+	}
+
+	// 3. Granular OAuth (tool, action) gating under local.read
+	allowedReadCalls := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"localmcp_info", map[string]any{"action": "status"}},
+		{"transfer_file", map[string]any{"action": "stat", "path": sampleFile}},
+	}
+	for _, tc := range allowedReadCalls {
+		r := reg.CallTool(tc.tool, tc.args, oauthRead)
+		if r.IsError {
+			t.Fatalf("expected read-only %s to pass under local.read, got %+v", tc.tool, r)
+		}
+	}
+
+	blockedWriteCalls := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"computer", map[string]any{"action": "click", "x": 5, "y": 5}},
+		{"computer", map[string]any{"steps": []any{map[string]any{"action": "wait"}, map[string]any{"action": "click", "x": 5, "y": 5}}}},
+		{"localmcp_info", map[string]any{"action": "reload"}},
+		{"transfer_file", map[string]any{"action": "write_chunk", "path": sampleFile, "dataBase64": "YQ=="}},
+		{"write_file", map[string]any{"path": filepath.Join(tmp, "out.txt"), "content": "x"}},
+	}
+	for _, tc := range blockedWriteCalls {
+		r := reg.CallTool(tc.tool, tc.args, oauthRead)
+		if !r.IsError || !strings.Contains(r.Content[0].Text, core.OAuthScopeControl) {
+			t.Fatalf("expected %s under local.read to require %s, got %+v", tc.tool, core.OAuthScopeControl, r)
+		}
+	}
+
+	// 4. Control-scoped OAuth caller passes scope check for write_file
+	okWrite := reg.CallTool("write_file", map[string]any{
+		"path":    filepath.Join(tmp, "ok.txt"),
+		"content": "allowed",
+	}, oauthControl)
+	if okWrite.IsError {
+		t.Fatalf("expected write_file to succeed under local.control OAuth scope, got %+v", okWrite)
+	}
+}
+

@@ -22,9 +22,10 @@ const (
 	defaultSTUNProbeTimeout = 2500 * time.Millisecond
 )
 
-// DefaultSTUNServers lists reliable public STUN servers (CN-friendly + global) used for NAT discovery.
+// DefaultSTUNServers lists reliable public STUN servers (CN direct first, global fallback) used for NAT discovery.
 var DefaultSTUNServers = []string{
-	"stun.miwifi.com:3478",
+	"stun.chat.bilibili.com:3478",
+	"stun.cdnbye.com:3478",
 	"stun.qq.com:3478",
 	"stun.cloudflare.com:3478",
 	"stun.l.google.com:19302",

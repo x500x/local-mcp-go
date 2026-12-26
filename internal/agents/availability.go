@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +59,197 @@ func lookBinary(names ...string) string {
 	for _, n := range names {
 		if p, err := exec.LookPath(n); err == nil {
 			return p
+		}
+	}
+	return ""
+}
+
+func fileExistsRegular(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+func isWindowsShimPath(p string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(p)))
+	return ext == ".cmd" || ext == ".bat"
+}
+
+// FindBundledDoubaoCandidates returns known native Windows doubao.exe candidate paths.
+func FindBundledDoubaoCandidates(home string, envLookup func(string) string) []string {
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	if custom := strings.TrimSpace(envLookup("DOUBAO_BIN")); custom != "" {
+		add(custom)
+	}
+	localApp := strings.TrimSpace(envLookup("LOCALAPPDATA"))
+	if localApp == "" && home != "" {
+		localApp = filepath.Join(home, "AppData", "Local")
+	}
+	if localApp != "" {
+		add(filepath.Join(localApp, "doubao_cli", "app", "current", "doubao.exe"))
+		add(filepath.Join(localApp, "doubao_cli", "doubao.exe"))
+		add(filepath.Join(localApp, "Programs", "doubao_cli", "doubao.exe"))
+	}
+	if appData := strings.TrimSpace(envLookup("APPDATA")); appData != "" {
+		add(filepath.Join(appData, "doubao_cli", "app", "current", "doubao.exe"))
+		add(filepath.Join(appData, "doubao_cli", "doubao.exe"))
+	}
+	return out
+}
+
+// ResolvePreferredNativeDoubaoBin upgrades a Windows doubao.cmd/.bat PATH shim to an
+// installed native doubao.exe (preventing blank terminal popups from run.cjs) while
+// preserving explicit DOUBAO_BIN, native PATH doubao.exe, and safe fallback to pathBin.
+func ResolvePreferredNativeDoubaoBin(pathBin, home string, envLookup func(string) string, goos string) string {
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos != "windows" {
+		return pathBin
+	}
+	if custom := strings.TrimSpace(envLookup("DOUBAO_BIN")); custom != "" && fileExistsRegular(custom) {
+		return custom
+	}
+	trimmed := strings.TrimSpace(pathBin)
+	if trimmed != "" && !isWindowsShimPath(trimmed) && fileExistsRegular(trimmed) {
+		return trimmed
+	}
+	for _, cand := range FindBundledDoubaoCandidates(home, envLookup) {
+		if fileExistsRegular(cand) && !isWindowsShimPath(cand) {
+			return cand
+		}
+	}
+	return trimmed
+}
+
+func compareNumericVersionDesc(a, b string) bool {
+	splitNums := func(s string) []int {
+		var nums []int
+		cur := 0
+		inNum := false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= '0' && c <= '9' {
+				cur = cur*10 + int(c-'0')
+				inNum = true
+			} else if inNum {
+				nums = append(nums, cur)
+				cur = 0
+				inNum = false
+			}
+		}
+		if inNum {
+			nums = append(nums, cur)
+		}
+		return nums
+	}
+	na := splitNums(a)
+	nb := splitNums(b)
+	n := len(na)
+	if len(nb) > n {
+		n = len(nb)
+	}
+	for i := 0; i < n; i++ {
+		va, vb := 0, 0
+		if i < len(na) {
+			va = na[i]
+		}
+		if i < len(nb) {
+			vb = nb[i]
+		}
+		if va != vb {
+			return va > vb
+		}
+	}
+	return a > b
+}
+
+// FindOpenCodeCandidates returns OpenCode 2.x Rune desktop/staged CLI and legacy candidate paths.
+func FindOpenCodeCandidates(home string, envLookup func(string) string, goos string) []string {
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	var out []string
+	switch goos {
+	case "windows":
+		appData := strings.TrimSpace(envLookup("APPDATA"))
+		if appData == "" && home != "" {
+			appData = filepath.Join(home, "AppData", "Roaming")
+		}
+		localApp := strings.TrimSpace(envLookup("LOCALAPPDATA"))
+		if localApp == "" && home != "" {
+			localApp = filepath.Join(home, "AppData", "Local")
+		}
+		// Newest staged Rune CLI first (numeric semver descending)
+		if appData != "" {
+			cliRoot := filepath.Join(appData, "rune-opencode.stable", "cli")
+			if entries, err := os.ReadDir(cliRoot); err == nil {
+				names := make([]string, 0, len(entries))
+				for _, e := range entries {
+					if e.IsDir() {
+						names = append(names, e.Name())
+					}
+				}
+				sort.Slice(names, func(i, j int) bool { return compareNumericVersionDesc(names[i], names[j]) })
+				for _, name := range names {
+					out = append(out, filepath.Join(cliRoot, name, "opencode-cli.exe"))
+				}
+			}
+		}
+		if localApp != "" {
+			out = append(out,
+				filepath.Join(localApp, "Programs", "@opencode-aidesktop", "opencode-cli.exe"),
+				filepath.Join(localApp, "Programs", "OpenCode", "opencode-cli.exe"),
+			)
+		}
+	case "darwin":
+		out = append(out, "/Applications/OpenCode.app/Contents/Resources/bin/opencode-cli")
+		if home != "" {
+			out = append(out, filepath.Join(home, "Applications", "OpenCode.app", "Contents", "Resources", "bin", "opencode-cli"))
+		}
+	default:
+		if home != "" {
+			out = append(out,
+				filepath.Join(home, ".opencode", "bin", "opencode"),
+				filepath.Join(home, ".local", "bin", "opencode-cli"),
+			)
+		}
+	}
+	_ = strconv.IntSize
+	return out
+}
+
+// FindOpenCodeBinary locates opencode or OpenCode 2.x Rune opencode-cli on PATH or known install dirs.
+func FindOpenCodeBinary(home string, envLookup func(string) string, goos string) string {
+	if p := lookBinary("opencode", "opencode-cli"); p != "" {
+		return p
+	}
+	for _, cand := range FindOpenCodeCandidates(home, envLookup, goos) {
+		if fileExistsRegular(cand) {
+			return cand
 		}
 	}
 	return ""
@@ -199,12 +392,12 @@ func probeEnginesFresh() []EngineStatus {
 		{"codex", "Codex", []string{"codex"}, []string{"codex-acp"}, "", "codex-acp", []string{".codex"}, "codex_queue", true, true},
 		{"claude", "Claude Code", []string{"claude"}, []string{"claude-agent-acp"}, "", "claude-acp", []string{".claude"}, "claude_cli", false, false},
 		{"gemini", "Gemini CLI", []string{"gemini"}, []string{"gemini"}, "acp", "gemini", []string{".gemini"}, "gemini_cli", false, false},
-		{"opencode", "OpenCode", []string{"opencode"}, []string{"opencode"}, "acp", "opencode", []string{".local", "share", "opencode"}, "opencode_cli", false, true},
+		{"opencode", "OpenCode", []string{"opencode", "opencode-cli"}, []string{"opencode", "opencode-cli"}, "acp", "opencode", []string{".local", "share", "opencode"}, "opencode_cli", false, true},
 		{"pi", "Pi", []string{"pi"}, []string{"pi-acp"}, "", "pi", []string{".pi"}, "pi_rpc", false, true},
 		{"dsh", "DSH", []string{"dsh"}, nil, "", "", []string{".dsh", "sessions"}, "dsh_cli", false, false},
 		{"workbuddy", "WorkBuddy", []string{"codebuddy", "workbuddy"}, []string{"codebuddy"}, "--acp", "codebuddy-code", []string{".workbuddy"}, "codebuddy_cli", false, false},
 		{"zcode", "ZCode", []string{"zcode"}, nil, "", "", []string{".zcode"}, "zcode_cli", false, false},
-		{"cursor", "Cursor", []string{"cursor"}, nil, "", "cursor", []string{".cursor"}, "inbox", false, false},
+		{"cursor", "Cursor", []string{"cursor-agent", "cursor"}, nil, "", "cursor", []string{".cursor"}, "cursor_cli", false, false},
 		{"windsurf", "Windsurf", []string{"windsurf"}, nil, "", "windsurf", []string{".codeium", "windsurf"}, "inbox", false, false},
 		{"kimi", "Kimi", []string{"kimi"}, []string{"kimi"}, "acp", "kimi", []string{".kimi-code"}, "acp", false, false},
 		{"qwen-code", "Qwen Code", []string{"qwen"}, []string{"qwen"}, "acp", "qwen-code", []string{".qwen"}, "acp", false, false},
@@ -230,14 +423,18 @@ func probeEnginesFresh() []EngineStatus {
 		}) {
 			defer wg.Done()
 			exe := lookBinary(sp.bins...)
-			if exe == "" && sp.id == "dsh" {
+			if sp.id == "doubao" {
+				exe = ResolvePreferredNativeDoubaoBin(exe, home, os.Getenv, runtime.GOOS)
+			} else if exe == "" && sp.id == "opencode" {
+				exe = FindOpenCodeBinary(home, os.Getenv, runtime.GOOS)
+			} else if exe == "" && sp.id == "dsh" {
 				exe = findWindowsDshBinary(home)
 			} else if exe == "" && sp.id == "mimo" {
 				exe = findMimoBinary(home)
 			}
 			acpExe := ""
 			if len(sp.acpBins) > 0 {
-				if len(sp.acpBins) == 1 && len(sp.bins) > 0 && sp.acpBins[0] == sp.bins[0] {
+				if len(sp.acpBins) == len(sp.bins) && len(sp.bins) > 0 && sp.acpBins[0] == sp.bins[0] {
 					acpExe = exe
 				} else {
 					acpExe = lookBinary(sp.acpBins...)

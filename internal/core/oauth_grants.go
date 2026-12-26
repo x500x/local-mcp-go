@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	OAuthScopeRead    = "local.read"
-	OAuthScopeControl = "local.control"
+	OAuthScopeRead       = "local.read"
+	OAuthScopeControl    = "local.control"
+	maxOAuthGrants       = 256
+	maxRevokedOAuthGrant = 1024
 )
 
 // OAuthGrant records a persistent OAuth authorization grant with revocation tombstones.
@@ -33,6 +35,7 @@ type OAuthGrant struct {
 
 type oauthGrantStoreFile struct {
 	AuthFingerprint string       `json:"authFingerprint"`
+	RevokedBeforeMs int64        `json:"revokedBeforeMs,omitempty"`
 	Grants          []OAuthGrant `json:"grants"`
 }
 
@@ -88,10 +91,17 @@ func (a *AuthService) loadGrantsLocked() {
 		return
 	}
 	if disk.AuthFingerprint != curFP {
-		// Secret rotated: discard stale grants.
+		// Secret rotated: discard stale grants and watermark.
 		a.grants = make(map[string]OAuthGrant)
+		a.revokedBefore = time.Time{}
 		a.saveGrantsLocked()
 		return
+	}
+	if disk.RevokedBeforeMs > 0 {
+		diskWatermark := time.UnixMilli(disk.RevokedBeforeMs).UTC()
+		if diskWatermark.After(a.revokedBefore) {
+			a.revokedBefore = diskWatermark
+		}
 	}
 	if a.grants == nil {
 		a.grants = make(map[string]OAuthGrant, len(disk.Grants))
@@ -103,11 +113,70 @@ func (a *AuthService) loadGrantsLocked() {
 	}
 }
 
+func (a *AuthService) pruneGrantsLocked(now time.Time) {
+	if len(a.grants) == 0 {
+		return
+	}
+	// 1. Garbage-collect cryptographically expired grants (including expired revoked tombstones).
+	for id, g := range a.grants {
+		if !g.ExpiresAt.IsZero() && !now.Before(g.ExpiresAt) {
+			delete(a.grants, id)
+		}
+	}
+	nonRevoked := make([]OAuthGrant, 0, len(a.grants))
+	unexpiredRevoked := make([]OAuthGrant, 0, len(a.grants))
+	for _, g := range a.grants {
+		if !g.RevokedAt.IsZero() {
+			unexpiredRevoked = append(unexpiredRevoked, g)
+		} else {
+			nonRevoked = append(nonRevoked, g)
+		}
+	}
+	// 2. Cap active non-revoked grants without ever evicting unexpired revoked tombstones.
+	if len(nonRevoked) > maxOAuthGrants {
+		sort.Slice(nonRevoked, func(i, j int) bool {
+			return nonRevoked[i].CreatedAt.Before(nonRevoked[j].CreatedAt)
+		})
+		excess := len(nonRevoked) - maxOAuthGrants
+		for i := 0; i < excess; i++ {
+			delete(a.grants, nonRevoked[i].GrantID)
+		}
+	}
+	// 3. Keep unexpired revocation tombstones bounded without resurrecting evicted tokens:
+	// compact oldest excess tombstones into the persisted fail-closed revokedBefore watermark.
+	if len(unexpiredRevoked) > maxRevokedOAuthGrant {
+		sort.Slice(unexpiredRevoked, func(i, j int) bool {
+			ti := unexpiredRevoked[i].RevokedAt
+			if ti.IsZero() {
+				ti = unexpiredRevoked[i].CreatedAt
+			}
+			tj := unexpiredRevoked[j].RevokedAt
+			if tj.IsZero() {
+				tj = unexpiredRevoked[j].CreatedAt
+			}
+			return ti.Before(tj)
+		})
+		excess := len(unexpiredRevoked) - maxRevokedOAuthGrant
+		for i := 0; i < excess; i++ {
+			ev := unexpiredRevoked[i]
+			wm := ev.RevokedAt
+			if ev.CreatedAt.After(wm) {
+				wm = ev.CreatedAt
+			}
+			if wm.After(a.revokedBefore) {
+				a.revokedBefore = wm.UTC()
+			}
+			delete(a.grants, ev.GrantID)
+		}
+	}
+}
+
 func (a *AuthService) saveGrantsLocked() {
 	fp := a.grantsFilePath()
 	if fp == "" {
 		return
 	}
+	a.pruneGrantsLocked(time.Now().UTC())
 	_ = os.MkdirAll(filepath.Dir(fp), 0o700)
 	list := make([]OAuthGrant, 0, len(a.grants))
 	for _, g := range a.grants {
@@ -116,8 +185,13 @@ func (a *AuthService) saveGrantsLocked() {
 	sort.Slice(list, func(i, j int) bool {
 		return list[i].CreatedAt.After(list[j].CreatedAt)
 	})
+	var wmMs int64
+	if !a.revokedBefore.IsZero() {
+		wmMs = a.revokedBefore.UnixMilli()
+	}
 	payload, err := json.MarshalIndent(oauthGrantStoreFile{
 		AuthFingerprint: authFingerprintForSecret(a.config.State().SecretKey),
+		RevokedBeforeMs: wmMs,
 		Grants:          list,
 	}, "", "  ")
 	if err != nil {
@@ -147,19 +221,27 @@ func (a *AuthService) recordGrant(g OAuthGrant) {
 	a.saveGrantsLocked()
 }
 
-// IsOAuthGrantRevoked reports whether grantID has been revoked (or belongs to a rotated secret).
+// IsOAuthGrantRevoked reports whether grantID has been revoked.
 func (a *AuthService) IsOAuthGrantRevoked(grantID string) bool {
+	return a.IsOAuthGrantRevokedAt(grantID, time.Time{})
+}
+
+// IsOAuthGrantRevokedAt reports whether grantID has been revoked, consulting the persisted
+// revokedBefore watermark (fail-closed) only for grants absent from the active store so older
+// still-active grants remain valid when excessive tombstones are compacted.
+func (a *AuthService) IsOAuthGrantRevokedAt(grantID string, issuedAt time.Time) bool {
 	if strings.TrimSpace(grantID) == "" {
 		return false
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	g, ok := a.grants[grantID]
-	if !ok {
-		// If grants file was cleared by rotation or never recorded, treat unknown v2 grant as revoked when store is active.
-		return false
+	if g, ok := a.grants[grantID]; ok {
+		return !g.RevokedAt.IsZero()
 	}
-	return !g.RevokedAt.IsZero()
+	if !a.revokedBefore.IsZero() && (issuedAt.IsZero() || !issuedAt.After(a.revokedBefore)) {
+		return true
+	}
+	return false
 }
 
 // ListOAuthGrants returns all recorded OAuth grants ordered newest-first.

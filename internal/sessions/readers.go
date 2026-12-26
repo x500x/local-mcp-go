@@ -152,12 +152,20 @@ func countAllEngineSessions(h string) map[string]int {
 	ocCount := 0
 	ocDB := filepath.Join(h, ".local", "share", "opencode", "opencode.db")
 	if _, err := os.Stat(ocDB); err == nil {
-		_ = core.QuerySQLiteTable(ocDB, "session", []string{"id"}, func(vals []string) bool {
-			if vals[0] != "" {
-				ocCount++
+		ocSeen := make(map[string]struct{})
+		_ = core.QuerySQLiteTable(ocDB, "session_v2", []string{"id", "time_archived"}, func(vals []string) bool {
+			if vals[0] != "" && strings.TrimSpace(vals[1]) == "" {
+				ocSeen[vals[0]] = struct{}{}
 			}
 			return true
 		})
+		_ = core.QuerySQLiteTable(ocDB, "session", []string{"id"}, func(vals []string) bool {
+			if vals[0] != "" {
+				ocSeen[vals[0]] = struct{}{}
+			}
+			return true
+		})
+		ocCount = len(ocSeen)
 	}
 	if ocCount == 0 {
 		ocCount = countDirSessionFiles(filepath.Join(h, ".local", "share", "opencode", "storage", "session"), true)
@@ -645,21 +653,127 @@ func scanDshSessions(homeDir string, pc *transientPeekCache) []SessionSummary {
 	return out
 }
 
+// PreferFullAntigravityTranscriptPath upgrades a compact transcript.jsonl path to its sibling
+// transcript_full.jsonl when present and non-empty so long assistant replies are not truncated.
+func PreferFullAntigravityTranscriptPath(p string) string {
+	clean := strings.TrimSpace(p)
+	if clean == "" {
+		return clean
+	}
+	if strings.EqualFold(filepath.Base(clean), "transcript.jsonl") {
+		full := filepath.Join(filepath.Dir(clean), "transcript_full.jsonl")
+		if st, err := os.Stat(full); err == nil && !st.IsDir() && st.Size() > 0 {
+			return full
+		}
+	}
+	return clean
+}
+
+func scanAntigravitySessions(homeDir string, pc *transientPeekCache) []SessionSummary {
+	byID := make(map[string]SessionSummary)
+	upsert := func(s SessionSummary) {
+		if s.SessionID == "" {
+			return
+		}
+		s.FilePath = PreferFullAntigravityTranscriptPath(s.FilePath)
+		prev, exists := byID[s.SessionID]
+		if !exists {
+			byID[s.SessionID] = s
+			return
+		}
+		prevFull := strings.EqualFold(filepath.Base(prev.FilePath), "transcript_full.jsonl")
+		curFull := strings.EqualFold(filepath.Base(s.FilePath), "transcript_full.jsonl")
+		if (curFull && !prevFull) || s.UpdatedAtUnixMs > prev.UpdatedAtUnixMs {
+			byID[s.SessionID] = s
+		}
+	}
+
+	// 1. Legacy conversations directory (~/.gemini/antigravity/conversations)
+	convRoot := filepath.Join(homeDir, ".gemini", "antigravity", "conversations")
+	for _, s := range scanGenericDirSessions("antigravity", "antigravity", convRoot, false, pc) {
+		upsert(s)
+	}
+
+	// 2. Antigravity CLI brain directories (~/.gemini/antigravity-cli/brain/<convId>/.system_generated/logs/)
+	brainRoot := filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain")
+	if entries, err := os.ReadDir(brainRoot); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			sid := e.Name()
+			logsDir := filepath.Join(brainRoot, sid, ".system_generated", "logs")
+			cand := filepath.Join(logsDir, "transcript_full.jsonl")
+			st, err := os.Stat(cand)
+			if err != nil || st.IsDir() || st.Size() == 0 {
+				cand = filepath.Join(logsDir, "transcript.jsonl")
+				st, err = os.Stat(cand)
+				if err != nil || st.IsDir() || st.Size() == 0 {
+					continue
+				}
+			}
+			title, cwd, preview, model := pc.lookupOrPeek(cand, st.ModTime().UnixNano(), st.Size())
+			if title == "" {
+				title = sid
+			}
+			upsert(SessionSummary{
+				ID:              "antigravity:" + sid,
+				AgentID:         "antigravity:" + shortID(sid),
+				SessionID:       sid,
+				Engine:          "antigravity",
+				Title:           truncateText(title, 90),
+				Cwd:             cwd,
+				Project:         filepath.Base(cwd),
+				Status:          "idle",
+				SupportsPush:    false,
+				Transport:       "antigravity",
+				UpdatedAt:       st.ModTime().UTC().Format(time.RFC3339),
+				Preview:         truncateText(preview, 180),
+				Model:           model,
+				FilePath:        cand,
+				UpdatedAtUnixMs: st.ModTime().UnixMilli(),
+			})
+		}
+	}
+
+	out := make([]SessionSummary, 0, len(byID))
+	for _, s := range byID {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAtUnixMs > out[j].UpdatedAtUnixMs })
+	if len(out) > maxPerEngineSessions {
+		out = out[:maxPerEngineSessions]
+	}
+	return out
+}
+
+func normalizeSessionDirPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	return filepath.Clean(core.NormalizeCrossPlatformPath(s))
+}
+
 func scanOpenCodeSessions(homeDir string, _ *transientPeekCache) []SessionSummary {
 	var out []SessionSummary
 	dbPath := filepath.Join(homeDir, ".local", "share", "opencode", "opencode.db")
 	if _, err := os.Stat(dbPath); err == nil {
-		_ = core.QuerySQLiteTable(dbPath, "session", []string{"id", "title", "directory", "time_updated"}, func(vals []string) bool {
-			id := vals[0]
+		seen := make(map[string]struct{})
+		addRow := func(id, title, dir, rawUpdated, ver string) {
+			id = strings.TrimSpace(id)
 			if id == "" {
-				return true
+				return
 			}
-			title := vals[1]
+			if _, dup := seen[id]; dup {
+				return
+			}
+			seen[id] = struct{}{}
 			if title == "" {
 				title = id
 			}
-			dir := vals[2]
-			updated, _ := strconv.ParseInt(vals[3], 10, 64)
+			dir = normalizeSessionDirPath(dir)
+			updated, _ := strconv.ParseInt(strings.TrimSpace(rawUpdated), 10, 64)
 			ts := time.UnixMilli(updated).UTC()
 			if updated > 0 && updated < 1e11 {
 				ts = time.Unix(updated, 0).UTC()
@@ -677,8 +791,30 @@ func scanOpenCodeSessions(homeDir string, _ *transientPeekCache) []SessionSummar
 				QueueSupported:  true,
 				Transport:       "opencode_cli",
 				UpdatedAt:       ts.Format(time.RFC3339),
+				FilePath:        "sqlite:" + ver + ":" + dbPath,
 				UpdatedAtUnixMs: ts.UnixMilli(),
 			})
+		}
+		// 1. OpenCode 2.x Rune SQLite v2 table (session_v2), excluding archived rows.
+		v2Err := core.QuerySQLiteTable(dbPath, "session_v2", []string{"id", "title", "directory", "time_updated", "time_archived"}, func(vals []string) bool {
+			if strings.TrimSpace(vals[4]) != "" && strings.TrimSpace(vals[4]) != "0" {
+				return true
+			}
+			addRow(vals[0], vals[1], vals[2], vals[3], "v2")
+			return true
+		})
+		if v2Err != nil {
+			_ = core.QuerySQLiteTable(dbPath, "session_v2", []string{"id", "title", "path", "time_updated", "time_archived"}, func(vals []string) bool {
+				if strings.TrimSpace(vals[4]) != "" && strings.TrimSpace(vals[4]) != "0" {
+					return true
+				}
+				addRow(vals[0], vals[1], vals[2], vals[3], "v2")
+				return true
+			})
+		}
+		// 2. Legacy OpenCode 1.x table (session) for mixed v1+v2 databases.
+		_ = core.QuerySQLiteTable(dbPath, "session", []string{"id", "title", "directory", "time_updated"}, func(vals []string) bool {
+			addRow(vals[0], vals[1], vals[2], vals[3], "v1")
 			return true
 		})
 		if len(out) > 0 {
@@ -977,7 +1113,132 @@ func peekJSONLSession(path string) (title, cwd, preview, model string) {
 	return
 }
 
-// ReadSessionDetail loads and normalizes messages from a session file.
+func readOpenCodeSQLiteDetail(summary SessionSummary, dbPath, ver string, limit int) SessionDetail {
+	detail := SessionDetail{Session: summary, Messages: make([]MessageTurn, 0)}
+	sid := summary.SessionID
+	if sid == "" || dbPath == "" {
+		return detail
+	}
+	if ver == "v2" {
+		type v2Msg struct {
+			id      string
+			role    string
+			seq     int
+			text    string
+			created string
+		}
+		var msgs []v2Msg
+		partsByMsg := make(map[string][]string)
+		_ = core.QuerySQLiteTable(dbPath, "session_part", []string{"message_id", "session_id", "ordinal", "type", "data"}, func(vals []string) bool {
+			if vals[1] != sid {
+				return true
+			}
+			if !strings.EqualFold(strings.TrimSpace(vals[3]), "text") {
+				return true
+			}
+			var d map[string]any
+			if json.Unmarshal([]byte(vals[4]), &d) == nil {
+				if txt, _ := d["text"].(string); strings.TrimSpace(txt) != "" {
+					partsByMsg[vals[0]] = append(partsByMsg[vals[0]], strings.TrimSpace(txt))
+				}
+			}
+			return true
+		})
+		_ = core.QuerySQLiteTable(dbPath, "session_message", []string{"id", "session_id", "type", "seq", "data", "time_created"}, func(vals []string) bool {
+			if vals[1] != sid {
+				return true
+			}
+			typ := strings.ToLower(strings.TrimSpace(vals[2]))
+			if typ != "user" && typ != "assistant" {
+				return true
+			}
+			seq, _ := strconv.Atoi(vals[3])
+			text := ""
+			var d map[string]any
+			if json.Unmarshal([]byte(vals[4]), &d) == nil {
+				if txt, _ := d["text"].(string); strings.TrimSpace(txt) != "" {
+					text = strings.TrimSpace(txt)
+				}
+			}
+			if text == "" && len(partsByMsg[vals[0]]) > 0 {
+				text = strings.Join(partsByMsg[vals[0]], "\n")
+			}
+			if text == "" {
+				return true
+			}
+			msgs = append(msgs, v2Msg{id: vals[0], role: typ, seq: seq, text: text, created: vals[5]})
+			return true
+		})
+		sort.Slice(msgs, func(i, j int) bool { return msgs[i].seq < msgs[j].seq })
+		for _, m := range msgs {
+			ts := ""
+			if ms, err := strconv.ParseInt(strings.TrimSpace(m.created), 10, 64); err == nil && ms > 0 {
+				if ms < 1e11 {
+					ts = time.Unix(ms, 0).UTC().Format(time.RFC3339)
+				} else {
+					ts = time.UnixMilli(ms).UTC().Format(time.RFC3339)
+				}
+			}
+			detail.Messages = append(detail.Messages, MessageTurn{
+				ID:        m.id,
+				Role:      m.role,
+				Text:      m.text,
+				Timestamp: ts,
+			})
+		}
+		detail.Total = len(detail.Messages)
+		if len(detail.Messages) > limit {
+			detail.Messages = detail.Messages[len(detail.Messages)-limit:]
+		}
+		return detail
+	}
+	// Legacy OpenCode 1.x SQLite tables (message + part)
+	partsByMsg := make(map[string][]string)
+	_ = core.QuerySQLiteTable(dbPath, "part", []string{"message_id", "session_id", "data"}, func(vals []string) bool {
+		if vals[1] != sid {
+			return true
+		}
+		var d map[string]any
+		if json.Unmarshal([]byte(vals[2]), &d) == nil {
+			if ptype, _ := d["type"].(string); ptype == "" || ptype == "text" {
+				if txt, _ := d["text"].(string); strings.TrimSpace(txt) != "" {
+					partsByMsg[vals[0]] = append(partsByMsg[vals[0]], strings.TrimSpace(txt))
+				}
+			}
+		}
+		return true
+	})
+	_ = core.QuerySQLiteTable(dbPath, "message", []string{"id", "session_id", "time_created", "data"}, func(vals []string) bool {
+		if vals[1] != sid {
+			return true
+		}
+		var d map[string]any
+		if json.Unmarshal([]byte(vals[3]), &d) != nil {
+			return true
+		}
+		role, _ := d["role"].(string)
+		role = strings.ToLower(strings.TrimSpace(role))
+		if role != "user" && role != "assistant" {
+			return true
+		}
+		text := strings.Join(partsByMsg[vals[0]], "\n")
+		if text == "" {
+			text = strings.TrimSpace(extractTextFromContent(d["content"]))
+		}
+		if text == "" {
+			return true
+		}
+		detail.Messages = append(detail.Messages, MessageTurn{ID: vals[0], Role: role, Text: text})
+		return true
+	})
+	detail.Total = len(detail.Messages)
+	if len(detail.Messages) > limit {
+		detail.Messages = detail.Messages[len(detail.Messages)-limit:]
+	}
+	return detail
+}
+
+// ReadSessionDetail loads and normalizes messages from a session file or SQLite DB.
 func ReadSessionDetail(summary SessionSummary, limit int) SessionDetail {
 	if limit <= 0 {
 		limit = 200
@@ -989,7 +1250,19 @@ func ReadSessionDetail(summary SessionSummary, limit int) SessionDetail {
 	if summary.FilePath == "" {
 		return detail
 	}
-	f, err := os.Open(summary.FilePath)
+	if strings.HasPrefix(summary.FilePath, "sqlite:") {
+		rest := strings.TrimPrefix(summary.FilePath, "sqlite:")
+		if idx := strings.IndexByte(rest, ':'); idx > 0 {
+			return readOpenCodeSQLiteDetail(summary, rest[idx+1:], rest[:idx], limit)
+		}
+		return detail
+	}
+	filePath := summary.FilePath
+	if strings.EqualFold(summary.Engine, "antigravity") {
+		filePath = PreferFullAntigravityTranscriptPath(filePath)
+		detail.Session.FilePath = filePath
+	}
+	f, err := os.Open(filePath)
 	if err != nil {
 		return detail
 	}

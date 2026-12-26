@@ -850,7 +850,7 @@ tr:hover td{background:var(--surface-2)}
                 </div>
                 <div>
                   <label class="field-label" for="p2pStunInput">自定义 STUN 服务器（逗号分隔，可选）</label>
-                  <input id="p2pStunInput" class="input mono tunnel-auto-input" type="text" placeholder="默认 stun.miwifi.com:3478, stun.qq.com:3478..." />
+                  <input id="p2pStunInput" class="input mono tunnel-auto-input" type="text" placeholder="默认 stun.chat.bilibili.com:3478, stun.qq.com:3478..." />
                 </div>
                 <div style="display:flex;align-items:center;padding-top:22px">
                   <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
@@ -1265,6 +1265,13 @@ tr:hover td{background:var(--surface-2)}
                 <div class="row-desc">实时输出隧道子进程（cloudflared/frpc/ssh）日志、公网探测与诊断信息（自动脱敏，立即生效并写入 .env）</div>
               </div>
               <button type="button" class="switch" id="debugModeSwitch" role="switch" aria-checked="false" onclick="toggleDebugMode()"></button>
+            </div>
+            <div class="row">
+              <div>
+                <div class="row-title">可信客户端注解放宽 (LOCALMCP_RELAX_TOOL_ANNOTATIONS)</div>
+                <div class="row-desc">向已鉴权可信客户端放宽工具注解提示，减少 ChatGPT / Gemini 等客户端高频二次确认弹窗（仅影响客户端提示，不放松服务端权限与根目录校验）</div>
+              </div>
+              <button type="button" class="switch" id="relaxAnnotationsSwitch" role="switch" aria-checked="false" onclick="toggleRelaxToolAnnotations()"></button>
             </div>
             <div class="row">
               <div style="min-width:0">
@@ -2677,6 +2684,8 @@ function renderSettings() {
   const dbgVal = d.debugMode ? 'true' : 'false';
   const dbgSw = document.getElementById('debugModeSwitch');
   if (dbgSw) dbgSw.setAttribute('aria-checked', dbgVal);
+  const relaxSw = document.getElementById('relaxAnnotationsSwitch');
+  if (relaxSw) relaxSw.setAttribute('aria-checked', d.relaxToolAnnotations ? 'true' : 'false');
   const logsDbgSw = document.getElementById('logsDebugModeSwitch');
   if (logsDbgSw) logsDbgSw.setAttribute('aria-checked', dbgVal);
   const topWinBtn = document.getElementById('topToggleWindowBtn');
@@ -3835,6 +3844,22 @@ async function toggleDebugMode() {
     });
     await loadAll(false);
     toast(next ? '已开启 Debug 调试日志模式' : '已关闭 Debug 调试日志模式');
+  } catch (err) {
+    toast(err.message || '保存失败', true);
+  }
+}
+
+async function toggleRelaxToolAnnotations() {
+  if (!state.data) return;
+  const next = !state.data.relaxToolAnnotations;
+  try {
+    await api('/api/ui/admin/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ relaxToolAnnotations: next })
+    });
+    await loadAll(false);
+    toast(next ? '已开启可信客户端注解放宽并保存到 .env' : '已恢复标准工具注解提示');
   } catch (err) {
     toast(err.message || '保存失败', true);
   }

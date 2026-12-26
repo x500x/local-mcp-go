@@ -77,6 +77,7 @@ type oauthToken struct {
 	ClientID    string
 	Scope       string
 	GrantID     string
+	IssuedAt    time.Time
 	ExpiresAt   time.Time
 }
 
@@ -464,10 +465,10 @@ func (a *AuthService) AuthenticateRequest(r *http.Request) AuthContext {
 		a.mu.RLock()
 		tok, ok := a.tokens[bearer]
 		a.mu.RUnlock()
-		if ok && time.Now().Before(tok.ExpiresAt) && !a.IsOAuthGrantRevoked(tok.GrantID) {
+		if ok && time.Now().Before(tok.ExpiresAt) && !a.IsOAuthGrantRevokedAt(tok.GrantID, tok.IssuedAt) {
 			return AuthContext{Kind: "oauth", Token: bearer, CallerID: tok.ClientID, Scope: tok.Scope, GrantID: tok.GrantID}
 		}
-		if tok, ok := a.verifyStatelessOAuthToken(bearer); ok && !a.IsOAuthGrantRevoked(tok.GrantID) {
+		if tok, ok := a.verifyStatelessOAuthToken(bearer); ok {
 			return AuthContext{Kind: "oauth", Token: bearer, CallerID: tok.ClientID, Scope: tok.Scope, GrantID: tok.GrantID}
 		}
 	}
@@ -1040,6 +1041,7 @@ func (a *AuthService) HandleToken(w http.ResponseWriter, r *http.Request) {
 		ClientID:    entry.ClientID,
 		Scope:       scope,
 		GrantID:     grantID,
+		IssuedAt:    now,
 		ExpiresAt:   exp,
 	}
 	a.mu.Unlock()
@@ -1094,12 +1096,6 @@ func (a *AuthService) verifyStatelessOAuthToken(token string) (oauthToken, bool)
 		if !now.Before(exp) {
 			return oauthToken{}, false
 		}
-		a.mu.RLock()
-		revokedBefore := a.revokedBefore
-		a.mu.RUnlock()
-		if !revokedBefore.IsZero() && !time.Unix(iatUnix, 0).After(revokedBefore) {
-			return oauthToken{}, false
-		}
 		s := a.config.State()
 		payload := strings.Join(parts[:6], ".")
 		mac := hmac.New(sha256.New, []byte("lmcp-oauth:"+s.SecretKey))
@@ -1117,7 +1113,7 @@ func (a *AuthService) verifyStatelessOAuthToken(token string) (oauthToken, bool)
 			return oauthToken{}, false
 		}
 		grantID := parts[4]
-		if a.IsOAuthGrantRevoked(grantID) {
+		if a.IsOAuthGrantRevokedAt(grantID, time.Unix(iatUnix, 0)) {
 			return oauthToken{}, false
 		}
 		return oauthToken{

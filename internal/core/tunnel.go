@@ -1249,6 +1249,11 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 			if merged.TSAuthKey != "" {
 				env = append(env, "TS_AUTHKEY="+merged.TSAuthKey)
 			}
+			if IsAndroidRuntime() && strings.TrimSpace(os.Getenv("LOCALMCP_DNS_SERVERS")) == "" {
+				if dnsList := resolveAndroidDNSServers(); len(dnsList) > 0 {
+					env = append(env, "LOCALMCP_DNS_SERVERS="+strings.Join(dnsList, ","))
+				}
+			}
 			cmd.Env = env
 		} else {
 			cmd = exec.CommandContext(ctx, bin, "funnel", fmt.Sprintf("%d", st.Port))
@@ -1411,6 +1416,11 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 			m.lastError = i18n.T("tunnel.err.process_exited_unexpected")
 		}
 		if detail != "" {
+			if resolved == "tailscale_funnel" {
+				if hint := formatTsfunnelExitHint(detail); hint != "" {
+					detail += " | " + hint
+				}
+			}
 			m.lastError += "（" + detail + "）"
 		}
 		LogError("tunnel", "provider=%s exited: %s", resolved, m.lastError)
@@ -1427,7 +1437,7 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 	}
 
 	if builtinSSHSpec != nil {
-		tun, err := startBuiltinSSHTunnel(ctx, builtinSSHSpec.host, builtinSSHSpec.port, builtinSSHSpec.user, st.Port, handleLine)
+		tun, err := startBuiltinSSHTunnel(ctx, st.ArtifactDir, builtinSSHSpec.host, builtinSSHSpec.port, builtinSSHSpec.user, st.Port, handleLine)
 		if err != nil {
 			return failStart(err)
 		}
@@ -2076,4 +2086,18 @@ func BuildFRPCConfig(server string, port int, token, rawDomain string, localPort
 	)
 	return tomlContent, host + basePath
 }
+
+// formatTsfunnelExitHint translates cryptic Tailscale Funnel / Android 11+ netlink errors
+// into actionable user-facing troubleshooting guidance.
+func formatTsfunnelExitHint(detail string) string {
+	lower := strings.ToLower(detail)
+	if strings.Contains(lower, "netlinkrib: permission denied") || strings.Contains(lower, "netlink_route") {
+		return "Android 11+ blocks NETLINK_ROUTE; ensure the bundled localmcp-tsfunnel supports LOCALMCP_ANDROID_INTERFACES or use P2P/Cloudflare tunnel"
+	}
+	if strings.Contains(lower, "magicdns") || strings.Contains(lower, "funnel not available") || strings.Contains(lower, "funnel is not enabled") || strings.Contains(lower, "not enabled on tailnet") {
+		return "Enable MagicDNS, HTTPS Certificates, and Tailscale Funnel in Tailscale Admin Console (DNS / Access Controls)"
+	}
+	return ""
+}
+
 

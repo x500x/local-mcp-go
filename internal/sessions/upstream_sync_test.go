@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,3 +121,225 @@ func TestCodexEmptyDraftFilterAndDshProjCacheTitles(t *testing.T) {
 		t.Fatalf("unexpected DSH titles: %+v", titles)
 	}
 }
+
+func TestAntigravityPrefersFullTranscript(t *testing.T) {
+	home := t.TempDir()
+	logsDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-ag-01", ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	compactPath := filepath.Join(logsDir, "transcript.jsonl")
+	fullPath := filepath.Join(logsDir, "transcript_full.jsonl")
+	if err := os.WriteFile(compactPath, []byte(
+		`{"role":"user","content":"Tell me everything"}`+"\n"+
+			`{"role":"assistant","content":"truncated..."}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullPath, []byte(
+		`{"role":"user","content":"Tell me everything"}`+"\n"+
+			`{"role":"assistant","content":"FULL_UNTRUNCATED_ASSISTANT_ANSWER_98765"}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := PreferFullAntigravityTranscriptPath(compactPath); got != fullPath {
+		t.Fatalf("expected PreferFullAntigravityTranscriptPath -> %q, got %q", fullPath, got)
+	}
+
+	pc := newTransientPeekCache("")
+	list := scanAntigravitySessions(home, pc)
+	if len(list) != 1 || list[0].FilePath != fullPath {
+		t.Fatalf("expected scanAntigravitySessions to choose transcript_full.jsonl, got %+v", list)
+	}
+
+	// ReadSessionDetail via compact path must automatically upgrade and return full text.
+	compactSummary := list[0]
+	compactSummary.FilePath = compactPath
+	detail := ReadSessionDetail(compactSummary, 20)
+	foundFull := false
+	for _, m := range detail.Messages {
+		if strings.Contains(m.Text, "FULL_UNTRUNCATED_ASSISTANT_ANSWER_98765") {
+			foundFull = true
+		}
+	}
+	if !foundFull {
+		t.Fatalf("expected full assistant answer from transcript_full.jsonl, got %+v", detail.Messages)
+	}
+}
+
+type sqliteTestTable struct {
+	name string
+	cols []string
+	rows [][]string
+}
+
+func buildMultiTableSQLiteDB(tables []sqliteTestTable) []byte {
+	const pageSize = 4096
+	numPages := 1 + len(tables)
+	db := make([]byte, pageSize*numPages)
+	copy(db[0:16], "SQLite format 3\x00")
+	binary.BigEndian.PutUint16(db[16:18], pageSize)
+	db[18] = 1
+	db[19] = 1
+	db[21] = 64
+	db[22] = 32
+	db[23] = 32
+	binary.BigEndian.PutUint32(db[28:32], uint32(numPages))
+	binary.BigEndian.PutUint32(db[40:44], 1)
+	binary.BigEndian.PutUint32(db[44:48], 4)
+	binary.BigEndian.PutUint32(db[56:60], 1)
+
+	encodeVarint := func(v uint64) []byte {
+		if v <= 0x7f {
+			return []byte{byte(v)}
+		}
+		var tmp [9]byte
+		n := 0
+		for x := v; x > 0; x >>= 7 {
+			tmp[n] = byte(x & 0x7f)
+			n++
+		}
+		out := make([]byte, n)
+		for i := 0; i < n; i++ {
+			b := tmp[n-1-i]
+			if i < n-1 {
+				b |= 0x80
+			}
+			out[i] = b
+		}
+		return out
+	}
+
+	encodeRecord := func(types []uint64, bodies [][]byte) []byte {
+		var hdr []byte
+		for _, t := range types {
+			hdr = append(hdr, encodeVarint(t)...)
+		}
+		totalHdrLen := uint64(len(hdr) + 1)
+		if totalHdrLen > 127 {
+			totalHdrLen = uint64(len(hdr) + 2)
+		}
+		rec := append(encodeVarint(totalHdrLen), hdr...)
+		for _, b := range bodies {
+			rec = append(rec, b...)
+		}
+		return rec
+	}
+
+	writeLeafCells := func(page []byte, hdrOff int, records [][]byte) {
+		page[hdrOff] = 0x0d
+		binary.BigEndian.PutUint16(page[hdrOff+3:hdrOff+5], uint16(len(records)))
+		cellEnd := pageSize
+		for i, rec := range records {
+			var cell []byte
+			cell = append(cell, encodeVarint(uint64(len(rec)))...)
+			cell = append(cell, encodeVarint(uint64(i+1))...)
+			cell = append(cell, rec...)
+			cellEnd -= len(cell)
+			copy(page[cellEnd:], cell)
+			ptrOff := hdrOff + 8 + i*2
+			binary.BigEndian.PutUint16(page[ptrOff:ptrOff+2], uint16(cellEnd))
+		}
+		binary.BigEndian.PutUint16(page[hdrOff+5:hdrOff+7], uint16(cellEnd))
+	}
+
+	schemaRecs := make([][]byte, 0, len(tables))
+	for idx, tbl := range tables {
+		rootPage := byte(idx + 2)
+		colDefs := make([]string, len(tbl.cols))
+		for i, c := range tbl.cols {
+			colDefs[i] = c + " TEXT"
+		}
+		createSQL := "CREATE TABLE " + tbl.name + " (" + strings.Join(colDefs, ", ") + ")"
+		schemaRecs = append(schemaRecs, encodeRecord(
+			[]uint64{
+				uint64(len("table")*2 + 13),
+				uint64(len(tbl.name)*2 + 13),
+				uint64(len(tbl.name)*2 + 13),
+				1,
+				uint64(len(createSQL)*2 + 13),
+			},
+			[][]byte{
+				[]byte("table"),
+				[]byte(tbl.name),
+				[]byte(tbl.name),
+				{rootPage},
+				[]byte(createSQL),
+			},
+		))
+
+		rowRecs := make([][]byte, 0, len(tbl.rows))
+		for _, r := range tbl.rows {
+			ts := make([]uint64, len(tbl.cols))
+			bs := make([][]byte, len(tbl.cols))
+			for i := range tbl.cols {
+				v := ""
+				if i < len(r) {
+					v = r[i]
+				}
+				ts[i] = uint64(len(v)*2 + 13)
+				bs[i] = []byte(v)
+			}
+			rowRecs = append(rowRecs, encodeRecord(ts, bs))
+		}
+		pageStart := (idx + 1) * pageSize
+		writeLeafCells(db[pageStart:pageStart+pageSize], 0, rowRecs)
+	}
+	writeLeafCells(db[0:pageSize], 100, schemaRecs)
+	return db
+}
+
+func TestOpenCodeSQLiteV2SessionScanAndDetail(t *testing.T) {
+	home := t.TempDir()
+	dbDir := filepath.Join(home, ".local", "share", "opencode")
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbBytes := buildMultiTableSQLiteDB([]sqliteTestTable{
+		{
+			name: "session_v2",
+			cols: []string{"id", "title", "directory", "time_updated", "time_archived"},
+			rows: [][]string{
+				{"oc-v2-active", "Rune 2.x Session", "/tmp/project", "1766700000000", ""},
+				{"oc-v2-archived", "Archived Session", "/tmp/old", "1766700001000", "1766700002000"},
+			},
+		},
+		{
+			name: "session_message",
+			cols: []string{"id", "session_id", "type", "seq", "data", "time_created"},
+			rows: [][]string{
+				{"msg-1", "oc-v2-active", "user", "1", `{}`, "1766700000100"},
+				{"msg-2", "oc-v2-active", "assistant", "2", `{}`, "1766700000200"},
+			},
+		},
+		{
+			name: "session_part",
+			cols: []string{"message_id", "session_id", "ordinal", "type", "data"},
+			rows: [][]string{
+				{"msg-1", "oc-v2-active", "1", "text", `{"text":"Explain OpenCode v2"}`},
+				{"msg-2", "oc-v2-active", "1", "text", `{"text":"OpenCode 2.x uses session_v2 tables."}`},
+			},
+		},
+	})
+	dbPath := filepath.Join(dbDir, "opencode.db")
+	if err := os.WriteFile(dbPath, dbBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	counts := countAllEngineSessions(home)
+	if counts["opencode"] != 1 {
+		t.Fatalf("expected opencode count=1 (excluding archived), got %d", counts["opencode"])
+	}
+
+	list := scanOpenCodeSessions(home, nil)
+	if len(list) != 1 || list[0].SessionID != "oc-v2-active" || list[0].Title != "Rune 2.x Session" {
+		t.Fatalf("unexpected OpenCode v2 scan result: %+v", list)
+	}
+
+	detail := ReadSessionDetail(list[0], 20)
+	if len(detail.Messages) != 2 || detail.Messages[0].Text != "Explain OpenCode v2" || detail.Messages[1].Text != "OpenCode 2.x uses session_v2 tables." {
+		t.Fatalf("unexpected OpenCode v2 detail messages: %+v", detail.Messages)
+	}
+}
+

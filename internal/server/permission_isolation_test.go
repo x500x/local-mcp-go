@@ -125,7 +125,8 @@ func TestAgentDispatchArbitraryEngineAndPinGuards(t *testing.T) {
 
 	srv := server.New(core.NewRuntimeConfig(tmp))
 	secretCtx := core.AuthContext{Kind: "secret-key", CallerID: "test"}
-	oauthCtx := core.AuthContext{Kind: "oauth", CallerID: "oauth-client"}
+	oauthCtx := core.AuthContext{Kind: "oauth", CallerID: "oauth-client", Scope: core.OAuthScopeRead + " " + core.OAuthScopeControl}
+	oauthReadOnlyCtx := core.AuthContext{Kind: "oauth", CallerID: "oauth-readonly", Scope: core.OAuthScopeRead}
 
 	// 1. agent_project(action="create") must require ALLOW_WRITES=1
 	res := callToolJSON(t, srv, secretCtx, "agent_project", map[string]any{
@@ -169,6 +170,10 @@ func TestAgentDispatchArbitraryEngineAndPinGuards(t *testing.T) {
 		r := callToolJSON(t, srv, oauthCtx, tc.tool, tc.args)
 		if !r.IsError || !strings.Contains(r.Content[0].Text, "control_pin") {
 			t.Fatalf("expected %s under OAuth without control_pin to fail with control_pin error, got: %+v", tc.tool, r)
+		}
+		ro := callToolJSON(t, srv, oauthReadOnlyCtx, tc.tool, tc.args)
+		if !ro.IsError || !strings.Contains(ro.Content[0].Text, core.OAuthScopeControl) {
+			t.Fatalf("expected %s under read-only OAuth to require %s, got: %+v", tc.tool, core.OAuthScopeControl, ro)
 		}
 	}
 

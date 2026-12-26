@@ -91,7 +91,8 @@ func mapUPnP(ctx context.Context, port int, lease int) (*PortMapping, error) {
 	if err != nil || extIP == "" {
 		return nil, fmt.Errorf("upnp get external ip: %w", err)
 	}
-	addBody := fmt.Sprintf(`<?xml version="1.0"?>
+	sendAdd := func(extPort, leaseSec int) error {
+		addBody := fmt.Sprintf(`<?xml version="1.0"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
     <u:AddPortMapping xmlns:u="%s">
@@ -105,19 +106,79 @@ func mapUPnP(ctx context.Context, port int, lease int) (*PortMapping, error) {
       <NewLeaseDuration>%d</NewLeaseDuration>
     </u:AddPortMapping>
   </s:Body>
-</s:Envelope>`, svcType, port, port, localIP, lease)
-	if _, err := soapRequest(ctx, ctrlURL, svcType+"#AddPortMapping", addBody); err != nil {
+</s:Envelope>`, svcType, extPort, port, localIP, leaseSec)
+		_, serr := soapRequest(ctx, ctrlURL, svcType+"#AddPortMapping", addBody)
+		return serr
+	}
+
+	mappedExtPort := port
+	mappedLease := lease
+	err = sendAdd(mappedExtPort, mappedLease)
+	// UPnP 725 OnlyPermanentLeasesSupported: retry with lease=0.
+	if err != nil && isUPnPErrorCode(err, "725") && mappedLease != 0 {
+		mappedLease = 0
+		err = sendAdd(mappedExtPort, mappedLease)
+	}
+	// UPnP 718 ConflictInMappingEntry: probe nearby external ports.
+	if err != nil && isUPnPErrorCode(err, "718") {
+		for offset := 1; offset <= 3; offset++ {
+			cand := port + offset
+			if cand > 65535 {
+				break
+			}
+			if tryErr := sendAdd(cand, mappedLease); tryErr == nil {
+				mappedExtPort = cand
+				err = nil
+				break
+			} else if isUPnPErrorCode(tryErr, "725") && mappedLease != 0 {
+				mappedLease = 0
+				if tryErr2 := sendAdd(cand, 0); tryErr2 == nil {
+					mappedExtPort = cand
+					err = nil
+					break
+				}
+			}
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &PortMapping{
 		Protocol:     "upnp",
 		ExternalIP:   extIP,
-		ExternalPort: port,
+		ExternalPort: mappedExtPort,
 		InternalPort: port,
-		LeaseSeconds: lease,
+		LeaseSeconds: mappedLease,
 		controlURL:   ctrlURL,
 		serviceType:  svcType,
 	}, nil
+}
+
+func isUPnPErrorCode(err error, code string) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "<errorCode>"+code+"</errorCode>") ||
+		strings.Contains(msg, " "+code+" ") ||
+		strings.Contains(msg, "error "+code)
+}
+
+func isPrivateLANUPnPLocation(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := u.Hostname()
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() || v4.IsMulticast() || v4.IsUnspecified() {
+		return false
+	}
+	return v4.IsPrivate()
 }
 
 func discoverUPnPLocation(ctx context.Context) (string, error) {
@@ -154,7 +215,7 @@ func discoverUPnPLocation(ctx context.Context) (string, error) {
 			trimmed := strings.TrimSpace(line)
 			if len(trimmed) > 9 && strings.EqualFold(trimmed[:9], "LOCATION:") {
 				loc := strings.TrimSpace(trimmed[9:])
-				if strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://") {
+				if isPrivateLANUPnPLocation(loc) {
 					return loc, nil
 				}
 			}

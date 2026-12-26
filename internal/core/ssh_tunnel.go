@@ -5,15 +5,62 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/x500x/local-mcp-go/internal/steady"
 	"golang.org/x/crypto/ssh"
 )
+
+var sshKnownHostsMu sync.Mutex
+
+// buildTOFUHostKeyCallback pins the remote SHA-256 host key fingerprint on first use
+// inside <artifactDir>/ssh-known-hosts.json (mode 0600) and rejects any subsequent change.
+func buildTOFUHostKeyCallback(artifactDir string) ssh.HostKeyCallback {
+	knownPath := ""
+	if artifactDir != "" {
+		knownPath = filepath.Join(artifactDir, "ssh-known-hosts.json")
+	}
+	return func(hostname string, _ net.Addr, key ssh.PublicKey) error {
+		fp := ssh.FingerprintSHA256(key)
+		if knownPath == "" {
+			return fmt.Errorf("ssh known hosts directory unavailable for %s", hostname)
+		}
+		sshKnownHostsMu.Lock()
+		defer sshKnownHostsMu.Unlock()
+
+		hosts := map[string]string{}
+		if raw, err := steady.ReadFile(knownPath); err == nil {
+			_ = json.Unmarshal(raw, &hosts)
+		}
+		if pinned, ok := hosts[hostname]; ok && pinned != "" {
+			if subtle.ConstantTimeCompare([]byte(pinned), []byte(fp)) != 1 {
+				return fmt.Errorf("SSH host key mismatch for %s (pinned=%s, got=%s)", hostname, pinned, fp)
+			}
+			return nil
+		}
+		hosts[hostname] = fp
+		if err := os.MkdirAll(artifactDir, 0o700); err != nil {
+			return fmt.Errorf("create ssh known hosts dir failed: %w", err)
+		}
+		encoded, err := json.MarshalIndent(hosts, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := steady.WriteFile(knownPath, encoded, 0o600); err != nil {
+			return fmt.Errorf("persist ssh host key failed: %w", err)
+		}
+		return nil
+	}
+}
 
 // builtinSSHTunnel runs a pure-Go SSH reverse port-forwarding tunnel (equivalent to
 // `ssh -R 80:127.0.0.1:<localPort> <user>@<host> -p <port>`), enabling tunnl.gg and
@@ -40,7 +87,7 @@ func (t *builtinSSHTunnel) Close() {
 	})
 }
 
-func startBuiltinSSHTunnel(ctx context.Context, host string, port int, user string, localPort int, onLine func(string)) (*builtinSSHTunnel, error) {
+func startBuiltinSSHTunnel(ctx context.Context, artifactDir, host string, port int, user string, localPort int, onLine func(string)) (*builtinSSHTunnel, error) {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate ephemeral ssh key: %w", err)
@@ -56,7 +103,7 @@ func startBuiltinSSHTunnel(ctx context.Context, host string, port int, user stri
 	cfg := &ssh.ClientConfig{
 		User:            user,
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: buildTOFUHostKeyCallback(artifactDir),
 		Timeout:         15 * time.Second,
 	}
 

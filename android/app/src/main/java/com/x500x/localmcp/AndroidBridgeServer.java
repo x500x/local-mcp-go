@@ -123,6 +123,7 @@ public class AndroidBridgeServer {
             if ("GET".equals(method) && "/health".equals(path)) {
                 writeJson(output, 200, new JSONObject()
                     .put("ok", true)
+                    .put("paused", LocalMcpService.isPaused())
                     .put("accessibility", LocalMcpAccessibilityService.getInstance() != null)
                     .put("floatingWindow", LocalMcpService.isOverlayShowing())
                     .put("batteryOptimizationIgnored", LocalMcpService.isIgnoringBatteryOptimizations(context))
@@ -143,7 +144,7 @@ public class AndroidBridgeServer {
             } else if ("POST".equals(method) && "/inspect".equals(path)) {
                 handleInspect(output, bodyJson);
             } else if ("POST".equals(method) && "/act".equals(path)) {
-                if (bodyJson.has("steps")) {
+                if (bodyJson.has("steps") || bodyJson.has("actions")) {
                     s.setSoTimeout(120_000);
                 }
                 handleAct(output, bodyJson);
@@ -215,7 +216,19 @@ public class AndroidBridgeServer {
         }
     }
 
+    private boolean rejectIfPaused(OutputStream output) throws Exception {
+        if (!LocalMcpService.isPaused()) {
+            return false;
+        }
+        writeJson(output, 403, new JSONObject()
+            .put("ok", false)
+            .put("paused", true)
+            .put("error", "LocalMCP is paused on the phone. Resume from the notification or overlay to re-enable remote control."));
+        return true;
+    }
+
     private void handleOpen(OutputStream output, JSONObject body) throws Exception {
+        if (rejectIfPaused(output)) return;
         String target = body.optString("target", "").trim();
         if (target.isEmpty()) {
             writeJson(output, 400, new JSONObject().put("error", "target is required"));
@@ -277,6 +290,7 @@ public class AndroidBridgeServer {
     }
 
     private void handleScreenshot(OutputStream output) throws Exception {
+        if (rejectIfPaused(output)) return;
         byte[] png = null;
         LocalMcpAccessibilityService svc = LocalMcpAccessibilityService.getInstance();
         String blocked = SensitiveAppGuard.checkForegroundBlocked(context, svc);
@@ -298,6 +312,7 @@ public class AndroidBridgeServer {
     }
 
     private void handleScreenshotAnalyze(OutputStream output, JSONObject body) throws Exception {
+        if (rejectIfPaused(output)) return;
         boolean includeImage = body.optBoolean("includeImage", true);
         boolean includeUiTree = body.optBoolean("includeUiTree", true);
         int maxWidth = body.optInt("maxWidth", 0);
@@ -418,6 +433,7 @@ public class AndroidBridgeServer {
     }
 
     private void handleInspect(OutputStream output, JSONObject body) throws Exception {
+        if (rejectIfPaused(output)) return;
         LocalMcpAccessibilityService svc = LocalMcpAccessibilityService.getInstance();
         if (svc == null) {
             writeJson(output, 503, new JSONObject().put("error", "LocalMCP Accessibility Service is not enabled"));
@@ -461,12 +477,16 @@ public class AndroidBridgeServer {
     }
 
     private void handleAct(OutputStream output, JSONObject body) throws Exception {
+        if (rejectIfPaused(output)) return;
         String blocked = SensitiveAppGuard.checkForegroundBlocked(context, LocalMcpAccessibilityService.getInstance());
         if (blocked != null) {
             writeJson(output, 403, new JSONObject().put("ok", false).put("error", blocked));
             return;
         }
         JSONArray steps = body.optJSONArray("steps");
+        if (steps == null) {
+            steps = body.optJSONArray("actions");
+        }
         if (steps != null) {
             if (steps.length() == 0) {
                 writeJson(output, 400, new JSONObject().put("ok", false).put("error", "steps must be a non-empty array"));
@@ -484,6 +504,26 @@ public class AndroidBridgeServer {
             boolean stoppedEarly = false;
 
             for (int i = 0; i < steps.length(); i++) {
+                if (LocalMcpService.isPaused()) {
+                    failed++;
+                    results.put(new JSONObject()
+                        .put("index", i)
+                        .put("ok", false)
+                        .put("paused", true)
+                        .put("error", "LocalMCP was paused on the phone during batch execution"));
+                    stoppedEarly = true;
+                    break;
+                }
+                String stepBlocked = SensitiveAppGuard.checkForegroundBlocked(context, LocalMcpAccessibilityService.getInstance());
+                if (stepBlocked != null) {
+                    failed++;
+                    results.put(new JSONObject()
+                        .put("index", i)
+                        .put("ok", false)
+                        .put("error", stepBlocked));
+                    stoppedEarly = true;
+                    break;
+                }
                 JSONObject step = steps.optJSONObject(i);
                 if (step == null) {
                     failed++;
@@ -615,6 +655,7 @@ public class AndroidBridgeServer {
     }
 
     private void handleAudioCapture(OutputStream output, JSONObject body, int durSec) throws Exception {
+        if (rejectIfPaused(output)) return;
         String source = body.optString("source", "auto");
         int sampleRate = Math.max(8000, Math.min(48000, body.optInt("sampleRate", 16000)));
         try {

@@ -14,6 +14,7 @@ import (
 
 type androidBridgeHealth struct {
 	OK                         bool `json:"ok"`
+	Paused                     bool `json:"paused"`
 	Accessibility              bool `json:"accessibility"`
 	FloatingWindow             bool `json:"floatingWindow"`
 	BatteryOptimizationIgnored bool `json:"batteryOptimizationIgnored"`

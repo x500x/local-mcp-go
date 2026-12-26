@@ -40,6 +40,7 @@ public class FloatingOverlayManager {
     private TextView pillLabel;
     private LinearLayout expandedPanel;
     private TextView detailText;
+    private TextView pauseBtn;
     private TextView toggleSvcBtn;
     private boolean expanded = false;
     private volatile boolean showing = false;
@@ -173,6 +174,13 @@ public class FloatingOverlayManager {
             context.startActivity(open);
         });
 
+        pauseBtn = makePanelButton(isZh ? "暂停" : "Pause", "#2B2112", "#6B4E1B", "#FCD34D", () -> {
+            Intent intent = new Intent(context, LocalMcpService.class)
+                .setAction(LocalMcpService.ACTION_TOGGLE_PAUSE);
+            context.startService(intent);
+            collapse();
+        });
+
         toggleSvcBtn = makePanelButton(isZh ? "停止" : "Stop", "#2A151B", "#5B2330", "#FCA5A5", () -> {
             Intent intent = new Intent(context, LocalMcpService.class)
                 .setAction(LocalMcpService.isRunning() ? LocalMcpService.ACTION_STOP : LocalMcpService.ACTION_START);
@@ -190,6 +198,7 @@ public class FloatingOverlayManager {
         });
 
         btnRow.addView(openBtn);
+        btnRow.addView(pauseBtn);
         btnRow.addView(toggleSvcBtn);
         btnRow.addView(hideBtn);
 
@@ -295,13 +304,17 @@ public class FloatingOverlayManager {
     private void refreshInternal() {
         if (!showing || statusDot == null || pillLabel == null) return;
         boolean running = LocalMcpService.isRunning();
+        boolean paused = LocalMcpService.isPaused();
         String err = LocalMcpService.getLastError();
         boolean a11yOn = LocalMcpAccessibilityService.getInstance() != null;
         boolean shizukuOn = ShizukuHelper.hasPermission();
 
         GradientDrawable dot = new GradientDrawable();
         dot.setShape(GradientDrawable.OVAL);
-        if (running) {
+        if (running && paused) {
+            dot.setColor(Color.parseColor("#F59E0B"));
+            pillLabel.setText("MCP‖");
+        } else if (running) {
             dot.setColor(Color.parseColor("#22C55E"));
             pillLabel.setText("MCP");
         } else if (!err.isEmpty()) {
@@ -314,12 +327,26 @@ public class FloatingOverlayManager {
         statusDot.setBackground(dot);
 
         if (detailText != null) {
-            String state = running
-                ? (isZh ? "运行中 :" + LocalMcpService.DEFAULT_PORT : "Running :" + LocalMcpService.DEFAULT_PORT)
-                : (isZh ? "已停止" : "Stopped");
+            String state;
+            if (running && paused) {
+                state = isZh ? "已暂停 · 远程控制已拦截" : "Paused · control blocked";
+            } else if (running) {
+                state = isZh ? "运行中 :" + LocalMcpService.DEFAULT_PORT : "Running :" + LocalMcpService.DEFAULT_PORT;
+            } else {
+                state = isZh ? "已停止" : "Stopped";
+            }
             String badges = (a11yOn ? (isZh ? " · 无障碍" : " · A11y") : "")
                 + (shizukuOn ? " · Shizuku" : "");
             detailText.setText(state + badges);
+        }
+        if (pauseBtn != null) {
+            if (paused) {
+                stylePanelButton(pauseBtn, "#0F241B", "#1E4633", "#86EFAC");
+                pauseBtn.setText(isZh ? "继续" : "Resume");
+            } else {
+                stylePanelButton(pauseBtn, "#2B2112", "#6B4E1B", "#FCD34D");
+                pauseBtn.setText(isZh ? "暂停" : "Pause");
+            }
         }
         if (toggleSvcBtn != null) {
             if (running) {

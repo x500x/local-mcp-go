@@ -156,6 +156,8 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 					"new_session":  map[string]any{"type": "boolean"},
 					"interrupt":    map[string]any{"type": "boolean"},
 					"wait_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 20},
+					"wait_ms":      map[string]any{"type": "integer", "minimum": 0, "maximum": 20000},
+					"after_seq":    map[string]any{"type": "integer", "minimum": 0},
 					"control_pin":  map[string]any{"type": "string"},
 				},
 			},
@@ -172,7 +174,11 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 					}
 					cwd = resolved
 				}
-				task, err := hub.Dispatch(agents.DispatchOptions{
+				afterSeq := intArg(args, "after_seq", 0)
+				if afterSeq < 0 {
+					afterSeq = 0
+				}
+				res, err := hub.DispatchWithCursor(agents.DispatchOptions{
 					Prompt:      strArg(args, "prompt"),
 					Engine:      strArg(args, "engine"),
 					Target:      strArg(args, "target"),
@@ -184,11 +190,22 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 					NewSession:  boolArg(args, "new_session", false),
 					Interrupt:   boolArg(args, "interrupt", false),
 					WaitSeconds: intArg(args, "wait_seconds", 0),
+					WaitMs:      intArg(args, "wait_ms", 0),
+					AfterSeq:    uint64(afterSeq),
 				})
 				if err != nil {
 					return core.ErrorResult(err)
 				}
-				return core.JSONResult(map[string]any{"ok": true, "task": task})
+				out := map[string]any{
+					"ok":           true,
+					"task":         res.Task,
+					"after_seq":    res.AfterSeq,
+					"next_poll_ms": res.NextPollMs,
+				}
+				if len(res.Events) > 0 {
+					out["events"] = res.Events
+				}
+				return core.JSONResult(out)
 			},
 		},
 		{
@@ -250,6 +267,8 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 					"mark_read":    map[string]any{"type": "boolean"},
 					"before":       map[string]any{"type": "integer", "minimum": 1},
 					"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+					"wait_ms":      map[string]any{"type": "integer", "minimum": 0, "maximum": 20000},
+					"after_seq":    map[string]any{"type": "integer", "minimum": 0},
 					"control_pin":  map[string]any{"type": "string"},
 				},
 			},
@@ -269,8 +288,29 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 					if err := auth.VerifyControlPin(authCtx, strArg(args, "control_pin")); err != nil {
 						return core.ErrorResult(err)
 					}
-					msg := hub.NotifySend(strArg(args, "from_agent"), strArg(args, "to_agent"), strArg(args, "task_id"), strArg(args, "title"), strArg(args, "message"))
-					return core.JSONResult(map[string]any{"ok": true, "message": msg})
+					afterSeq := intArg(args, "after_seq", 0)
+					if afterSeq < 0 {
+						afterSeq = 0
+					}
+					msg, evs, curSeq, nextPollMs := hub.NotifySendWithWait(
+						strArg(args, "from_agent"),
+						strArg(args, "to_agent"),
+						strArg(args, "task_id"),
+						strArg(args, "title"),
+						strArg(args, "message"),
+						intArg(args, "wait_ms", 0),
+						uint64(afterSeq),
+					)
+					out := map[string]any{
+						"ok":           true,
+						"message":      msg,
+						"after_seq":    curSeq,
+						"next_poll_ms": nextPollMs,
+					}
+					if len(evs) > 0 {
+						out["events"] = evs
+					}
+					return core.JSONResult(out)
 				}
 				msgs := hub.NotifyInbox(strArg(args, "to_agent"), boolArg(args, "include_read", false), boolArg(args, "mark_read", true), intArg(args, "limit", 50))
 				return core.JSONResult(map[string]any{"ok": true, "messages": msgs, "count": len(msgs)})

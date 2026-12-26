@@ -52,6 +52,7 @@ type SearchOptions struct {
 	IncludeHidden         bool
 	ExplicitIncludeHidden bool
 	SensitiveGuard        bool
+	AllowedPathCheck      func(candidate string) (string, bool)
 	FilterDirs            bool
 	ExcludeDirs           []string
 	MaxDepth              int
@@ -303,6 +304,163 @@ func relToAnyRoot(roots []string, p string) (string, bool) {
 	return "", false
 }
 
+func buildRealSearchRoots(roots []string) []string {
+	out := make([]string, 0, len(roots))
+	for _, r := range roots {
+		if real, err := filepath.EvalSymlinks(r); err == nil && real != "" {
+			out = append(out, filepath.Clean(real))
+		} else {
+			out = append(out, filepath.Clean(r))
+		}
+	}
+	return out
+}
+
+func hasPrivateRuntimeSegmentPath(p string) bool {
+	clean := filepath.Clean(StripWindowsVerbatimPrefix(p))
+	vol := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean, vol)
+	for _, part := range strings.Split(rest, string(filepath.Separator)) {
+		if part != "" && IsPrivateRuntimeSegment(part) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveRelativeSymlinkChain verifies every path component strictly beneath matchingRoot
+// down to candidate. When filepath.EvalSymlinks fails on Windows because an ancestor ABOVE
+// matchingRoot is a junction/reparse point, this still catches any symlink file or symlink
+// parent directory inside matchingRoot and resolves its target via EvalSymlinks/Readlink.
+func resolveWithinRootFallback(candidate string, roots, realRoots []string) (string, bool) {
+	candClean := filepath.Clean(StripWindowsVerbatimPrefix(candidate))
+	var matchedRoot string
+	for _, r := range roots {
+		if IsPathInside(r, candClean) {
+			matchedRoot = r
+			break
+		}
+	}
+	if matchedRoot == "" {
+		return "", false
+	}
+	rel, err := filepath.Rel(matchedRoot, candClean)
+	if err != nil {
+		return "", false
+	}
+	if rel == "." {
+		return candClean, true
+	}
+	cur := matchedRoot
+	parts := strings.Split(rel, string(filepath.Separator))
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		next := filepath.Join(cur, part)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			return "", false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			var resolved string
+			if r, e := filepath.EvalSymlinks(next); e == nil && r != "" {
+				resolved = filepath.Clean(r)
+			} else if target, e := os.Readlink(next); e == nil && target != "" {
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(next), target)
+				}
+				resolved = filepath.Clean(StripWindowsVerbatimPrefix(target))
+			} else {
+				return "", false
+			}
+			// Re-attach remaining suffix if an intermediate directory was a symlink.
+			if i < len(parts)-1 {
+				resolved = filepath.Clean(filepath.Join(append([]string{resolved}, parts[i+1:]...)...))
+			}
+			inside := false
+			for _, rr := range realRoots {
+				if IsPathInside(rr, resolved) {
+					inside = true
+					break
+				}
+			}
+			if !inside {
+				for _, r := range roots {
+					if IsPathInside(r, resolved) {
+						inside = true
+						break
+					}
+				}
+			}
+			if !inside {
+				return "", false
+			}
+			return resolved, true
+		}
+		cur = next
+	}
+	return candClean, true
+}
+
+// resolveSafeSearchPath canonicalizes candidate (including symlinks/junctions) and verifies that
+// its real target stays within realRoots, avoids private runtime paths, and obeys SensitiveGuard
+// and any caller-provided AllowedPathCheck.
+func resolveSafeSearchPath(candidate string, roots, realRoots []string, opts SearchOptions) (string, bool) {
+	if hasPrivateRuntimeSegmentPath(candidate) {
+		return "", false
+	}
+	if opts.SensitiveGuard && IsSensitivePath(candidate) {
+		return "", false
+	}
+	real, err := filepath.EvalSymlinks(candidate)
+	if err != nil || real == "" {
+		// On Windows, EvalSymlinks may fail if an ancestor ABOVE the search root is a reparse point/junction
+		// (e.g. redirected Temp/OneDrive). Fall back to validating every path component strictly beneath roots.
+		fb, ok := resolveWithinRootFallback(candidate, roots, realRoots)
+		if !ok {
+			return "", false
+		}
+		real = fb
+	} else {
+		real = filepath.Clean(real)
+		inside := false
+		for _, r := range realRoots {
+			if IsPathInside(r, real) {
+				inside = true
+				break
+			}
+		}
+		if !inside {
+			for _, r := range roots {
+				if IsPathInside(r, real) {
+					inside = true
+					break
+				}
+			}
+		}
+		if !inside {
+			return "", false
+		}
+	}
+	if hasPrivateRuntimeSegmentPath(real) {
+		return "", false
+	}
+	if opts.SensitiveGuard && IsSensitivePath(real) {
+		return "", false
+	}
+	if opts.AllowedPathCheck != nil {
+		checked, ok := opts.AllowedPathCheck(candidate)
+		if !ok {
+			return "", false
+		}
+		if checked != "" {
+			real = checked
+		}
+	}
+	return real, true
+}
+
 // SearchFiles executes a fast multi-word/multi-root file search using Everything/Spotlight
 // when possible, falling back to Go walk, and supports explicit text content search with
 // extension guards and a 10s deadline budget.
@@ -319,6 +477,7 @@ func SearchFiles(ctx context.Context, opts SearchOptions) SearchResult {
 	if len(roots) == 0 {
 		roots = []string{"."}
 	}
+	realRoots := buildRealSearchRoots(roots)
 
 	needle := strings.TrimSpace(opts.Pattern)
 	if needle == "" && opts.Content == "" {
@@ -355,7 +514,7 @@ func SearchFiles(ctx context.Context, opts SearchOptions) SearchResult {
 
 	// Explicit content search mode
 	if strings.TrimSpace(opts.Content) != "" {
-		return searchFileContents(ctx, started, roots, opts, spec, extSet, wildcardExt, excludeSet)
+		return searchFileContents(ctx, started, roots, realRoots, opts, spec, extSet, wildcardExt, excludeSet)
 	}
 
 	runPass := func(allowHidden bool) ([]SearchHit, string, bool) {
@@ -378,14 +537,15 @@ func SearchFiles(ctx context.Context, opts SearchOptions) SearchResult {
 					engine = "native-index"
 					nativeAuthoritative = true
 					for _, p := range nativePaths {
-						if opts.SensitiveGuard && IsSensitivePath(p) {
+						safeReal, safeOK := resolveSafeSearchPath(p, roots, realRoots, opts)
+						if !safeOK {
 							continue
 						}
 						rel, inside := relToAnyRoot(roots, p)
 						if !inside {
 							continue
 						}
-						st, err := os.Stat(p)
+						st, err := os.Stat(safeReal)
 						if err != nil {
 							continue
 						}
@@ -465,36 +625,62 @@ func SearchFiles(ctx context.Context, opts SearchOptions) SearchResult {
 						return nil
 					}
 					name := d.Name()
+					isSymlink := d.Type()&fs.ModeSymlink != 0
+					isDir := d.IsDir()
+					var resolvedInfo fs.FileInfo
 					if IsPrivateRuntimeSegment(name) || (opts.SensitiveGuard && IsSensitivePath(p)) {
-						if d.IsDir() {
+						if isDir {
 							return filepath.SkipDir
 						}
 						return nil
 					}
 					if !allowHidden && strings.HasPrefix(name, ".") {
-						if d.IsDir() {
+						if isDir {
 							return filepath.SkipDir
 						}
 						return nil
 					}
-					if d.IsDir() {
+					if isSymlink || opts.AllowedPathCheck != nil {
+						safeReal, ok := resolveSafeSearchPath(p, roots, realRoots, opts)
+						if !ok {
+							if d.IsDir() {
+								return filepath.SkipDir
+							}
+							return nil
+						}
+						if isSymlink {
+							st, stErr := os.Stat(safeReal)
+							if stErr != nil {
+								return nil
+							}
+							resolvedInfo = st
+							isDir = st.IsDir()
+						}
+					}
+					if isDir {
 						if _, skip := excludeSet[strings.ToLower(name)]; skip {
-							return filepath.SkipDir
+							if d.IsDir() {
+								return filepath.SkipDir
+							}
+							return nil
 						}
 						if opts.MaxDepth > 0 {
 							depth := strings.Count(filepath.Clean(p), string(filepath.Separator)) - rootDepth
 							if depth > opts.MaxDepth {
-								return filepath.SkipDir
+								if d.IsDir() {
+									return filepath.SkipDir
+								}
+								return nil
 							}
 						}
 					}
-					if opts.FileType == "file" && d.IsDir() {
+					if opts.FileType == "file" && isDir {
 						return nil
 					}
-					if opts.FileType == "dir" && !d.IsDir() {
+					if opts.FileType == "dir" && !isDir {
 						return nil
 					}
-					if len(extSet) > 0 && !d.IsDir() {
+					if len(extSet) > 0 && !isDir {
 						if _, ok := extSet[strings.ToLower(filepath.Ext(name))]; !ok {
 							return nil
 						}
@@ -504,9 +690,13 @@ func SearchFiles(ctx context.Context, opts SearchOptions) SearchResult {
 					if !matched {
 						return nil
 					}
-					info, err := d.Info()
-					if err != nil {
-						return nil
+					info := resolvedInfo
+					if info == nil {
+						var err error
+						info, err = d.Info()
+						if err != nil {
+							return nil
+						}
 					}
 					if !opts.ModifiedAfter.IsZero() && info.ModTime().Before(opts.ModifiedAfter) {
 						return nil
@@ -515,7 +705,7 @@ func SearchFiles(ctx context.Context, opts SearchOptions) SearchResult {
 						return nil
 					}
 					typ := "file"
-					if d.IsDir() {
+					if isDir {
 						typ = "dir"
 					}
 					hits = append(hits, SearchHit{
@@ -585,6 +775,7 @@ func searchFileContents(
 	ctx context.Context,
 	started time.Time,
 	roots []string,
+	realRoots []string,
 	opts SearchOptions,
 	spec filePatternSpec,
 	extSet map[string]struct{},
@@ -664,7 +855,23 @@ func searchFileContents(
 				}
 			}
 			info, err := d.Info()
-			if err != nil || info.Size() > 2*1024*1024 {
+			if err != nil {
+				return nil
+			}
+			scanPath := p
+			if d.Type()&fs.ModeSymlink != 0 || opts.AllowedPathCheck != nil {
+				safeReal, ok := resolveSafeSearchPath(p, roots, realRoots, opts)
+				if !ok {
+					return nil
+				}
+				st, stErr := os.Stat(safeReal)
+				if stErr != nil || st.IsDir() {
+					return nil
+				}
+				info = st
+				scanPath = safeReal
+			}
+			if info.Size() > 2*1024*1024 {
 				return nil
 			}
 			if !opts.ModifiedAfter.IsZero() && info.ModTime().Before(opts.ModifiedAfter) {
@@ -673,7 +880,7 @@ func searchFileContents(
 			if !opts.ModifiedBefore.IsZero() && info.ModTime().After(opts.ModifiedBefore) {
 				return nil
 			}
-			lineNo, snippet, ok := scanFileForContent(p, contentNeedle, lowerNeedle, contentRe, opts.CaseSensitive)
+			lineNo, snippet, ok := scanFileForContent(scanPath, contentNeedle, lowerNeedle, contentRe, opts.CaseSensitive)
 			if !ok {
 				return nil
 			}

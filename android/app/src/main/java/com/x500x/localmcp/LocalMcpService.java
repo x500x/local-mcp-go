@@ -16,6 +16,7 @@ import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.ProxyInfo;
+import android.net.RouteInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Environment;
@@ -28,9 +29,13 @@ import android.provider.Settings;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -38,6 +43,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class LocalMcpService extends Service {
     public static final String ACTION_START = "com.x500x.localmcp.ACTION_START";
@@ -48,6 +55,9 @@ public class LocalMcpService extends Service {
     public static final String ACTION_SHOW_OVERLAY = "com.x500x.localmcp.ACTION_SHOW_OVERLAY";
     public static final String ACTION_HIDE_OVERLAY = "com.x500x.localmcp.ACTION_HIDE_OVERLAY";
     public static final String ACTION_TOGGLE_OVERLAY = "com.x500x.localmcp.ACTION_TOGGLE_OVERLAY";
+    public static final String ACTION_TOGGLE_PAUSE = "com.x500x.localmcp.ACTION_TOGGLE_PAUSE";
+    public static final String ACTION_PAUSE = "com.x500x.localmcp.ACTION_PAUSE";
+    public static final String ACTION_RESUME = "com.x500x.localmcp.ACTION_RESUME";
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_RESULT_DATA = "resultData";
     public static final int DEFAULT_PORT = 8787;
@@ -55,19 +65,33 @@ public class LocalMcpService extends Service {
     private static final int NOTIF_ID = 1001;
     private static final String PREFS_NAME = "localmcp_prefs";
     private static final String KEY_AUTO_START = "service_auto_start";
+    private static final String KEY_PAUSED = "service_paused";
 
     private static volatile boolean running = false;
+    private static volatile boolean paused = false;
     private static volatile boolean overlayShowing = false;
     private static volatile String adminUrl = "http://127.0.0.1:" + DEFAULT_PORT + "/admin";
     private static volatile String lastError = "";
     private static final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
 
     public static boolean isRunning() { return running; }
+    public static boolean isPaused() { return paused; }
     public static boolean isOverlayShowing() { return overlayShowing; }
     public static String getAdminUrl() { return adminUrl; }
     public static String getLastError() { return lastError; }
     public static void addStateListener(Runnable r) { listeners.add(r); }
     public static void removeStateListener(Runnable r) { listeners.remove(r); }
+
+    public static void setPaused(Context ctx, boolean value) {
+        paused = value;
+        if (ctx != null) {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_PAUSED, value)
+                .apply();
+        }
+        notifyListeners();
+    }
 
     public static boolean shouldAutoStart(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
@@ -105,6 +129,7 @@ public class LocalMcpService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        paused = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_PAUSED, false);
         overlayManager = new FloatingOverlayManager(this);
     }
 
@@ -159,6 +184,14 @@ public class LocalMcpService extends Service {
                 showOverlayIfPermitted();
             }
             notifyListeners();
+            return START_STICKY;
+        }
+
+        if (ACTION_TOGGLE_PAUSE.equals(action) || ACTION_PAUSE.equals(action) || ACTION_RESUME.equals(action)) {
+            boolean nextPaused = ACTION_TOGGLE_PAUSE.equals(action) ? !paused : ACTION_PAUSE.equals(action);
+            setPaused(this, nextPaused);
+            promoteForeground(AudioCaptureHelper.isPlaybackCaptureReady());
+            refreshOverlay();
             return START_STICKY;
         }
 
@@ -300,9 +333,15 @@ public class LocalMcpService extends Service {
     }
 
     private void promoteForeground(boolean includeMediaProjection) {
-        String text = running
-            ? ("Running on http://127.0.0.1:" + DEFAULT_PORT + (includeMediaProjection ? " · Audio Capture" : ""))
-            : ("Starting LocalMCP on 127.0.0.1:" + DEFAULT_PORT + "...");
+        boolean isZh = Locale.getDefault().getLanguage().toLowerCase(Locale.ROOT).startsWith("zh");
+        String text;
+        if (paused) {
+            text = isZh ? "已暂停 · 远程控制已拦截" : "Paused · remote control disabled";
+        } else if (running) {
+            text = "Running on http://127.0.0.1:" + DEFAULT_PORT + (includeMediaProjection ? " · Audio Capture" : "");
+        } else {
+            text = "Starting LocalMCP on 127.0.0.1:" + DEFAULT_PORT + "...";
+        }
         Notification notif = buildNotification(text);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Use SPECIAL_USE on Android 14+ (API 34+) to avoid the 6-hour DATA_SYNC FGS timeout on Android 15.
@@ -398,6 +437,18 @@ public class LocalMcpService extends Service {
                 List<String> dnsList = collectActiveDnsServers();
                 if (!dnsList.isEmpty()) {
                     env.put("LOCALMCP_DNS_SERVERS", String.join(",", dnsList));
+                }
+                String defaultIface = collectDefaultRouteInterface();
+                if (!defaultIface.isEmpty()) {
+                    env.put("LOCALMCP_ANDROID_DEFAULT_IFACE", defaultIface);
+                }
+                String defaultGw = collectDefaultGateway();
+                if (!defaultGw.isEmpty()) {
+                    env.put("LOCALMCP_ANDROID_DEFAULT_GW", defaultGw);
+                }
+                String ifacesJson = collectAndroidInterfacesJson();
+                if (!ifacesJson.isEmpty()) {
+                    env.put("LOCALMCP_ANDROID_INTERFACES", ifacesJson);
                 }
                 String activeProxy = detectActiveHttpProxy();
                 if (!activeProxy.isEmpty()) {
@@ -506,6 +557,81 @@ public class LocalMcpService extends Service {
         return result;
     }
 
+    private String collectDefaultRouteInterface() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    LinkProperties lp = cm.getLinkProperties(active);
+                    if (lp != null && lp.getInterfaceName() != null) {
+                        return lp.getInterfaceName().trim();
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    private String collectDefaultGateway() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    LinkProperties lp = cm.getLinkProperties(active);
+                    if (lp != null) {
+                        for (RouteInfo route : lp.getRoutes()) {
+                            if (route != null && route.isDefaultRoute() && route.hasGateway()) {
+                                InetAddress gw = route.getGateway();
+                                if (gw instanceof Inet4Address && gw.getHostAddress() != null) {
+                                    return gw.getHostAddress().trim();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    private String collectAndroidInterfacesJson() {
+        JSONArray arr = new JSONArray();
+        try {
+            List<NetworkInterface> ifaces = Collections.list(NetworkInterface.getNetworkInterfaces());
+            for (NetworkInterface nif : ifaces) {
+                if (nif == null || nif.getName() == null || nif.getName().trim().isEmpty()) {
+                    continue;
+                }
+                JSONArray addrs = new JSONArray();
+                for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                    if (ia == null || ia.getAddress() == null) continue;
+                    String host = ia.getAddress().getHostAddress();
+                    if (host == null || host.isEmpty()) continue;
+                    int zoneIdx = host.indexOf('%');
+                    if (zoneIdx >= 0) {
+                        host = host.substring(0, zoneIdx);
+                    }
+                    int prefixLen = ia.getNetworkPrefixLength();
+                    addrs.put(prefixLen > 0 ? host + "/" + prefixLen : host);
+                }
+                JSONObject obj = new JSONObject();
+                obj.put("name", nif.getName().trim());
+                obj.put("index", nif.getIndex());
+                obj.put("mtu", nif.getMTU());
+                obj.put("up", nif.isUp());
+                obj.put("loopback", nif.isLoopback());
+                obj.put("broadcast", nif.supportsMulticast());
+                obj.put("multicast", nif.supportsMulticast());
+                obj.put("pointToPoint", nif.isPointToPoint());
+                obj.put("addrs", addrs);
+                arr.put(obj);
+            }
+        } catch (Exception ignored) {}
+        return arr.length() > 0 ? arr.toString() : "";
+    }
+
     private String detectActiveHttpProxy() {
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) return "";
@@ -563,15 +689,28 @@ public class LocalMcpService extends Service {
             new Intent(this, LocalMcpService.class).setAction(ACTION_TOGGLE_OVERLAY),
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
         );
+        PendingIntent pauseIntent = PendingIntent.getService(
+            this,
+            3,
+            new Intent(this, LocalMcpService.class).setAction(ACTION_TOGGLE_PAUSE),
+            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+        );
+        String displayText = paused
+            ? (isZh ? "已暂停 · 远程控制已拦截" : "Paused · remote control disabled")
+            : text;
+        String pauseLabel = paused
+            ? (isZh ? "继续" : "Resume")
+            : (isZh ? "暂停" : "Pause");
         Notification.Builder builder = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             ? new Notification.Builder(this, CHANNEL_ID)
             : new Notification.Builder(this);
         return builder
             .setContentTitle("LocalMCP Go")
-            .setContentText(text)
+            .setContentText(displayText)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setOngoing(true)
             .setContentIntent(openIntent)
+            .addAction(new Notification.Action.Builder(null, pauseLabel, pauseIntent).build())
             .addAction(new Notification.Action.Builder(null, isZh ? "悬浮窗" : "Float", overlayIntent).build())
             .addAction(new Notification.Action.Builder(null, isZh ? "停止" : "Stop", stopIntent).build())
             .build();

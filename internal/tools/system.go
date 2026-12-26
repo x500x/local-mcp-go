@@ -448,6 +448,11 @@ func buildSystemTools(
 						return core.ErrorResult(fmt.Errorf("executable %q not in SAFE_EXECUTABLES (enable ALLOW_UNSAFE_SHELL=1 to override)", cmdSlice[0]))
 					}
 				}
+				if runtime.GOOS == "windows" && core.IsWindowsBatchExecutable(cmdSlice[0]) {
+					if err := core.ValidateWindowsBatchArgs(cmdSlice[0], cmdSlice[1:], true); err != nil {
+						return core.ErrorResult(err)
+					}
+				}
 				cwd, err := cfg.ResolveAllowedPath(strArg(args, "cwd"), true, "read")
 				if err != nil {
 					return core.ErrorResult(err)

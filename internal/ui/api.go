@@ -478,6 +478,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 				"allowGui":         s.AllowGui,
 				"allowAgents":      s.AllowAgents,
 			},
+			"relaxToolAnnotations":  s.RelaxToolAnnotations,
 			"geminiAutoReconnect":   s.GeminiAutoReconnect,
 			"geminiCheckpointRelay": s.GeminiCheckpointRelay,
 			"recentEvents":          u.audit.Recent(120),
@@ -503,6 +504,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			LocalTLSCert          *string         `json:"localTlsCert"`
 			LocalTLSKey           *string         `json:"localTlsKey"`
 			LocalTLSHosts         *string         `json:"localTlsHosts"`
+			RelaxToolAnnotations  *bool           `json:"relaxToolAnnotations"`
 			GeminiAutoReconnect   *bool           `json:"geminiAutoReconnect"`
 			GeminiCheckpointRelay *bool           `json:"geminiCheckpointRelay"`
 		}
@@ -620,6 +622,9 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				st.LocalTLSHosts = hosts
+			}
+			if body.RelaxToolAnnotations != nil {
+				st.RelaxToolAnnotations = *body.RelaxToolAnnotations
 			}
 			if body.GeminiAutoReconnect != nil {
 				st.GeminiAutoReconnect = *body.GeminiAutoReconnect

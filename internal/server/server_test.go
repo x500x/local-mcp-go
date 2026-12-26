@@ -1492,3 +1492,82 @@ func TestGeminiBootstrapToolReturnsCloudBootstrapHintWithoutPollutingDefaults(t 
 		}
 	}
 }
+
+func TestAdminConfigToggleRelaxToolAnnotations(t *testing.T) {
+	srv, tmp, secret := setupTestServer(t)
+	h := srv.Handler()
+
+	// Log into admin UI
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/ui/login", strings.NewReader(`{"secretKey":"`+secret+`"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("admin login failed: %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var sessCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == "lmcp_ui_sess" {
+			sessCookie = c
+			break
+		}
+	}
+	if sessCookie == nil {
+		t.Fatalf("missing lmcp_ui_sess cookie")
+	}
+
+	getAdminState := func() map[string]any {
+		req := httptest.NewRequest(http.MethodGet, "/api/ui/admin/state", nil)
+		req.AddCookie(sessCookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin state failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal admin state: %v", err)
+		}
+		return out
+	}
+
+	if got, _ := getAdminState()["relaxToolAnnotations"].(bool); got {
+		t.Fatalf("expected relaxToolAnnotations=false by default")
+	}
+
+	// Enable via /api/ui/admin/config
+	postCfg := func(val bool) {
+		body := `{"relaxToolAnnotations":true}`
+		if !val {
+			body = `{"relaxToolAnnotations":false}`
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/ui/admin/config", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(sessCookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin config toggle=%v failed: %d %s", val, rec.Code, rec.Body.String())
+		}
+	}
+
+	postCfg(true)
+	if got, _ := getAdminState()["relaxToolAnnotations"].(bool); !got {
+		t.Fatalf("expected relaxToolAnnotations=true after toggle on")
+	}
+	envBytes, err := os.ReadFile(filepath.Join(tmp, ".env"))
+	if err != nil || !strings.Contains(string(envBytes), "LOCALMCP_RELAX_TOOL_ANNOTATIONS=1") {
+		t.Fatalf("expected .env to persist LOCALMCP_RELAX_TOOL_ANNOTATIONS=1, got err=%v content=%q", err, string(envBytes))
+	}
+
+	// Toggle back off
+	postCfg(false)
+	if got, _ := getAdminState()["relaxToolAnnotations"].(bool); got {
+		t.Fatalf("expected relaxToolAnnotations=false after toggle off")
+	}
+	envBytes, err = os.ReadFile(filepath.Join(tmp, ".env"))
+	if err != nil || !strings.Contains(string(envBytes), "LOCALMCP_RELAX_TOOL_ANNOTATIONS=0") {
+		t.Fatalf("expected .env to persist LOCALMCP_RELAX_TOOL_ANNOTATIONS=0, got err=%v content=%q", err, string(envBytes))
+	}
+}
+

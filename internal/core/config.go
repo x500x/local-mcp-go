@@ -1634,8 +1634,8 @@ func (rc *RuntimeConfig) PersistToEnv() error {
 	}
 	if s.RelaxToolAnnotations {
 		existing["LOCALMCP_RELAX_TOOL_ANNOTATIONS"] = "1"
-	} else {
-		delete(existing, "LOCALMCP_RELAX_TOOL_ANNOTATIONS")
+	} else if _, had := existing["LOCALMCP_RELAX_TOOL_ANNOTATIONS"]; had {
+		existing["LOCALMCP_RELAX_TOOL_ANNOTATIONS"] = "0"
 	}
 	existing["CONNECTION_MODE"] = s.ConnectionMode
 	if s.LocalHTTPS {

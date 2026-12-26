@@ -339,6 +339,166 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 	return primaryDir, skills, sources
 }
 
+const (
+	MaxInstructionsSkills         = 100
+	MaxInstructionsSkillDescChars = 60
+	MaxInstructionsSkillsChars    = 8000
+)
+
+// TruncateSkillDescription folds whitespace and truncates a skill description to maxChars runes using ASCII "...".
+func TruncateSkillDescription(description string, maxChars int) string {
+	clean := strings.Join(strings.Fields(description), " ")
+	if clean == "" || maxChars <= 0 {
+		return ""
+	}
+	runes := []rune(clean)
+	if len(runes) <= maxChars {
+		return clean
+	}
+	if maxChars <= 3 {
+		return string(runes[:maxChars])
+	}
+	return strings.TrimRight(string(runes[:maxChars-3]), " \t") + "..."
+}
+
+// FormatInstructionsSkillsSection formats up to maxSkills active skills (pinned-first, then alphabetical)
+// with folded truncated descriptions under a hard character budget (default 8000 chars), degrading tail
+// entries to names-only if the budget is exceeded.
+func FormatInstructionsSkillsSection(skills []DiscoveredSkill, primaryDir, instrLocale string, maxSkills, maxDescChars, maxSectionChars int) string {
+	if len(skills) == 0 {
+		return ""
+	}
+	if maxSkills <= 0 {
+		maxSkills = MaxInstructionsSkills
+	}
+	if maxDescChars <= 0 {
+		maxDescChars = MaxInstructionsSkillDescChars
+	}
+	if maxSectionChars <= 0 {
+		maxSectionChars = MaxInstructionsSkillsChars
+	}
+
+	dirLabel := strings.TrimSpace(primaryDir)
+	header := fmt.Sprintf("Local skills (%d):", len(skills))
+	if dirLabel != "" {
+		header = fmt.Sprintf("Local skills (%d total, primary: %s):", len(skills), dirLabel)
+	}
+	var hintLine string
+	switch strings.ToLower(strings.TrimSpace(instrLocale)) {
+	case "en":
+		hintLine = "Read a matching skill's SKILL.md via read_file before acting; call computer_status(includeSkillDetails=true) for full paths and descriptions."
+	case "ja":
+		hintLine = "該当スキルは実行前に read_file で SKILL.md を確認し、全パスと説明は computer_status(includeSkillDetails=true) で取得してください。"
+	default:
+		hintLine = "匹配到相关技能时先用 read_file 读对应 SKILL.md；查完整路径与描述请调 computer_status(includeSkillDetails=true)。"
+	}
+
+	formatMoreLine := func(count int) string {
+		return fmt.Sprintf("... (+%d more; call computer_status(includeSkillDetails=true) for full list)", count)
+	}
+	formatOmittedDescLine := func(count int) string {
+		return fmt.Sprintf("(%d description(s) omitted for budget; call computer_status(includeSkillDetails=true) for full list)", count)
+	}
+
+	type skillRow struct {
+		name     string
+		desc     string
+		fullLine string
+	}
+	limit := len(skills)
+	if limit > maxSkills {
+		limit = maxSkills
+	}
+	entries := make([]skillRow, 0, limit)
+	for _, sk := range skills[:limit] {
+		name := strings.TrimSpace(sk.Name)
+		if name == "" {
+			continue
+		}
+		desc := TruncateSkillDescription(sk.Description, maxDescChars)
+		fullLine := "- " + name
+		if desc != "" {
+			fullLine = "- " + name + ": " + desc
+		}
+		entries = append(entries, skillRow{name: name, desc: desc, fullLine: fullLine})
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+	extraCount := len(skills) - limit
+	if extraCount < 0 {
+		extraCount = 0
+	}
+
+	parts := make([]string, 0, len(entries)+3)
+	parts = append(parts, header, hintLine)
+	for _, e := range entries {
+		parts = append(parts, e.fullLine)
+	}
+	if extraCount > 0 {
+		parts = append(parts, formatMoreLine(extraCount))
+	}
+	fullText := strings.Join(parts, "\n")
+	if len([]rune(fullText)) <= maxSectionChars {
+		return fullText
+	}
+
+	// Budget exceeded: keep as many full (name + desc) lines as possible and list tail skills as names-only.
+	for i := len(entries) - 1; i >= 0; i-- {
+		cand := make([]string, 0, i+5)
+		cand = append(cand, header, hintLine)
+		for j := 0; j < i; j++ {
+			cand = append(cand, entries[j].fullLine)
+		}
+		tailNames := make([]string, 0, len(entries)-i)
+		omittedDesc := 0
+		for j := i; j < len(entries); j++ {
+			tailNames = append(tailNames, entries[j].name)
+			if entries[j].desc != "" {
+				omittedDesc++
+			}
+		}
+		if len(tailNames) > 0 {
+			cand = append(cand, "More skills (names only): "+strings.Join(tailNames, ", "))
+		}
+		if omittedDesc > 0 {
+			cand = append(cand, formatOmittedDescLine(omittedDesc))
+		}
+		if extraCount > 0 {
+			cand = append(cand, formatMoreLine(extraCount))
+		}
+		joined := strings.Join(cand, "\n")
+		if len([]rune(joined)) <= maxSectionChars {
+			return joined
+		}
+	}
+
+	// Extreme fallback: even names-only for all capped skills exceeds budget; trim tail names.
+	keptNames := make([]string, 0, len(entries))
+	for i := 0; i < len(entries); i++ {
+		nextNames := append(append([]string(nil), keptNames...), entries[i].name)
+		hidden := extraCount + (len(entries) - len(nextNames))
+		cand := []string{header, hintLine, "Skills (names only): " + strings.Join(nextNames, ", ")}
+		if hidden > 0 {
+			cand = append(cand, formatMoreLine(hidden))
+		}
+		if len([]rune(strings.Join(cand, "\n"))) <= maxSectionChars {
+			keptNames = nextNames
+		} else {
+			break
+		}
+	}
+	hiddenTotal := extraCount + (len(entries) - len(keptNames))
+	fallback := []string{header, hintLine}
+	if len(keptNames) > 0 {
+		fallback = append(fallback, "Skills (names only): "+strings.Join(keptNames, ", "))
+	}
+	if hiddenTotal > 0 {
+		fallback = append(fallback, formatMoreLine(hiddenTotal))
+	}
+	return strings.Join(fallback, "\n")
+}
+
 // BuildServerInstructions generates the MCP initialize instructions string with GUIDE rules and skills.
 func BuildServerInstructions(rc *RuntimeConfig) string {
 	s := rc.State()
@@ -360,18 +520,17 @@ func BuildServerInstructions(rc *RuntimeConfig) string {
 		}
 	}
 	if len(active) > 0 {
-		names := make([]string, 0, 12)
-		for i, sk := range active {
-			if i >= 12 {
-				break
-			}
-			names = append(names, sk.Name)
-		}
 		dirLabel := primaryDir
 		if dirLabel == "" {
 			dirLabel = "builtin"
 		}
-		sb.WriteString(fmt.Sprintf("\nLocal skills (%d in %s): %s\n", len(active), dirLabel, strings.Join(names, ", ")))
+		locale := s.UILanguage
+		if locale == "" || locale == "auto" {
+			locale = "en"
+		}
+		if section := FormatInstructionsSkillsSection(active, dirLabel, locale, MaxInstructionsSkills, MaxInstructionsSkillDescChars, MaxInstructionsSkillsChars); section != "" {
+			sb.WriteString("\n" + section + "\n")
+		}
 	}
 	return sb.String()
 }

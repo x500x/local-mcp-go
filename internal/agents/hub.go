@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,29 @@ type DispatchOptions struct {
 	NewSession  bool
 	Interrupt   bool
 	WaitSeconds int
+	WaitMs      int
+	AfterSeq    uint64
+}
+
+// HubEvent records a monotonic task-completion or inbox-notification event for cursor-based waiting.
+type HubEvent struct {
+	Seq       uint64 `json:"seq"`
+	Kind      string `json:"kind"` // "task_done", "notify"
+	TaskID    string `json:"taskId,omitempty"`
+	SessionID string `json:"sessionId,omitempty"`
+	FromAgent string `json:"fromAgent,omitempty"`
+	ToAgent   string `json:"toAgent,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Message   string `json:"message,omitempty"`
+	CreatedAt string `json:"createdAt"`
+}
+
+// DispatchResult bundles a DispatchedTask with incremental wait cursor hints.
+type DispatchResult struct {
+	Task       *DispatchedTask `json:"task"`
+	AfterSeq   uint64          `json:"after_seq"`
+	NextPollMs int             `json:"next_poll_ms"`
+	Events     []HubEvent      `json:"events,omitempty"`
 }
 
 // Hub coordinates multi-engine discovery, project registry, task dispatch, and cross-agent inbox.
@@ -90,6 +114,9 @@ type Hub struct {
 	registeredProjects []string
 	tasks              map[string]*DispatchedTask
 	inbox              []InboxMessage
+	eventSeq           uint64
+	events             []HubEvent
+	eventWaiters       map[chan struct{}]struct{}
 }
 
 // NewHub initializes an AgentHub backed by artifactDir.
@@ -100,9 +127,86 @@ func NewHub(config *core.RuntimeConfig, sessionIndex *sessions.Index) *Hub {
 		registeredAgents: make(map[string]*RegisteredAgent),
 		tasks:            make(map[string]*DispatchedTask),
 		inbox:            make([]InboxMessage, 0),
+		events:           make([]HubEvent, 0, 64),
+		eventWaiters:     make(map[chan struct{}]struct{}),
 	}
 	h.loadState()
 	return h
+}
+
+func (h *Hub) emitEventLocked(ev HubEvent) {
+	h.eventSeq++
+	ev.Seq = h.eventSeq
+	if ev.CreatedAt == "" {
+		ev.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	h.events = append(h.events, ev)
+	if len(h.events) > 256 {
+		h.events = h.events[len(h.events)-256:]
+	}
+	for ch := range h.eventWaiters {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// WaitForEvents performs event-driven short waiting (0..20000ms) for events newer than afterSeq.
+func (h *Hub) WaitForEvents(waitMs int, afterSeq uint64, match func(HubEvent) bool) ([]HubEvent, uint64) {
+	if waitMs < 0 {
+		waitMs = 0
+	}
+	if waitMs > 20000 {
+		waitMs = 20000
+	}
+	collectLocked := func() ([]HubEvent, uint64) {
+		var matched []HubEvent
+		for _, ev := range h.events {
+			if ev.Seq <= afterSeq {
+				continue
+			}
+			if match == nil || match(ev) {
+				matched = append(matched, ev)
+			}
+		}
+		return matched, h.eventSeq
+	}
+
+	h.mu.Lock()
+	matched, seq := collectLocked()
+	if len(matched) > 0 || waitMs == 0 {
+		h.mu.Unlock()
+		return matched, seq
+	}
+	ch := make(chan struct{}, 1)
+	h.eventWaiters[ch] = struct{}{}
+	h.mu.Unlock()
+
+	defer func() {
+		h.mu.Lock()
+		delete(h.eventWaiters, ch)
+		h.mu.Unlock()
+	}()
+
+	timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ch:
+			h.mu.Lock()
+			matched, seq = collectLocked()
+			h.mu.Unlock()
+			if len(matched) > 0 {
+				return matched, seq
+			}
+		case <-timer.C:
+			h.mu.RLock()
+			matched, seq = collectLocked()
+			h.mu.RUnlock()
+			return matched, seq
+		}
+	}
 }
 
 func (h *Hub) stateFilePath() string {
@@ -277,6 +381,15 @@ func (h *Hub) RegisterProject(path string) {
 
 // Dispatch launches a task against a local CLI coding engine (claude, codex, opencode, gemini, etc.).
 func (h *Hub) Dispatch(opts DispatchOptions) (*DispatchedTask, error) {
+	res, err := h.DispatchWithCursor(opts)
+	if err != nil {
+		return nil, err
+	}
+	return res.Task, nil
+}
+
+// DispatchWithCursor launches a task and supports event-driven short waiting via wait_ms (0..20000ms) and after_seq.
+func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) {
 	if strings.TrimSpace(opts.Prompt) == "" {
 		return nil, fmt.Errorf("prompt is required")
 	}
@@ -330,20 +443,21 @@ func (h *Hub) Dispatch(opts DispatchOptions) (*DispatchedTask, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	task := &DispatchedTask{
-		TaskID:     taskID,
-		Engine:     engine,
-		Target:     opts.Target,
+		TaskID:    taskID,
+		Engine:    engine,
+		Target:    opts.Target,
 		SessionID: sessionID,
 		Title:     title,
-		Cwd:        cwd,
-		Prompt:     opts.Prompt,
-		Status:     "running",
-		CreatedAt:  now,
-		UpdatedAt:  now,
-		cancelFn:   cancel,
+		Cwd:       cwd,
+		Prompt:    opts.Prompt,
+		Status:    "running",
+		CreatedAt: now,
+		UpdatedAt: now,
+		cancelFn:  cancel,
 	}
 
 	h.mu.Lock()
+	// Evict stale finished/input_required tasks so they never block capacity or subsequent dispatches.
 	if len(h.tasks) >= 32 {
 		var oldestID, oldestAt string
 		for id, t := range h.tasks {
@@ -360,6 +474,7 @@ func (h *Hub) Dispatch(opts DispatchOptions) (*DispatchedTask, error) {
 		}
 	}
 	h.tasks[taskID] = task
+	startSeq := h.eventSeq
 	h.mu.Unlock()
 
 	const maxTaskOutputBytes = 256 * 1024
@@ -371,7 +486,7 @@ func (h *Hub) Dispatch(opts DispatchOptions) (*DispatchedTask, error) {
 	go func() {
 		defer close(doneCh)
 		defer cancel()
-		out, err := runEngineCommand(ctx, engine, cwd, opts.Prompt, sessionID, opts.Model, opts.NewSession, hideTaskWindows, func(chunk string) {
+		out, capturedSID, err := runEngineCommand(ctx, engine, cwd, opts.Prompt, sessionID, opts.Model, opts.NewSession, hideTaskWindows, func(chunk string) {
 			if chunk == "" {
 				return
 			}
@@ -381,6 +496,9 @@ func (h *Hub) Dispatch(opts DispatchOptions) (*DispatchedTask, error) {
 			h.mu.Unlock()
 		})
 		h.mu.Lock()
+		if capturedSID != "" {
+			task.SessionID = capturedSID
+		}
 		if out != "" && task.Output == "" {
 			task.Output = core.TrimUTF8TailBytes(out, maxTaskOutputBytes)
 		}
@@ -394,23 +512,200 @@ func (h *Hub) Dispatch(opts DispatchOptions) (*DispatchedTask, error) {
 		} else {
 			task.Status = "completed"
 		}
+		h.emitEventLocked(HubEvent{
+			Kind:      "task_done",
+			TaskID:    task.TaskID,
+			SessionID: task.SessionID,
+			ToAgent:   opts.FromAgent,
+			Status:    task.Status,
+		})
 		h.mu.Unlock()
 	}()
 
-	if opts.WaitSeconds > 0 {
-		if opts.WaitSeconds > 20 {
-			opts.WaitSeconds = 20
-		}
-		select {
-		case <-doneCh:
-		case <-time.After(time.Duration(opts.WaitSeconds) * time.Second):
-		}
+	waitMs := opts.WaitMs
+	if waitMs <= 0 && opts.WaitSeconds > 0 {
+		waitMs = opts.WaitSeconds * 1000
+	}
+	if waitMs > 20000 {
+		waitMs = 20000
+	}
+	cursor := opts.AfterSeq
+	if cursor == 0 {
+		cursor = startSeq
+	}
+	var matchedEvents []HubEvent
+	var curSeq uint64
+	if waitMs > 0 {
+		matchedEvents, curSeq = h.WaitForEvents(waitMs, cursor, func(ev HubEvent) bool {
+			return ev.TaskID == taskID || (opts.FromAgent != "" && ev.Kind == "notify" && strings.EqualFold(ev.ToAgent, opts.FromAgent))
+		})
+	} else {
+		h.mu.RLock()
+		curSeq = h.eventSeq
+		h.mu.RUnlock()
 	}
 
 	h.mu.RLock()
 	cp := *task
+	if curSeq < h.eventSeq {
+		curSeq = h.eventSeq
+	}
 	h.mu.RUnlock()
-	return &cp, nil
+	nextPollMs := 0
+	if cp.Status == "running" || cp.Status == "queued" {
+		nextPollMs = 2000
+	}
+	return &DispatchResult{
+		Task:       &cp,
+		AfterSeq:   curSeq,
+		NextPollMs: nextPollMs,
+		Events:     matchedEvents,
+	}, nil
+}
+
+// CursorStreamState tracks stream-json parsing state for headless desktop-IDE CLIs (e.g. cursor-agent).
+type CursorStreamState struct {
+	SessionID    string
+	FinalMessage string
+	ErrorMessage string
+	AbortError   string
+}
+
+func extractCursorContentText(raw any) string {
+	switch v := raw.(type) {
+	case string:
+		return v
+	case []any:
+		var parts []string
+		for _, item := range v {
+			switch blk := item.(type) {
+			case string:
+				if strings.TrimSpace(blk) != "" {
+					parts = append(parts, blk)
+				}
+			case map[string]any:
+				if bt, _ := blk["type"].(string); bt == "" || bt == "text" {
+					if txt, _ := blk["text"].(string); strings.TrimSpace(txt) != "" {
+						parts = append(parts, txt)
+					}
+				}
+			}
+		}
+		return strings.Join(parts, "\n")
+	default:
+		return ""
+	}
+}
+
+func extractCursorErrorText(raw any) string {
+	switch v := raw.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		for _, k := range []string{"message", "error", "detail", "result"} {
+			if s, ok := v[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+			if sub, ok := v[k].(map[string]any); ok {
+				if s, ok := sub["message"].(string); ok && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+		if b, err := json.Marshal(v); err == nil {
+			return string(b)
+		}
+	}
+	return strings.TrimSpace(fmt.Sprint(raw))
+}
+
+// ParseCursorStreamLine parses a single NDJSON (`--output-format stream-json`) or fallback text line
+// emitted by headless Cursor CLI (`cursor-agent` / `cursor`).
+func ParseCursorStreamLine(line string, state *CursorStreamState, stream string) {
+	if state == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(trimmed), &obj) == nil && obj != nil {
+			for _, sk := range []string{"session_id", "sessionId", "chat_id", "chatId", "thread_id", "conversation_id"} {
+				if sid, ok := obj[sk].(string); ok && strings.TrimSpace(sid) != "" {
+					state.SessionID = strings.TrimSpace(sid)
+					break
+				}
+			}
+			typ, _ := obj["type"].(string)
+			switch typ {
+			case "assistant":
+				var txt string
+				if msg, ok := obj["message"].(map[string]any); ok {
+					txt = extractCursorContentText(msg["content"])
+				}
+				if txt == "" {
+					txt = extractCursorContentText(obj["content"])
+				}
+				if txt == "" {
+					if s, ok := obj["text"].(string); ok {
+						txt = s
+					}
+				}
+				if strings.TrimSpace(txt) != "" {
+					state.FinalMessage = txt
+				}
+				return
+			case "result":
+				isErr, _ := obj["is_error"].(bool)
+				subtype, _ := obj["subtype"].(string)
+				if isErr || strings.EqualFold(subtype, "error") {
+					errMsg := extractCursorErrorText(obj["error"])
+					if errMsg == "" {
+						errMsg = extractCursorErrorText(obj["result"])
+					}
+					if errMsg == "" {
+						errMsg = extractCursorErrorText(obj["message"])
+					}
+					if errMsg == "" {
+						errMsg = "CLI agent reported an error"
+					}
+					state.ErrorMessage = errMsg
+					state.AbortError = errMsg
+					return
+				}
+				resTxt := extractCursorContentText(obj["result"])
+				if strings.TrimSpace(resTxt) != "" {
+					state.FinalMessage = resTxt
+				}
+				return
+			case "error":
+				errMsg := extractCursorErrorText(obj["error"])
+				if errMsg == "" {
+					errMsg = extractCursorErrorText(obj["message"])
+				}
+				if errMsg != "" {
+					state.ErrorMessage = errMsg
+					state.AbortError = errMsg
+				}
+				return
+			default:
+				return
+			}
+		}
+	}
+	if stream == "stderr" {
+		state.ErrorMessage = trimmed
+		return
+	}
+	if state.FinalMessage == "" {
+		state.FinalMessage = trimmed
+	} else {
+		state.FinalMessage += "\n" + trimmed
+	}
 }
 
 func extractStreamText(line string) string {
@@ -487,10 +782,11 @@ func extractStreamText(line string) string {
 	return ""
 }
 
-func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model string, newSession, hideTaskWindows bool, onChunk func(string)) (string, error) {
+func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model string, newSession, hideTaskWindows bool, onChunk func(string)) (string, string, error) {
 	var bin string
 	var args []string
 	jsonStream := false
+	cursorStream := false
 	switch engine {
 	case "claude":
 		bin = lookBinary("claude")
@@ -510,11 +806,22 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 			args = append(args, "--model", model)
 		}
 	case "opencode":
-		bin = lookBinary("opencode")
+		home, _ := os.UserHomeDir()
+		bin = FindOpenCodeBinary(home, os.Getenv, runtime.GOOS)
 		args = []string{"run", "--format", "json", prompt}
 		jsonStream = true
 		if model != "" {
 			args = append(args, "-m", model)
+		}
+	case "cursor":
+		bin = lookBinary("cursor-agent", "cursor")
+		args = []string{"-p", prompt, "--output-format", "stream-json"}
+		cursorStream = true
+		if !newSession && sessionID != "" && !strings.HasPrefix(sessionID, "task_") {
+			args = append(args, "--resume", sessionID)
+		}
+		if model != "" {
+			args = append(args, "--model", model)
 		}
 	case "gemini":
 		bin = lookBinary("gemini")
@@ -566,7 +873,8 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 			args = append(args, "--model", normModel)
 		}
 	case "doubao":
-		bin = lookBinary("doubao")
+		home, _ := os.UserHomeDir()
+		bin = ResolvePreferredNativeDoubaoBin(lookBinary("doubao"), home, os.Getenv, runtime.GOOS)
 		safePrompt := prompt
 		if strings.TrimSpace(safePrompt) == "-" {
 			safePrompt = " -"
@@ -583,10 +891,10 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 		bin = lookBinary("qodercli", "qoder")
 		args = []string{"-p", prompt}
 	default:
-		return "", fmt.Errorf("unsupported agent engine %q", engine)
+		return "", "", fmt.Errorf("unsupported agent engine %q", engine)
 	}
 	if bin == "" {
-		return "", fmt.Errorf("engine %q CLI binary not found in PATH", engine)
+		return "", "", fmt.Errorf("engine %q CLI binary not found in PATH", engine)
 	}
 	var (
 		cmd    *exec.Cmd
@@ -598,7 +906,7 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 	if hideTaskWindows {
 		if hp, used, herr := core.StartHiddenProcess(bin, args, cwd, core.BuildSilentCLIEnv(nil), false); used {
 			if herr != nil {
-				return "", herr
+				return "", "", herr
 			}
 			hidden = hp
 			stdout = hp.Stdout
@@ -615,7 +923,7 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 		stdout, _ = cmd.StdoutPipe()
 		stderr, _ = cmd.StderrPipe()
 		if err = cmd.Start(); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	var cancelStop chan struct{}
@@ -630,8 +938,9 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 		}()
 	}
 	var all strings.Builder
+	var cursorState CursorStreamState
 	var outMu sync.Mutex
-	readPipe := func(r io.Reader, isJSON bool) {
+	readPipe := func(r io.Reader, isJSON bool, streamName string) {
 		if r == nil {
 			return
 		}
@@ -639,6 +948,17 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 		sc.Buffer(make([]byte, 0, 4*1024), 4*1024*1024)
 		for sc.Scan() {
 			line := sc.Text()
+			if cursorStream {
+				outMu.Lock()
+				prevMsg := cursorState.FinalMessage
+				ParseCursorStreamLine(line, &cursorState, streamName)
+				nextMsg := cursorState.FinalMessage
+				outMu.Unlock()
+				if nextMsg != "" && nextMsg != prevMsg && onChunk != nil {
+					onChunk(nextMsg + "\n")
+				}
+				continue
+			}
 			chunk := line + "\n"
 			if isJSON {
 				chunk = extractStreamText(line)
@@ -656,8 +976,8 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); readPipe(stdout, jsonStream) }()
-	go func() { defer wg.Done(); readPipe(stderr, false) }()
+	go func() { defer wg.Done(); readPipe(stdout, jsonStream, "stdout") }()
+	go func() { defer wg.Done(); readPipe(stderr, false, "stderr") }()
 	if hidden != nil {
 		_, err = hidden.Wait()
 		close(cancelStop)
@@ -677,7 +997,16 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 		wg.Wait()
 		err = cmd.Wait()
 	}
-	return all.String(), err
+	if cursorStream {
+		if cursorState.AbortError != "" {
+			return cursorState.FinalMessage, cursorState.SessionID, fmt.Errorf("%s", cursorState.AbortError)
+		}
+		if err != nil && cursorState.ErrorMessage != "" {
+			return cursorState.FinalMessage, cursorState.SessionID, fmt.Errorf("%v: %s", err, cursorState.ErrorMessage)
+		}
+		return cursorState.FinalMessage, cursorState.SessionID, err
+	}
+	return all.String(), "", err
 }
 
 // GetOrUpdateTask implements agent_result (get, cancel, complete, fail, input_required).
@@ -695,22 +1024,26 @@ func (h *Hub) GetOrUpdateTask(taskID, action, resultText, message string, output
 		}
 		task.Status = "cancelled"
 		task.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		h.emitEventLocked(HubEvent{Kind: "task_done", TaskID: task.TaskID, SessionID: task.SessionID, Status: task.Status})
 	case "complete":
 		task.Status = "completed"
 		if resultText != "" {
 			task.Output = resultText
 		}
 		task.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		h.emitEventLocked(HubEvent{Kind: "task_done", TaskID: task.TaskID, SessionID: task.SessionID, Status: task.Status})
 	case "fail":
 		task.Status = "failed"
 		task.Error = message
 		task.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		h.emitEventLocked(HubEvent{Kind: "task_done", TaskID: task.TaskID, SessionID: task.SessionID, Status: task.Status})
 	case "input_required":
 		task.Status = "input_required"
 		if message != "" {
 			task.Output += "\n" + message
 		}
 		task.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		h.emitEventLocked(HubEvent{Kind: "task_done", TaskID: task.TaskID, SessionID: task.SessionID, Status: task.Status})
 	}
 
 	out := task.Output
@@ -738,8 +1071,14 @@ func (h *Hub) GetOrUpdateTask(taskID, action, resultText, message string, output
 	}, nil
 }
 
-// NotifySend appends a message to the cross-agent inbox.
+// NotifySend appends a message to the cross-agent inbox and emits a wake event.
 func (h *Hub) NotifySend(fromAgent, toAgent, taskID, title, message string) InboxMessage {
+	msg, _, _, _ := h.NotifySendWithWait(fromAgent, toAgent, taskID, title, message, 0, 0)
+	return msg
+}
+
+// NotifySendWithWait appends a message and optionally short-waits (wait_ms 0..20000ms) for a reply event after afterSeq.
+func (h *Hub) NotifySendWithWait(fromAgent, toAgent, taskID, title, message string, waitMs int, afterSeq uint64) (InboxMessage, []HubEvent, uint64, int) {
 	msg := InboxMessage{
 		ID:        newID("msg"),
 		FromAgent: fromAgent,
@@ -754,9 +1093,42 @@ func (h *Hub) NotifySend(fromAgent, toAgent, taskID, title, message string) Inbo
 	if len(h.inbox) > 500 {
 		h.inbox = h.inbox[len(h.inbox)-500:]
 	}
+	h.emitEventLocked(HubEvent{
+		Kind:      "notify",
+		TaskID:    taskID,
+		FromAgent: fromAgent,
+		ToAgent:   toAgent,
+		Message:   message,
+		CreatedAt: msg.CreatedAt,
+	})
+	selfSeq := h.eventSeq
 	h.saveStateLocked()
 	h.mu.Unlock()
-	return msg
+
+	if waitMs <= 0 {
+		return msg, nil, selfSeq, 0
+	}
+	cursor := afterSeq
+	if cursor == 0 {
+		cursor = selfSeq
+	}
+	matched, curSeq := h.WaitForEvents(waitMs, cursor, func(ev HubEvent) bool {
+		if ev.Seq == selfSeq {
+			return false // ignore self-event
+		}
+		if taskID != "" && ev.TaskID == taskID {
+			return true
+		}
+		if fromAgent != "" && ev.Kind == "notify" && strings.EqualFold(ev.ToAgent, fromAgent) {
+			return true
+		}
+		return false
+	})
+	nextPollMs := 0
+	if len(matched) == 0 {
+		nextPollMs = 2000
+	}
+	return msg, matched, curSeq, nextPollMs
 }
 
 // NotifyInbox reads messages for toAgent.

@@ -275,3 +275,59 @@ func TestEndToEndDirectP2PAndSignalingHolePunch(t *testing.T) {
 		t.Fatalf("unexpected bridge HTTP response: %s", bBody)
 	}
 }
+
+func TestDefaultSTUNServersAndUPnPHardening(t *testing.T) {
+	hasBili := false
+	hasQQ := false
+	for _, s := range DefaultSTUNServers {
+		if strings.Contains(s, "miwifi.com") {
+			t.Fatalf("dead stun.miwifi.com must not appear in DefaultSTUNServers: %v", DefaultSTUNServers)
+		}
+		if s == "stun.chat.bilibili.com:3478" {
+			hasBili = true
+		}
+		if s == "stun.qq.com:3478" {
+			hasQQ = true
+		}
+	}
+	if !hasBili || !hasQQ {
+		t.Fatalf("expected CN-direct STUN servers (bilibili/qq) in DefaultSTUNServers: %v", DefaultSTUNServers)
+	}
+
+	// RFC1918 LAN-only UPnP LOCATION SSRF guard
+	goodLocs := []string{
+		"http://192.168.1.1:5000/rootDesc.xml",
+		"https://192.168.1.1:49443/rootDesc.xml",
+		"http://10.0.0.1:1900/desc.xml",
+		"http://172.16.10.1:49152/igd.xml",
+	}
+	for _, loc := range goodLocs {
+		if !isPrivateLANUPnPLocation(loc) {
+			t.Fatalf("expected LAN UPnP LOCATION %q to be allowed", loc)
+		}
+	}
+	badLocs := []string{
+		"http://8.8.8.8:80/desc.xml",
+		"http://127.0.0.1:8787/admin",
+		"http://169.254.169.254/latest/meta-data/",
+		"ftp://192.168.1.1/rootDesc.xml",
+		"file:///etc/passwd",
+		"http://router.local/desc.xml",
+	}
+	for _, loc := range badLocs {
+		if isPrivateLANUPnPLocation(loc) {
+			t.Fatalf("expected unsafe UPnP LOCATION %q to be rejected", loc)
+		}
+	}
+
+	if !isUPnPErrorCode(fmt.Errorf("soap HTTP 500: <errorCode>725</errorCode>"), "725") {
+		t.Fatalf("expected UPnP 725 detection")
+	}
+	if !isUPnPErrorCode(fmt.Errorf("soap HTTP 500: <errorCode>718</errorCode>"), "718") {
+		t.Fatalf("expected UPnP 718 detection")
+	}
+	if isUPnPErrorCode(fmt.Errorf("soap HTTP 500: <errorCode>402</errorCode>"), "725") {
+		t.Fatalf("unexpected UPnP 725 false positive")
+	}
+}
+

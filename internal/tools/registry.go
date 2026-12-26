@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/x500x/local-mcp-go/internal/agents"
@@ -264,6 +265,37 @@ func (r *Registry) ComputeToolsHash(authCtx core.AuthContext) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
+// IsReadOnlyToolCall evaluates (tool, action) granular read-only classification for OAuth scope gating.
+func IsReadOnlyToolCall(t ToolDef, args map[string]any) bool {
+	if t.ReadOnly {
+		return true
+	}
+	switch t.Name {
+	case "computer":
+		return IsReadOnlyComputerCall(args)
+	case "transfer_file":
+		action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
+		return action == "stat" || action == "read" || action == "read_chunk"
+	case "localmcp_info":
+		action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
+		return action == "" || action == "info" || action == "status" || action == "stats" || action == "report_issue" || action == "check"
+	case "agent_notify":
+		action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
+		return action == "list" || action == "status" || action == "session_read"
+	default:
+		return false
+	}
+}
+
+func oauthHasControlScope(scope string) bool {
+	for _, f := range strings.Fields(scope) {
+		if strings.EqualFold(strings.TrimSpace(f), core.OAuthScopeControl) {
+			return true
+		}
+	}
+	return false
+}
+
 // CallTool executes an MCP tool by name and logs an audit event.
 func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthContext) core.ToolResult {
 	started := time.Now()
@@ -273,6 +305,16 @@ func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthC
 	t, ok := r.byName[name]
 	if !ok {
 		if r.upstreams != nil {
+			if authCtx.Kind == "oauth" && !oauthHasControlScope(authCtx.Scope) {
+				r.audit.Record(core.AuditEvent{
+					Tool:       name,
+					OK:         false,
+					AuthKind:   authCtx.Kind,
+					DurationMs: time.Since(started).Milliseconds(),
+					Caller:     authCtx.CallerID,
+				})
+				return core.ErrorResult(fmt.Errorf("OAuth scope %q is required to call upstream tool %q", core.OAuthScopeControl, name))
+			}
 			if res, handled := r.upstreams.CallTool(name, args); handled {
 				if r.masking != nil {
 					res, _, _ = r.masking.MaskToolResult(name, res)
@@ -306,6 +348,16 @@ func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthC
 			Caller:     authCtx.CallerID,
 		})
 		return core.ErrorResult(fmt.Errorf("tool %q is disabled or unavailable on this platform", name))
+	}
+	if authCtx.Kind == "oauth" && !oauthHasControlScope(authCtx.Scope) && !IsReadOnlyToolCall(t, args) {
+		r.audit.Record(core.AuditEvent{
+			Tool:       name,
+			OK:         false,
+			AuthKind:   authCtx.Kind,
+			DurationMs: time.Since(started).Milliseconds(),
+			Caller:     authCtx.CallerID,
+		})
+		return core.ErrorResult(fmt.Errorf("OAuth scope %q is required for write/control tool %q", core.OAuthScopeControl, name))
 	}
 	res := t.Handler(args, authCtx)
 	if r.masking != nil {

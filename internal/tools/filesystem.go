@@ -199,9 +199,19 @@ func buildFilesystemTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 						if cfg.IsSensitivePathGuarded(full) {
 							continue
 						}
+						isDir := e.IsDir()
+						if e.Type()&os.ModeSymlink != 0 {
+							resolved, rerr := cfg.ResolveAllowedPath(full, true, "read")
+							if rerr != nil {
+								continue
+							}
+							if st, serr := os.Stat(resolved); serr == nil {
+								isDir = st.IsDir()
+							}
+						}
 						rel, _ := filepath.Rel(root, full)
 						typ := "file"
-						if e.IsDir() {
+						if isDir {
 							typ = "directory"
 						}
 						all = append(all, dirEntry{Name: name, Path: rel, Type: typ})
@@ -684,8 +694,15 @@ func buildFilesystemTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 					Extensions:            strSliceArg(args, "extensions"),
 					IncludeHidden:         boolArg(args, "includeHidden", false),
 					ExplicitIncludeHidden: explicitHidden,
-					SensitiveGuard:        s.EffectiveSensitivePathGuard(),
-					FilterDirs:            boolArg(args, "filterDirs", true),
+					SensitiveGuard: s.EffectiveSensitivePathGuard(),
+					AllowedPathCheck: func(candidate string) (string, bool) {
+						resolved, rerr := cfg.ResolveAllowedPath(candidate, true, "read")
+						if rerr != nil {
+							return "", false
+						}
+						return resolved, true
+					},
+					FilterDirs: boolArg(args, "filterDirs", true),
 					ExcludeDirs:           strSliceArg(args, "excludeDirs"),
 					MaxDepth:              intArg(args, "maxDepth", 0),
 					MaxResults:            intArg(args, "maxResults", 100),

@@ -190,7 +190,7 @@ func (idx *Index) Refresh() []SessionSummary {
 		func() []SessionSummary { return scanGenericDirSessions("qoder", "qoder_cli", filepath.Join(h, ".qoder", "sessions"), false, pc) },
 		func() []SessionSummary { return scanGenericDirSessions("gemini", "gemini_cli", filepath.Join(h, ".gemini", "tmp"), false, pc) },
 		func() []SessionSummary { return scanGenericDirSessions("pi", "pi_rpc", filepath.Join(h, ".pi", "sessions"), true, pc) },
-		func() []SessionSummary { return scanGenericDirSessions("antigravity", "antigravity", filepath.Join(h, ".gemini", "antigravity", "conversations"), false, pc) },
+		func() []SessionSummary { return scanAntigravitySessions(h, pc) },
 		func() []SessionSummary { return scanGenericDirSessions("accio", "acp", filepath.Join(h, ".accio", "sessions"), false, pc) },
 		func() []SessionSummary { return scanGenericDirSessions("factory", "acp", filepath.Join(h, ".factory", "sessions"), false, pc) },
 		func() []SessionSummary { return scanHermesSessions(h, pc) },

@@ -22,6 +22,7 @@ var readonlyComputerActions = map[string]struct{}{
 	"cua_tools":    {},
 	"screenshot":   {},
 	"cursor":       {},
+	"wait":         {},
 }
 
 var computerInspectActionMap = map[string]string{
@@ -41,6 +42,56 @@ var computerCoreFields = []string{
 func isReadOnlyComputerAction(action string) bool {
 	_, ok := readonlyComputerActions[action]
 	return ok
+}
+
+// ResolveComputerBatchSteps extracts the step list from args["steps"] or args["actions"].
+func ResolveComputerBatchSteps(args map[string]any) ([]any, bool) {
+	if args == nil {
+		return nil, false
+	}
+	if raw, ok := args["steps"].([]any); ok && len(raw) > 0 {
+		return raw, true
+	}
+	if raw, ok := args["actions"].([]any); ok && len(raw) > 0 {
+		return raw, true
+	}
+	return nil, false
+}
+
+// IsReadOnlyComputerCall reports whether a computer tool invocation (single action or batch)
+// performs strictly read-only operations. Rejects write, unknown, empty, oversized, or nested batches.
+func IsReadOnlyComputerCall(args map[string]any) bool {
+	if args == nil {
+		return false
+	}
+	action := strings.TrimSpace(strArg(args, "action"))
+	rawSteps, hasSteps := ResolveComputerBatchSteps(args)
+	if action == "" && hasSteps {
+		action = "batch"
+	}
+	if action == "batch" {
+		if !hasSteps || len(rawSteps) == 0 || len(rawSteps) > maxComputerBatchSteps {
+			return false
+		}
+		for _, item := range rawSteps {
+			stepMap, ok := item.(map[string]any)
+			if !ok {
+				return false
+			}
+			if _, nestedSteps := stepMap["steps"]; nestedSteps {
+				return false
+			}
+			if _, nestedActions := stepMap["actions"]; nestedActions {
+				return false
+			}
+			stepAction := strings.TrimSpace(strArg(stepMap, "action"))
+			if stepAction == "" || stepAction == "batch" || !isReadOnlyComputerAction(stepAction) {
+				return false
+			}
+		}
+		return true
+	}
+	return isReadOnlyComputerAction(action)
 }
 
 func mergeComputerArgs(args map[string]any) (map[string]any, error) {
@@ -275,8 +326,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 		Description: "Unified desktop/mobile inspect, screenshot, open, keyboard/mouse, CUA, and batch tool.",
 		Destructive: true,
 		InputSchema: map[string]any{
-			"type":     "object",
-			"required": []string{"action"},
+			"type": "object",
 			"properties": map[string]any{
 				"action": map[string]any{
 					"type": "string",
@@ -311,21 +361,33 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 						"required": []string{"action"},
 					},
 				},
+				"actions": map[string]any{
+					"type":     "array",
+					"minItems": 1,
+					"maxItems": maxComputerBatchSteps,
+					"items": map[string]any{
+						"type":     "object",
+						"required": []string{"action"},
+					},
+				},
 				"stopOnError": map[string]any{"type": "boolean"},
 				"control_pin": map[string]any{"type": "string"},
 			},
 		},
 		Handler: func(args map[string]any, authCtx core.AuthContext) core.ToolResult {
 			action := strings.TrimSpace(strArg(args, "action"))
+			rawSteps, hasSteps := ResolveComputerBatchSteps(args)
+			if action == "" && hasSteps {
+				action = "batch"
+			}
 			if action == "" {
-				return core.ErrorResult(fmt.Errorf("action is required"))
+				return core.ErrorResult(fmt.Errorf("action is required (or pass steps[]/actions[] for batch)"))
 			}
 			controlPin := strArg(args, "control_pin")
 
 			if action == "batch" {
-				rawSteps, ok := args["steps"].([]any)
-				if !ok || len(rawSteps) == 0 {
-					return core.ErrorResult(fmt.Errorf("steps array (1-%d items) is required for action=batch", maxComputerBatchSteps))
+				if !hasSteps || len(rawSteps) == 0 {
+					return core.ErrorResult(fmt.Errorf("steps or actions array (1-%d items) is required for action=batch", maxComputerBatchSteps))
 				}
 				if len(rawSteps) > maxComputerBatchSteps {
 					return core.ErrorResult(fmt.Errorf("batch supports at most %d steps (got %d)", maxComputerBatchSteps, len(rawSteps)))
@@ -343,6 +405,9 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					}
 					if _, nestedSteps := stepMap["steps"]; nestedSteps {
 						return core.ErrorResult(fmt.Errorf("steps[%d]: nested steps are not allowed", i))
+					}
+					if _, nestedActions := stepMap["actions"]; nestedActions {
+						return core.ErrorResult(fmt.Errorf("steps[%d]: nested actions are not allowed", i))
 					}
 					if _, nestedPin := stepMap["control_pin"]; nestedPin {
 						return core.ErrorResult(fmt.Errorf("steps[%d]: control_pin must be set at top level", i))

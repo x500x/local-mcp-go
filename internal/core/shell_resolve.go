@@ -320,6 +320,96 @@ func IsPowerShellPolicyBlocked(stderr string) bool {
 		strings.Contains(low, "not digitally signed")
 }
 
+// IsWindowsBatchExecutable reports whether exe points to a Windows .cmd or .bat batch script
+// (checking both explicit extension and PATH resolution on Windows).
+func IsWindowsBatchExecutable(exe string) bool {
+	checkExt := func(p string) bool {
+		ext := strings.ToLower(filepath.Ext(strings.TrimSpace(p)))
+		return ext == ".cmd" || ext == ".bat"
+	}
+	if checkExt(exe) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		if resolved, err := exec.LookPath(strings.TrimSpace(exe)); err == nil && checkExt(resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+func quoteWindowsCmdArg(arg string, isExecutable bool) (string, error) {
+	if strings.ContainsAny(arg, "\r\n\x00") {
+		return "", fmt.Errorf("command arguments for Windows batch execution must not contain newlines or NUL bytes")
+	}
+	if strings.ContainsRune(arg, '"') {
+		return "", fmt.Errorf("command arguments for Windows batch execution must not contain double quotes (\") to prevent cmd.exe argument injection")
+	}
+	if strings.ContainsAny(arg, "%!") {
+		return "", fmt.Errorf("command arguments for Windows batch execution must not contain percent or delayed-expansion characters (%% or !)")
+	}
+	if isExecutable && strings.ContainsAny(arg, "&|<>^") {
+		return "", fmt.Errorf("executable path for Windows batch execution contains unsafe cmd.exe metacharacters")
+	}
+	if arg == "" {
+		return `""`, nil
+	}
+	if !strings.ContainsAny(arg, " \t&|<>^();,=") {
+		return arg, nil
+	}
+	// Double trailing backslashes so the closing quote cannot be escaped.
+	trailing := 0
+	for i := len(arg) - 1; i >= 0 && arg[i] == '\\'; i-- {
+		trailing++
+	}
+	if trailing > 0 {
+		return `"` + arg + strings.Repeat(`\`, trailing) + `"`, nil
+	}
+	return `"` + arg + `"`, nil
+}
+
+// BuildWindowsCmdCommandLine constructs a BatBadBut-hardened cmd.exe /d /c command line
+// for Windows .cmd/.bat execution, rejecting quote breakout, env expansion, and newline/NUL payloads.
+func BuildWindowsCmdCommandLine(executable string, argv []string) (string, error) {
+	parts := make([]string, 0, len(argv)+1)
+	exeQuoted, err := quoteWindowsCmdArg(executable, true)
+	if err != nil {
+		return "", err
+	}
+	parts = append(parts, exeQuoted)
+	for _, a := range argv {
+		q, err := quoteWindowsCmdArg(a, false)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, q)
+	}
+	return `"` + strings.Join(parts, " ") + `"`, nil
+}
+
+// ValidateWindowsBatchArgs validates executable and arguments before invoking a Windows .cmd/.bat file
+// directly (blocking BatBadBut quote breakout, %/! expansion, newlines/NUL, and unsafe cmd.exe metacharacters).
+func ValidateWindowsBatchArgs(executable string, argv []string, strictMetachars bool) error {
+	if strings.ContainsAny(executable, "\r\n\x00\"%!&|<>^") {
+		return fmt.Errorf("Windows batch executable path contains unsafe cmd.exe metacharacters")
+	}
+	for _, a := range argv {
+		if strings.ContainsAny(a, "\r\n\x00") {
+			return fmt.Errorf("command arguments for Windows batch execution must not contain newlines or NUL bytes")
+		}
+		if strings.ContainsRune(a, '"') {
+			return fmt.Errorf("command arguments for Windows batch execution must not contain double quotes (\") to prevent cmd.exe argument injection")
+		}
+		if strings.ContainsAny(a, "%!") {
+			return fmt.Errorf("command arguments for Windows batch execution must not contain percent or delayed-expansion characters (%% or !)")
+		}
+		if strictMetachars && strings.ContainsAny(a, "&|<>^()") {
+			return fmt.Errorf("command arguments for Windows batch execution contain unsafe cmd.exe metacharacters")
+		}
+	}
+	return nil
+}
+
 // PrepareShellCommand writes the script to an exclusive 0600 temporary file and returns
 // the invocation arguments with strict-mode safeguards and headless-safe UTF-8 setup.
 func PrepareShellCommand(choice ShellChoice, script string, strict bool) (PreparedShellCommand, error) {
