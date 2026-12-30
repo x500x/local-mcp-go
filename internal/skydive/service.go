@@ -62,6 +62,7 @@ type Settings struct {
 	Speed        Speed  `json:"speed"` // "deliberate", "balanced", "fast"
 	Display      uint32 `json:"display"`
 	Remember     bool   `json:"remember"`
+	HideWindows  bool   `json:"hideWindows"`
 	Instructions string `json:"instructions,omitempty"`
 	Folder       string `json:"folder,omitempty"`
 }
@@ -84,6 +85,7 @@ type Snapshot struct {
 	ShowsDrawings   bool      `json:"showsDrawings"`
 	ReviewMs        float64   `json:"reviewMs,omitempty"`
 	MemoryKept      bool      `json:"memoryKept"`
+	HideWindows     bool      `json:"hideWindows"`
 	MagpieDetected  bool      `json:"magpieDetected"`
 	Settings        Settings  `json:"settings"`
 	Displays        []Display `json:"displays"`
@@ -105,6 +107,7 @@ type StartRequest struct {
 	Display      *uint32
 	Instructions string
 	Folder       string
+	HideWindows  *bool
 	NewSession   bool
 }
 
@@ -128,7 +131,8 @@ type Manager struct {
 	prompt      string
 	activeModel string
 	activeMode  string
-	activeGW    string
+	activeGW      string
+	activeHideWin bool
 	shows       bool
 	reviewMs    float64
 	steps       []StepLog
@@ -154,6 +158,44 @@ func NewManager(artifactDir string, settingsFn func() Settings, privacy *Privacy
 		waiters:    make(map[chan struct{}]struct{}),
 	}
 	return m
+}
+
+// IsActive reports whether a Skydive session is currently active (not idle and not ended).
+func (m *Manager) IsActive() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	st := m.state
+	m.mu.Unlock()
+	return st != "" && st != Idle && st != Ended
+}
+
+// SetActiveHideWindows updates the active session's window-hiding policy immediately.
+func (m *Manager) SetActiveHideWindows(hide bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.activeHideWin = hide
+	m.notifyLocked()
+	m.mu.Unlock()
+}
+
+// EffectiveHideWindows returns Skydive's dedicated window-hiding setting (default false / visible)
+// while a Skydive session is active, or globalFallback when Skydive is idle.
+func (m *Manager) EffectiveHideWindows(globalFallback bool) bool {
+	if m == nil {
+		return globalFallback
+	}
+	m.mu.Lock()
+	live := m.state != "" && m.state != Idle && m.state != Ended
+	hw := m.activeHideWin
+	m.mu.Unlock()
+	if live {
+		return hw
+	}
+	return globalFallback
 }
 
 // Close stops any active Skydive session and releases held keys/buttons/hooks.
@@ -495,6 +537,10 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 	if req.Display != nil {
 		display = *req.Display
 	}
+	hideWin := cfg.HideWindows
+	if req.HideWindows != nil {
+		hideWin = *req.HideWindows
+	}
 
 	// Auto-select first vision+tool model from gateway when model is unspecified and mode != "webrtc".
 	if model == "" && strings.ToLower(reqMode) != "webrtc" {
@@ -550,6 +596,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 		m.activeModel = model
 		m.activeMode = effMode
 		m.activeGW = baseURL
+		m.activeHideWin = hideWin
 		m.errText = ""
 		m.reason = ""
 		m.label = ""
@@ -570,12 +617,20 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 				Drawing:      DrawingNames(),
 			},
 		})
-	} else if strings.TrimSpace(req.Prompt) != "" {
-		m.mu.Lock()
-		m.prompt = strings.TrimSpace(req.Prompt)
-		m.errText = ""
-		m.notifyLocked()
-		m.mu.Unlock()
+	} else {
+		if req.HideWindows != nil {
+			m.mu.Lock()
+			m.activeHideWin = hideWin
+			m.notifyLocked()
+			m.mu.Unlock()
+		}
+		if strings.TrimSpace(req.Prompt) != "" {
+			m.mu.Lock()
+			m.prompt = strings.TrimSpace(req.Prompt)
+			m.errText = ""
+			m.notifyLocked()
+			m.mu.Unlock()
+		}
 	}
 
 	if p := strings.TrimSpace(req.Prompt); p != "" {
@@ -645,6 +700,10 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 	m.mu.Lock()
 	eng := m.ensureEngineLocked()
 	host := m.host
+	hideWin := cfg.HideWindows
+	if m.state != "" && m.state != Idle && m.state != Ended {
+		hideWin = m.activeHideWin
+	}
 	snap := Snapshot{
 		Available:       Available,
 		WebRTCSupported: WebRTCSupported,
@@ -662,6 +721,7 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 		ShowsDrawings:   m.shows,
 		ReviewMs:        m.reviewMs,
 		MemoryKept:      m.book.Kept(),
+		HideWindows:     hideWin,
 		Settings:        cfg,
 		Steps:           slices.Clone(m.steps),
 		TypedHistory:    memory.TypedIn(m.memoryDir, time.Now()),
@@ -709,7 +769,7 @@ func (m *Manager) DiagnosticReport(appVersion string) string {
 	fmt.Fprintf(&b, "LocalMCP Skydive Diagnostic Report\n")
 	fmt.Fprintf(&b, "Version: %s (%s/%s)\n", appVersion, runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&b, "Platform: %s (WebRTC=%v)\n", PlatformName(), WebRTCSupported)
-	fmt.Fprintf(&b, "Mode: %s | Speed: %s | Memory: %v\n\n", record.Word(cfg.Mode), record.Word(string(cfg.Speed)), cfg.Remember)
+	fmt.Fprintf(&b, "Mode: %s | Speed: %s | Memory: %v | HideWindows: %v\n\n", record.Word(cfg.Mode), record.Word(string(cfg.Speed)), cfg.Remember, cfg.HideWindows)
 	lines := m.record.Lines()
 	if len(lines) == 0 {
 		b.WriteString("(no events recorded yet)\n")

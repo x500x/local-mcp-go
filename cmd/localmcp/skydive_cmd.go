@@ -36,6 +36,8 @@ func runSkydiveCmd(args []string) {
 	timeoutFlag := fs.Duration("timeout", 10*time.Minute, "Maximum session runtime")
 	listModels := fs.Bool("models", false, "Probe gateway and list vision+tool models")
 	showStatus := fs.Bool("status", false, "Print Skydive displays, grants, and gateway status as JSON")
+	hideWinFlag := fs.Bool("hide-windows", false, "Hide task windows during Skydive (default: false / visible on desktop)")
+	showWinFlag := fs.Bool("show-windows", false, "Keep windows visible on desktop during Skydive (default)")
 	forgetMem := fs.Bool("forget", false, "Clear 30-day Skydive task memory and exit")
 	_ = fs.Parse(args)
 
@@ -65,6 +67,7 @@ func runSkydiveCmd(args []string) {
 			Speed:        skydive.Speed(s.SkydiveSpeed),
 			Display:      uint32(max(0, s.SkydiveDisplay)),
 			Remember:     s.SkydiveRemember,
+			HideWindows:  s.SkydiveHideWindows,
 			Instructions: s.SkydiveInstructions,
 		}
 	}, privacy)
@@ -113,6 +116,14 @@ func runSkydiveCmd(args []string) {
 		os.Exit(2)
 	}
 
+	var hideWinPtr *bool
+	if *hideWinFlag {
+		v := true
+		hideWinPtr = &v
+	} else if *showWinFlag {
+		v := false
+		hideWinPtr = &v
+	}
 	var dispPtr *uint32
 	if *displayFlag >= 0 {
 		d := uint32(*displayFlag)
@@ -133,6 +144,7 @@ func runSkydiveCmd(args []string) {
 		Display:      dispPtr,
 		Instructions: *instrFlag,
 		Folder:       *folderFlag,
+		HideWindows:  hideWinPtr,
 		NewSession:   true,
 	})
 	if err != nil {

@@ -189,7 +189,7 @@ LocalMCP Go embeds the open-source **Skydive** visual desktop computer-use subsy
 - **Four Ways to Use**:
   1. **MCP Tool `skydive`**: Supports `status`, `models`, `start`, `say`, `wait`, `pause`, `resume`, `stop`, `end`, `approve`, `reject`, `exec` (`computer.click/move/drag/type/hotkey/scroll/ink`), `clear_drawings`, `forget`, and `diagnostics`, guarded by `ALLOW_GUI`, `ALLOW_SCREENSHOT`, OAuth `local.control`, and `CONTROL_PIN`.
   2. **Multi-Agent Engine**: Dispatch `agent_dispatch(engine="skydive", prompt="...")` and stream step-by-step progress via `agent_result`.
-  3. **`/admin` Web Console**: Visual **Skydive Desktop** panel for model discovery, live session control, 30-day task memory, and zero-PII diagnostic reports.
+  3. **`/admin` Web Console**: Visual **Skydive Desktop** panel for model discovery, live session control, an independent **`SKYDIVE_HIDE_WINDOWS` toggle (off / visible by default, decoupled from global `HIDE_TASK_WINDOWS` so windows appear normally on the interactive desktop for visual recognition and human collaboration)**, 30-day task memory, and zero-PII diagnostic reports.
   4. **CLI Subcommand**:
      ```powershell
      localmcp skydive --models

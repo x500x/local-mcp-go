@@ -114,6 +114,7 @@ type Hub struct {
 
 	mu                 sync.RWMutex
 	skydiveRun         SkydiveRunFunc
+	hideWinResolver    func(bool) bool
 	registeredAgents   map[string]*RegisteredAgent
 	registeredProjects []string
 	tasks              map[string]*DispatchedTask
@@ -252,6 +253,13 @@ func newID(prefix string) string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	return prefix + "_" + hex.EncodeToString(b)
+}
+
+// SetHideWindowsResolver overrides task window hiding when an interactive visual engine (such as Skydive) is active.
+func (h *Hub) SetHideWindowsResolver(fn func(defaultHide bool) bool) {
+	h.mu.Lock()
+	h.hideWinResolver = fn
+	h.mu.Unlock()
 }
 
 // SetSkydiveRunner registers the built-in Skydive visual desktop runner for engine="skydive".
@@ -508,6 +516,12 @@ func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) 
 	hideTaskWindows := true
 	if h.config != nil {
 		hideTaskWindows = h.config.State().HideTaskWindows
+	}
+	h.mu.RLock()
+	hwFn := h.hideWinResolver
+	h.mu.RUnlock()
+	if hwFn != nil {
+		hideTaskWindows = hwFn(hideTaskWindows)
 	}
 	doneCh := make(chan struct{})
 	go func() {

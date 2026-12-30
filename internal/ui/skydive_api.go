@@ -71,6 +71,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			Speed        *string `json:"speed"`
 			Display      *int    `json:"display"`
 			Remember     *bool   `json:"remember"`
+			HideWindows  *bool   `json:"hideWindows"`
 			Instructions *string `json:"instructions"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
@@ -110,10 +111,16 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			if body.Remember != nil {
 				cs.SkydiveRemember = *body.Remember
 			}
+			if body.HideWindows != nil {
+				cs.SkydiveHideWindows = *body.HideWindows
+			}
 			if body.Instructions != nil {
 				cs.SkydiveInstructions = strings.TrimSpace(*body.Instructions)
 			}
 		})
+		if body.HideWindows != nil {
+			u.skydive.SetActiveHideWindows(*body.HideWindows)
+		}
 		if err := u.config.PersistToEnv(); err != nil {
 			core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
 			return true
@@ -146,6 +153,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			Display      *uint32 `json:"display"`
 			Instructions string  `json:"instructions"`
 			Folder       string  `json:"folder"`
+			HideWindows  *bool   `json:"hideWindows"`
 			NewSession   bool    `json:"newSession"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
@@ -173,6 +181,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			Display:      body.Display,
 			Instructions: body.Instructions,
 			Folder:       folder,
+			HideWindows:  body.HideWindows,
 			NewSession:   body.NewSession,
 		})
 		if err != nil {

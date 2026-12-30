@@ -117,7 +117,13 @@ func NewRegistry(
 ) *Registry {
 	var reg *Registry
 	all := make([]ToolDef, 0, 34)
-	all = append(all, buildSystemTools(cfg, auth, audit, hub, onToolsChanged)...)
+	all = append(all, buildSystemTools(cfg, auth, audit, hub, onToolsChanged, func() bool {
+		st := cfg.State()
+		if reg != nil && reg.skydive != nil {
+			return reg.skydive.EffectiveHideWindows(st.HideTaskWindows)
+		}
+		return st.HideTaskWindows
+	})...)
 	all = append(all, buildFilesystemTools(cfg, auth)...)
 	all = append(all, buildWindowsGuiTools(cfg, auth)...)
 	all = append(all, buildDesktopCuaTools(cfg, auth)...)

@@ -214,3 +214,42 @@ func TestDirectLinkEndToEndWithMockVisionServer(t *testing.T) {
 		t.Fatalf("expected privacy-restored typed text in desk log, got: %s", logged)
 	}
 }
+
+func TestEffectiveHideWindowsDefaultUnHiddenDuringActiveSession(t *testing.T) {
+	mgr := NewManager(t.TempDir(), func() Settings {
+		return Settings{
+			Mode:     "auto",
+			Speed:    Balanced,
+			Remember: true,
+			// HideWindows omitted -> defaults to false (not hidden)
+		}
+	}, nil)
+
+	// 1. When idle, EffectiveHideWindows preserves global HIDE_TASK_WINDOWS (true).
+	if !mgr.EffectiveHideWindows(true) {
+		t.Fatal("expected EffectiveHideWindows(true) == true while Skydive is idle")
+	}
+
+	// 2. While a Skydive session is active, default HideWindows is false (windows stay visible).
+	mgr.mu.Lock()
+	mgr.state = Working
+	mgr.activeHideWin = false
+	mgr.mu.Unlock()
+	if mgr.EffectiveHideWindows(true) {
+		t.Fatal("expected EffectiveHideWindows(true) == false (unhidden) while Skydive is active by default")
+	}
+
+	// 3. Toggling SetActiveHideWindows(true) opts into hiding windows during Skydive.
+	mgr.SetActiveHideWindows(true)
+	if !mgr.EffectiveHideWindows(false) {
+		t.Fatal("expected EffectiveHideWindows(false) == true after SetActiveHideWindows(true)")
+	}
+
+	// 4. Once session ends, falls back to global setting again.
+	mgr.mu.Lock()
+	mgr.state = Ended
+	mgr.mu.Unlock()
+	if !mgr.EffectiveHideWindows(true) || mgr.EffectiveHideWindows(false) {
+		t.Fatal("expected EffectiveHideWindows to fall back to global setting once session ended")
+	}
+}

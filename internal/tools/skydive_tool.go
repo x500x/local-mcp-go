@@ -56,7 +56,7 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 					"enum": []string{
 						"status", "models", "start", "say", "wait",
 						"pause", "resume", "stop", "end",
-						"approve", "reject", "speed", "display",
+						"approve", "reject", "speed", "display", "hide_windows",
 						"clear_drawings", "exec", "forget", "diagnostics",
 					},
 				},
@@ -70,6 +70,7 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				"display":        map[string]any{"type": "integer", "minimum": 0},
 				"instructions":   map[string]any{"type": "string"},
 				"folder":         map[string]any{"type": "string"},
+				"hide_windows":   map[string]any{"type": "boolean", "description": "Dedicated Skydive window-hiding toggle (defaults to SKYDIVE_HIDE_WINDOWS=false / not hidden)."},
 				"new_session":    map[string]any{"type": "boolean"},
 				"wait_ms":        map[string]any{"type": "integer", "minimum": 0, "maximum": maxSkydiveWaitMs},
 				"after_seq":      map[string]any{"type": "integer", "minimum": 0},
@@ -189,6 +190,11 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 					u := uint32(d)
 					dispPtr = &u
 				}
+				var hideWinPtr *bool
+				if _, hasHW := args["hide_windows"]; hasHW {
+					hw := boolArg(args, "hide_windows", false)
+					hideWinPtr = &hw
+				}
 				prompt := cmp.Or(strings.TrimSpace(strArg(args, "prompt")), strings.TrimSpace(strArg(args, "text")))
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
@@ -202,6 +208,7 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 					Display:      dispPtr,
 					Instructions: strArg(args, "instructions"),
 					Folder:       folder,
+					HideWindows:  hideWinPtr,
 					NewSession:   boolArg(args, "new_session", false),
 				})
 				if err != nil {
@@ -271,6 +278,13 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				defer cancel()
 				snap := mgr.Order(ctx, skydive.Order{Do: "speed", Speed: sp})
 				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
+
+			case "hide_windows":
+				hw := boolArg(args, "hide_windows", false)
+				mgr.SetActiveHideWindows(hw)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				return core.JSONResult(map[string]any{"ok": true, "hideWindows": hw, "skydive": mgr.Status(ctx)})
 
 			case "display":
 				d := intArg(args, "display", -1)

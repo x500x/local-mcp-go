@@ -77,9 +77,15 @@ func buildSystemTools(
 	auth *core.AuthService,
 	audit *core.AuditLogger,
 	hub *agents.Hub,
-
 	onToolsChanged func(),
+	resolveHideTaskWindows func() bool,
 ) []ToolDef {
+	effectiveHideWindows := func(s core.ConfigState) bool {
+		if resolveHideTaskWindows != nil {
+			return resolveHideTaskWindows()
+		}
+		return s.HideTaskWindows
+	}
 	return []ToolDef{
 		{
 			Name:        "computer_status",
@@ -258,7 +264,7 @@ func buildSystemTools(
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
 				defer cancel()
 
-				hideTaskWindows := cfg.State().HideTaskWindows
+				hideTaskWindows := effectiveHideWindows(cfg.State())
 				results := map[string]any{}
 				if _, err := os.Stat(filepath.Join(cwd, "go.mod")); err == nil {
 					if bin, err := exec.LookPath("go"); err == nil {
@@ -385,9 +391,10 @@ func buildSystemTools(
 					return core.ErrorResult(err)
 				}
 				defer prep.Cleanup()
-				stdout, stderr, code, timedOut := runExecWithEnv(ctx, prep.Executable, prep.Argv, cwd, s.HideTaskWindows, extraEnv)
+				hw := effectiveHideWindows(s)
+				stdout, stderr, code, timedOut := runExecWithEnv(ctx, prep.Executable, prep.Argv, cwd, hw, extraEnv)
 				if code != 0 && !timedOut && len(prep.BypassArgv) > 0 && core.IsPowerShellPolicyBlocked(stderr) {
-					stdout, stderr, code, timedOut = runExecWithEnv(ctx, prep.Executable, prep.BypassArgv, cwd, s.HideTaskWindows, extraEnv)
+					stdout, stderr, code, timedOut = runExecWithEnv(ctx, prep.Executable, prep.BypassArgv, cwd, hw, extraEnv)
 				}
 				return core.JSONResult(map[string]any{
 					"shell":    choice.Name,
@@ -481,7 +488,7 @@ func buildSystemTools(
 						})
 					}
 				}
-				stdout, stderr, code, timedOut := runExecWithEnv(ctx, cmdSlice[0], cmdSlice[1:], cwd, s.HideTaskWindows, extraEnv)
+				stdout, stderr, code, timedOut := runExecWithEnv(ctx, cmdSlice[0], cmdSlice[1:], cwd, effectiveHideWindows(s), extraEnv)
 				return core.JSONResult(map[string]any{
 					"cwd":      cwd,
 					"exitCode": code,
@@ -544,9 +551,10 @@ func buildSystemTools(
 				timeout := time.Duration(intArg(args, "timeoutMs", s.CommandTimeoutMs)) * time.Millisecond
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
 				defer cancel()
-				stdout, stderr, code, timedOut := runExecWithEnv(ctx, prep.Executable, prep.Argv, cwd, s.HideTaskWindows, extraEnv)
+				hw := effectiveHideWindows(s)
+				stdout, stderr, code, timedOut := runExecWithEnv(ctx, prep.Executable, prep.Argv, cwd, hw, extraEnv)
 				if code != 0 && !timedOut && len(prep.BypassArgv) > 0 && core.IsPowerShellPolicyBlocked(stderr) {
-					stdout, stderr, code, timedOut = runExecWithEnv(ctx, prep.Executable, prep.BypassArgv, cwd, s.HideTaskWindows, extraEnv)
+					stdout, stderr, code, timedOut = runExecWithEnv(ctx, prep.Executable, prep.BypassArgv, cwd, hw, extraEnv)
 				}
 				return core.JSONResult(map[string]any{
 					"shell":    choice.Name,

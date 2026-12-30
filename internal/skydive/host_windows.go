@@ -56,6 +56,7 @@ var (
 	pDestroyWindow                 = wUser32.NewProc("DestroyWindow")
 	pShowWindow                    = wUser32.NewProc("ShowWindow")
 	pUpdateLayeredWindow           = wUser32.NewProc("UpdateLayeredWindow")
+	pSetWindowDisplayAffinity      = wUser32.NewProc("SetWindowDisplayAffinity")
 	pDefWindowProcW                = wUser32.NewProc("DefWindowProcW")
 	pGetCurrentThreadId            = sdKernel32.NewProc("GetCurrentThreadId")
 	pGetModuleHandleW              = sdKernel32.NewProc("GetModuleHandleW")

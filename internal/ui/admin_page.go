@@ -1742,6 +1742,13 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
             </div>
             <div class="row" style="margin-top:10px">
               <div>
+                <div class="row-title">隐藏 Skydive 过程中的窗口 (SKYDIVE_HIDE_WINDOWS)</div>
+                <div class="row-desc">独立于全局「隐藏任务过程中的窗口」设置，默认关闭（不隐藏），确保启动的应用与窗口在当前真实桌面正常显示供 Skydive 视觉识别与人机同屏观察</div>
+              </div>
+              <input id="skydiveHideWindowsCheck" type="checkbox" style="width:18px;height:18px;cursor:pointer" />
+            </div>
+            <div class="row" style="margin-top:6px">
+              <div>
                 <div class="row-title">保留 30 天任务经验记忆 (SKYDIVE_MEMORY)</div>
                 <div class="row-desc">在本地 .mcp-artifacts/skydive-memory 记录最近 30 天任务摘要以提升连续操作准确率（不含截图原图）</div>
               </div>
@@ -6176,6 +6183,8 @@ function renderSkydiveSnapshot(snap, fillInputs) {
     if (ins) ins.value = s.instructions || '';
     var rem = document.getElementById('skydiveRememberCheck');
     if (rem) rem.checked = s.remember !== false;
+    var hwc = document.getElementById('skydiveHideWindowsCheck');
+    if (hwc) hwc.checked = !!s.hideWindows;
     var kt = document.getElementById('skydiveKeySavedTag');
     if (kt) kt.style.display = s.hasApiKey ? '' : 'none';
   }
@@ -6183,7 +6192,7 @@ function renderSkydiveSnapshot(snap, fillInputs) {
   var box = document.getElementById('skydiveStepsBox');
   if (box) {
     var lines = [];
-    lines.push('Platform: ' + (snap.platform || '-') + ' | WebRTC: ' + (snap.webrtcSupported ? 'supported' : 'direct-only') + ' | State: ' + (snap.state || 'idle') + (snap.reason ? (' (' + snap.reason + ')') : ''));
+    lines.push('Platform: ' + (snap.platform || '-') + ' | WebRTC: ' + (snap.webrtcSupported ? 'supported' : 'direct-only') + ' | HideWindows: ' + (snap.hideWindows ? 'on' : 'off (default)') + ' | State: ' + (snap.state || 'idle') + (snap.reason ? (' (' + snap.reason + ')') : ''));
     if (Array.isArray(snap.displays)) {
       lines.push('Displays: ' + snap.displays.map(function(d) {
         var rw = (d.w || (d.rect && d.rect.w) || 0);
@@ -6232,6 +6241,7 @@ async function saveSkydiveConfig() {
       speed: document.getElementById('skydiveSpeedSelect')?.value || 'balanced',
       display: parseInt(document.getElementById('skydiveDisplaySelect')?.value || '0', 10) || 0,
       remember: !!document.getElementById('skydiveRememberCheck')?.checked,
+      hideWindows: !!document.getElementById('skydiveHideWindowsCheck')?.checked,
       instructions: document.getElementById('skydiveInstructionsInput')?.value || ''
     };
     var r = await api('/api/ui/skydive/config', { method: 'POST', body: JSON.stringify(payload) });
@@ -6263,6 +6273,7 @@ async function startSkydiveTask() {
         mode: document.getElementById('skydiveModeSelect')?.value || 'auto',
         speed: document.getElementById('skydiveSpeedSelect')?.value || 'balanced',
         display: disp,
+        hideWindows: !!document.getElementById('skydiveHideWindowsCheck')?.checked,
         instructions: document.getElementById('skydiveInstructionsInput')?.value || ''
       })
     });

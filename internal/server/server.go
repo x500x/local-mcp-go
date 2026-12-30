@@ -76,6 +76,7 @@ func New(cfg *core.RuntimeConfig) *Server {
 			Speed:        skydive.Speed(st.SkydiveSpeed),
 			Display:      uint32(max(0, st.SkydiveDisplay)),
 			Remember:     st.SkydiveRemember,
+			HideWindows:  st.SkydiveHideWindows,
 			Instructions: st.SkydiveInstructions,
 		}
 	}, &skydive.PrivacyHook{
@@ -90,6 +91,7 @@ func New(cfg *core.RuntimeConfig) *Server {
 			return s.Masking.RestoreJSONBytes(raw)
 		},
 	})
+	s.Hub.SetHideWindowsResolver(s.Skydive.EffectiveHideWindows)
 	s.Hub.SetSkydiveRunner(func(ctx context.Context, prompt, model, folder string, newSession bool, onChunk func(string)) (string, string, error) {
 		snap, err := s.Skydive.Start(ctx, skydive.StartRequest{
 			Prompt:     prompt,

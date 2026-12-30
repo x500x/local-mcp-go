@@ -189,7 +189,7 @@ LocalMCP Go 完整内置了 [yetone/magpie](https://github.com/yetone/magpie) �
 - **4 种调用入口**：
   1. **MCP 工具 `skydive`**：支持 `status`、`models`、`start`、`say`、`wait`、`pause`、`resume`、`stop`、`end`、`approve`、`reject`、`exec`（直接执行 `computer.click/move/drag/type/hotkey/scroll/ink` 协议指令）、`clear_drawings`、`forget`、`diagnostics`，严格受 `ALLOW_GUI`、`ALLOW_SCREENSHOT`、OAuth `local.control` 作用域与 `CONTROL_PIN` 保护。
   2. **多智能体编排引擎**：`agent_dispatch(engine="skydive", prompt="...")` 可将视觉桌面任务作为异步子智能体派发并通过 `agent_result` 流式追踪每步耗时与动作。
-  3. **`/admin` 控制台**：左侧 **「Skydive 桌面智控」** 面板支持一键探测视觉模型、发起/暂停/批准任务、管理 30 天任务记忆与复制零隐私诊断报告。
+  3. **`/admin` 控制台**：左侧 **「Skydive 桌面智控」** 面板支持一键探测视觉模型、发起/暂停/批准任务、独立设置 **`SKYDIVE_HIDE_WINDOWS`（默认关闭 / 不隐藏窗口，与全局 `HIDE_TASK_WINDOWS` 解耦以确保窗口在真实桌面可见供视觉识别与人机同屏观察）**、管理 30 天任务记忆与复制零隐私诊断报告。
   4. **命令行直跑**：
      ```powershell
      localmcp skydive --models

@@ -37,6 +37,18 @@ func TestSkydiveMCPGuardsModelsAndUIConfig(t *testing.T) {
 	srv := server.New(core.NewRuntimeConfig(tmp))
 	defer srv.Close()
 
+	// 0. Verify SkydiveHideWindows is independent of HideTaskWindows and defaults to false (not hidden)
+	st0 := srv.Config.State()
+	if !st0.HideTaskWindows {
+		t.Fatalf("expected global HideTaskWindows default true")
+	}
+	if st0.SkydiveHideWindows {
+		t.Fatalf("expected dedicated SkydiveHideWindows default false (not hidden)")
+	}
+	if !srv.Skydive.EffectiveHideWindows(st0.HideTaskWindows) {
+		t.Fatalf("expected EffectiveHideWindows to preserve global HideTaskWindows when Skydive is idle")
+	}
+
 	secretCtx := core.AuthContext{Kind: "secret-key", CallerID: "test"}
 	oauthReadCtx := core.AuthContext{Kind: "oauth", CallerID: "oauth-ro", Scope: core.OAuthScopeRead}
 	oauthCtrlCtx := core.AuthContext{Kind: "oauth", CallerID: "oauth-rw", Scope: core.OAuthScopeRead + " " + core.OAuthScopeControl}
@@ -59,6 +71,9 @@ func TestSkydiveMCPGuardsModelsAndUIConfig(t *testing.T) {
 		res := srv.Registry.CallTool("skydive", map[string]any{"action": act}, oauthReadCtx)
 		if res.IsError {
 			t.Fatalf("expected skydive(%s) to succeed under read-only OAuth, got: %+v", act, res)
+		}
+		if act == "status" && !strings.Contains(res.Content[0].Text, `"hideWindows":false`) {
+			t.Fatalf("expected status to report hideWindows:false by default, got: %s", res.Content[0].Text)
 		}
 	}
 	modRes := srv.Registry.CallTool("skydive", map[string]any{
@@ -83,7 +98,7 @@ func TestSkydiveMCPGuardsModelsAndUIConfig(t *testing.T) {
 		t.Fatalf("expected ALLOW_GUI=0 to block skydive(start), got: %+v", noGuiStart)
 	}
 
-	// 4. Verify UI /api/ui/skydive/* endpoints and .env persistence
+	// 4. Verify UI /api/ui/skydive/* endpoints and .env persistence (including SKYDIVE_HIDE_WINDOWS)
 	h := srv.Handler()
 	loginReq := httptest.NewRequest(http.MethodPost, "/api/ui/login", strings.NewReader(`{"key":"test-secret-skydive"}`))
 	loginReq.Header.Set("Content-Type", "application/json")
@@ -101,6 +116,7 @@ func TestSkydiveMCPGuardsModelsAndUIConfig(t *testing.T) {
 		"speed":        "fast",
 		"display":      0,
 		"remember":     false,
+		"hideWindows":  true,
 		"instructions": "Prefer keyboard shortcuts",
 	})
 	cfgReq := httptest.NewRequest(http.MethodPost, "/api/ui/skydive/config", bytes.NewReader(cfgPayload))
@@ -110,6 +126,9 @@ func TestSkydiveMCPGuardsModelsAndUIConfig(t *testing.T) {
 	h.ServeHTTP(cfgRec, cfgReq)
 	if cfgRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/ui/skydive/config failed: %d %s", cfgRec.Code, cfgRec.Body.String())
+	}
+	if !srv.Config.State().SkydiveHideWindows {
+		t.Fatalf("expected SkydiveHideWindows=true after config update")
 	}
 
 	envBytes, err := os.ReadFile(filepath.Join(tmp, ".env"))
@@ -122,10 +141,26 @@ func TestSkydiveMCPGuardsModelsAndUIConfig(t *testing.T) {
 		"SKYDIVE_MODE=direct",
 		"SKYDIVE_SPEED=fast",
 		"SKYDIVE_MEMORY=0",
+		"SKYDIVE_HIDE_WINDOWS=1",
 	} {
 		if !strings.Contains(envText, want) {
 			t.Fatalf("expected .env to contain %q, got:\n%s", want, envText)
 		}
+	}
+
+	// Reset hideWindows back to default false and verify SKYDIVE_HIDE_WINDOWS=0 persists
+	resetPayload, _ := json.Marshal(map[string]any{"hideWindows": false})
+	resetReq := httptest.NewRequest(http.MethodPost, "/api/ui/skydive/config", bytes.NewReader(resetPayload))
+	resetReq.Header.Set("Content-Type", "application/json")
+	resetReq.AddCookie(cookie)
+	resetRec := httptest.NewRecorder()
+	h.ServeHTTP(resetRec, resetReq)
+	if resetRec.Code != http.StatusOK || srv.Config.State().SkydiveHideWindows {
+		t.Fatalf("expected SkydiveHideWindows=false after reset, code=%d", resetRec.Code)
+	}
+	envBytes2, _ := os.ReadFile(filepath.Join(tmp, ".env"))
+	if !strings.Contains(string(envBytes2), "SKYDIVE_HIDE_WINDOWS=0") {
+		t.Fatalf("expected .env to contain SKYDIVE_HIDE_WINDOWS=0 after reset, got:\n%s", string(envBytes2))
 	}
 
 	for _, ep := range []struct {

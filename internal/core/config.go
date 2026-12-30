@@ -133,6 +133,7 @@ type ConfigState struct {
 	SkydiveSpeed            string
 	SkydiveDisplay          int
 	SkydiveRemember         bool
+	SkydiveHideWindows      bool
 	SkydiveInstructions     string
 	ControlPin              string
 	RequireOAuthApprovalPin bool
@@ -578,6 +579,7 @@ var (
 		"SKYDIVE_BASE_URL":                {},
 		"SKYDIVE_API_KEY":                 {},
 		"SKYDIVE_ACCOUNT":                 {},
+		"SKYDIVE_HIDE_WINDOWS":            {},
 		"SKYDIVE_MODEL":                   {},
 		"SKYDIVE_MODE":                    {},
 		"SKYDIVE_SPEED":                   {},
@@ -1053,6 +1055,7 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			SkydiveSpeed:            normalizeSkydiveSpeed(merged["SKYDIVE_SPEED"]),
 			SkydiveDisplay:          max(0, parseIntEnv(merged["SKYDIVE_DISPLAY"], 0)),
 			SkydiveRemember:         ParseEnvFlag(merged["SKYDIVE_MEMORY"], true),
+			SkydiveHideWindows:      ParseEnvFlag(merged["SKYDIVE_HIDE_WINDOWS"], false),
 			SkydiveInstructions:     strings.TrimSpace(merged["SKYDIVE_INSTRUCTIONS"]),
 			ControlPin:              merged["LOCAL_CONTROL_PIN"],
 			RequireOAuthApprovalPin: ParseEnvFlag(merged["OAUTH_REQUIRE_APPROVAL_PIN"], false),
@@ -1250,6 +1253,7 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	rc.state.SkydiveSpeed = normalizeSkydiveSpeed(pickVal("SKYDIVE_SPEED"))
 	rc.state.SkydiveDisplay = max(0, parseIntEnv(pickVal("SKYDIVE_DISPLAY"), 0))
 	rc.state.SkydiveRemember = ParseEnvFlag(pickVal("SKYDIVE_MEMORY"), true)
+	rc.state.SkydiveHideWindows = ParseEnvFlag(pickVal("SKYDIVE_HIDE_WINDOWS"), false)
 	rc.state.SkydiveInstructions = strings.TrimSpace(pickVal("SKYDIVE_INSTRUCTIONS"))
 	rc.state.ControlPin = pickVal("LOCAL_CONTROL_PIN")
 	rc.state.RequireOAuthApprovalPin = ParseEnvFlag(pickVal("OAUTH_REQUIRE_APPROVAL_PIN"), false)
@@ -1694,6 +1698,11 @@ func (rc *RuntimeConfig) PersistToEnv() error {
 		existing["SKYDIVE_MEMORY"] = "0"
 	} else if _, had := existing["SKYDIVE_MEMORY"]; had {
 		existing["SKYDIVE_MEMORY"] = "1"
+	}
+	if s.SkydiveHideWindows {
+		existing["SKYDIVE_HIDE_WINDOWS"] = "1"
+	} else if _, had := existing["SKYDIVE_HIDE_WINDOWS"]; had {
+		existing["SKYDIVE_HIDE_WINDOWS"] = "0"
 	}
 	setOrDel("SKYDIVE_INSTRUCTIONS", strings.TrimSpace(strings.ReplaceAll(s.SkydiveInstructions, "\n", " ")))
 	if !s.SensitivePathGuard {
