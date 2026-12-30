@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -63,6 +64,7 @@ type Settings struct {
 	Speed            Speed   `json:"speed"` // "deliberate", "balanced", "fast"
 	Display          uint32  `json:"display"`
 	Voice            bool    `json:"voice"`
+	VoiceTranscribe  bool    `json:"voiceTranscribe"`
 	VoiceLock        bool    `json:"voiceLock"`
 	VoiceThreshold   float64 `json:"voiceThreshold"`
 	SystemAudioGuard bool    `json:"systemAudioGuard"`
@@ -192,6 +194,23 @@ type Manager struct {
 	directVAD             *utteranceVAD
 	directUtteranceSeq    int64
 	directUtterances      []DirectUtterance
+
+	warmScreenActive  bool
+	warmScreenDisplay uint32
+	warmScreenFrame   Frame
+	warmScreenThumbs  int
+	warmScreenGen     uint64
+	warmScreenTimer   *time.Timer
+
+	magpieMu        sync.Mutex
+	magpieCachedURL string
+	magpieCachedOK  bool
+	magpieCheckedAt time.Time
+	magpieProbing   bool
+
+	micHealthMu     sync.Mutex
+	micHealthCached MicHardwareHealth
+	micHealthAt     time.Time
 }
 
 // NewManager creates a Skydive Manager storing 30-day task memory under artifactDir/skydive-memory.
@@ -268,8 +287,10 @@ func (m *Manager) EffectiveHideWindows(globalFallback bool) bool {
 // Close stops any active Skydive session and releases held keys/buttons/hooks.
 func (m *Manager) Close() {
 	m.StopHumanTap()
+	m.StopWarmScreen()
 	m.stopDirectVoiceAndHush()
 	closeOfflineLocalASR()
+	closeHostTTS()
 	m.mu.Lock()
 	eng := m.eng
 	host := m.host
@@ -332,6 +353,185 @@ func (m *Manager) currentSettings() Settings {
 		VoiceThreshold:   DefaultVoiceThreshold,
 		SystemAudioGuard: true,
 		Remember:         true,
+	}
+}
+
+const (
+	warmScreenIdleTimeout = 30 * time.Second
+	magpieProbeCacheTTL   = 15 * time.Second
+	micHealthCacheTTL     = 5 * time.Second
+)
+
+func (m *Manager) cachedMicHealth(force bool) MicHardwareHealth {
+	if m == nil {
+		return inspectHostMicHealth()
+	}
+	now := time.Now()
+	m.micHealthMu.Lock()
+	if !force && !m.micHealthAt.IsZero() && now.Sub(m.micHealthAt) < micHealthCacheTTL {
+		cached := m.micHealthCached
+		m.micHealthMu.Unlock()
+		return cached
+	}
+	m.micHealthMu.Unlock()
+
+	fresh := inspectHostMicHealth()
+	m.micHealthMu.Lock()
+	m.micHealthCached = fresh
+	m.micHealthAt = time.Now()
+	m.micHealthMu.Unlock()
+	return fresh
+}
+
+var fastMagpieProbeClient = &http.Client{
+	Timeout: 350 * time.Millisecond,
+	Transport: &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout: 120 * time.Millisecond,
+		}).DialContext,
+		ResponseHeaderTimeout: 220 * time.Millisecond,
+		DisableKeepAlives:     true,
+	},
+}
+
+func (m *Manager) cachedMagpieDetected(_ context.Context, baseURL, apiKey string) bool {
+	if m == nil {
+		return false
+	}
+	v1 := normalizeV1BaseURL(cmp.Or(strings.TrimSpace(baseURL), DefaultMagpieGateway))
+	now := time.Now()
+
+	m.magpieMu.Lock()
+	hadValue := m.magpieCachedURL == v1 && !m.magpieCheckedAt.IsZero()
+	if hadValue && now.Sub(m.magpieCheckedAt) < magpieProbeCacheTTL {
+		ok := m.magpieCachedOK
+		m.magpieMu.Unlock()
+		return ok
+	}
+	prevOK := false
+	if hadValue {
+		prevOK = m.magpieCachedOK
+	}
+	var doneCh chan bool
+	if !m.magpieProbing {
+		m.magpieProbing = true
+		ch := make(chan bool, 1)
+		doneCh = ch
+		key := strings.TrimSpace(apiKey)
+		if key == "" && strings.Contains(v1, "127.0.0.1:3425") {
+			key = "magpie"
+		}
+		go func() {
+			pctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			reachable := false
+			if req, err := http.NewRequestWithContext(pctx, http.MethodGet, v1+"/models", nil); err == nil {
+				if key != "" {
+					req.Header.Set("Authorization", "Bearer "+key)
+				}
+				if resp, rerr := fastMagpieProbeClient.Do(req); rerr == nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+					_ = resp.Body.Close()
+					reachable = resp.StatusCode >= 200 && resp.StatusCode < 300
+				}
+			}
+			m.magpieMu.Lock()
+			m.magpieCachedURL = v1
+			m.magpieCachedOK = reachable
+			m.magpieCheckedAt = time.Now()
+			m.magpieProbing = false
+			m.magpieMu.Unlock()
+			ch <- reachable
+		}()
+	}
+	m.magpieMu.Unlock()
+
+	if hadValue || doneCh == nil {
+		return prevOK
+	}
+	// On the very first check for a URL, wait up to 45ms so an active local gateway (e.g. 127.0.0.1)
+	// resolves synchronously in ~2ms while a closed Windows loopback port doesn't stall Status() for 500-800ms.
+	select {
+	case ok := <-doneCh:
+		return ok
+	case <-time.After(45 * time.Millisecond):
+		return false
+	}
+}
+
+func (m *Manager) ensureWarmScreenDirectLocked(host Host, sh shot, thumbs []Thumb) error {
+	if host == nil {
+		return errors.New("skydive host unavailable")
+	}
+	needStart := !m.warmScreenActive ||
+		m.warmScreenDisplay != sh.ID ||
+		m.warmScreenFrame != sh.frame ||
+		m.warmScreenThumbs != len(thumbs)
+	if needStart {
+		if err := host.StartScreen(sh.Display, sh.frame, thumbs, 25, 0, nil); err != nil {
+			m.warmScreenActive = false
+			return err
+		}
+		m.warmScreenActive = true
+		m.warmScreenDisplay = sh.ID
+		m.warmScreenFrame = sh.frame
+		m.warmScreenThumbs = len(thumbs)
+	}
+	m.warmScreenGen++
+	gen := m.warmScreenGen
+	if m.warmScreenTimer != nil {
+		m.warmScreenTimer.Stop()
+	}
+	m.warmScreenTimer = time.AfterFunc(warmScreenIdleTimeout, func() {
+		m.expireWarmScreen(gen)
+	})
+	return nil
+}
+
+func (m *Manager) expireWarmScreen(gen uint64) {
+	if m == nil {
+		return
+	}
+	m.directMu.Lock()
+	defer m.directMu.Unlock()
+	if !m.warmScreenActive || m.warmScreenGen != gen {
+		return
+	}
+	m.warmScreenActive = false
+	m.warmScreenTimer = nil
+	if !m.IsSubloopActive() {
+		m.mu.Lock()
+		host := m.host
+		m.mu.Unlock()
+		if host != nil {
+			host.StopScreen()
+		}
+	}
+}
+
+// StopWarmScreen stops the idle-expiring warm screen tap used by direct MCP frame captures.
+func (m *Manager) StopWarmScreen() {
+	if m == nil {
+		return
+	}
+	m.directMu.Lock()
+	wasWarm := m.warmScreenActive
+	m.warmScreenActive = false
+	m.warmScreenGen++
+	if m.warmScreenTimer != nil {
+		m.warmScreenTimer.Stop()
+		m.warmScreenTimer = nil
+	}
+	m.directMu.Unlock()
+
+	if wasWarm && !m.IsSubloopActive() {
+		m.mu.Lock()
+		host := m.host
+		m.mu.Unlock()
+		if host != nil {
+			host.StopScreen()
+		}
 	}
 }
 
@@ -644,6 +844,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 	if err := m.CheckDirectGuard(0, false); err != nil {
 		return m.Status(ctx), err
 	}
+	m.StopWarmScreen()
 	m.stopDirectVoiceAndHush()
 	cfg := m.currentSettings()
 	baseURL := cmp.Or(strings.TrimSpace(req.BaseURL), strings.TrimSpace(cfg.BaseURL), DefaultMagpieGateway)
@@ -920,7 +1121,7 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 			grantLabel(host.Permission(Microphone, false)),
 		}
 	}
-	micHealth := inspectHostMicHealth()
+	micHealth := m.cachedMicHealth(false)
 	snap.MicHealth = micHealth
 	snap.McpVoiceReady = micHealth.DeviceCount > 0 && micHealth.PrivacyAllowed
 	if len(snap.Grants) >= 3 {
@@ -930,10 +1131,7 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 			snap.Grants[2] = "muted"
 		}
 	}
-	pctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
-	ok, _, _ := ProbeLocalMagpie(pctx, cfg.BaseURL, cfg.APIKey)
-	cancel()
-	snap.MagpieDetected = ok
+	snap.MagpieDetected = m.cachedMagpieDetected(ctx, cfg.BaseURL, cfg.APIKey)
 	return snap
 }
 
@@ -965,6 +1163,12 @@ func (m *Manager) VoiceprintStatus() VoiceprintStatus {
 // UnmuteMicrophone unmutes the host operating system's default capture endpoint when muted.
 func (m *Manager) UnmuteMicrophone() (MicHardwareHealth, error) {
 	mh, err := unmuteHostMicrophone()
+	if m != nil {
+		m.micHealthMu.Lock()
+		m.micHealthCached = mh
+		m.micHealthAt = time.Now()
+		m.micHealthMu.Unlock()
+	}
 	if err != nil {
 		if m != nil {
 			m.record.Add("mic unmute failed: %v", err)
@@ -1059,7 +1263,7 @@ func (m *Manager) DiagnosticReport(appVersion string) string {
 	fmt.Fprintf(&b, "Version: %s (%s/%s)\n", appVersion, runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&b, "Platform: %s (WebRTC=%v)\n", PlatformName(), WebRTCSupported)
 	fmt.Fprintf(&b, "Mode: %s | Speed: %s | Memory: %v | HideWindows: %v\n", record.Word(cfg.Mode), record.Word(string(cfg.Speed)), cfg.Remember, cfg.HideWindows)
-	fmt.Fprintf(&b, "VoiceLock: %v (enrolled=%v, samples=%d, threshold=%.2f) | SystemAudioGuard: %v\n\n", cfg.VoiceLock, vp.Enrolled, vp.SampleCount, cfg.VoiceThreshold, cfg.SystemAudioGuard)
+	fmt.Fprintf(&b, "VoiceTranscribe: %v | VoiceLock: %v (enrolled=%v, samples=%d, threshold=%.2f) | SystemAudioGuard: %v\n\n", cfg.VoiceTranscribe, cfg.VoiceLock, vp.Enrolled, vp.SampleCount, cfg.VoiceThreshold, cfg.SystemAudioGuard)
 	lines := m.record.Lines()
 	if len(lines) == 0 {
 		b.WriteString("(no events recorded yet)\n")
@@ -1122,11 +1326,10 @@ func (m *Manager) ExecCommandsWithYield(ctx context.Context, rawCommands []json.
 		speed = Balanced
 	}
 	curShot := sh
-	if !sessionLive {
-		if err := host.StartScreen(curShot.Display, curShot.frame, curShot.thumbs(curShot.frame), 15, 0, nil); err != nil {
+	if !sessionLive && (captureStill || m.warmScreenActive) {
+		if err := m.ensureWarmScreenDirectLocked(host, curShot, curShot.thumbs(curShot.frame)); err != nil {
 			return ExecResult{}, err
 		}
-		defer host.StopScreen()
 	}
 
 	ex := &Executor{
@@ -1153,10 +1356,10 @@ func (m *Manager) ExecCommandsWithYield(ctx context.Context, rawCommands []json.
 				return fails("execution_failed", "that display is gone")
 			}
 			curShot = next
-			if sessionLive {
+			if sessionLive || (!captureStill && !m.warmScreenActive) {
 				return nil
 			}
-			return host.StartScreen(curShot.Display, curShot.frame, curShot.thumbs(curShot.frame), 15, 0, nil)
+			return m.ensureWarmScreenDirectLocked(host, curShot, curShot.thumbs(curShot.frame))
 		},
 	}
 	defer ex.ReleaseAll()
@@ -1216,7 +1419,7 @@ func (m *Manager) ExecCommandsWithYield(ctx context.Context, rawCommands []json.
 		Held:    ex.Held(),
 	}
 	if captureStill {
-		jpg, _, err := host.Still(ctx, 150*time.Millisecond, 1200*time.Millisecond)
+		jpg, _, err := host.Still(ctx, 80*time.Millisecond, 800*time.Millisecond)
 		if err == nil && len(jpg) > 0 {
 			if m.privacy != nil && m.privacy.Enabled != nil && m.privacy.Enabled() && m.privacy.MaskJPEG != nil {
 				jpg = m.privacy.MaskJPEG(jpg)

@@ -902,43 +902,53 @@ func buildSystemTools(
 					return core.TextResult(string(summaryBytes))
 				}
 
-				tmp := filepath.Join(os.TempDir(), fmt.Sprintf("localmcp-shot-%d.png", time.Now().UnixNano()))
-				defer os.Remove(tmp)
-
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				var err error
-				switch runtime.GOOS {
-				case "android":
-					_, stderr, code, _ := runExec(ctx, "screencap", []string{"-p", tmp}, cfg.State().Cwd, true)
-					if code != 0 {
-						err = fmt.Errorf("screencap failed (enable Android Accessibility bridge or ADB/root): %s", stderr)
-					}
-				case "windows":
-					ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $bmp.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()`, strings.ReplaceAll(tmp, "'", "''"))
-					choice := core.ResolveShell("powershell", "powershell")
-					exe, argv := core.BuildShellCommand(choice, ps)
-					_, stderr, code, _ := runExecOnCurrentDesktop(ctx, exe, argv, cfg.State().Cwd, true, core.ChildEnvironment())
-					if code != 0 {
-						err = fmt.Errorf("screenshot failed: %s", stderr)
-					}
-				case "darwin":
-					_, stderr, code, _ := runExec(ctx, "screencapture", []string{"-x", tmp}, cfg.State().Cwd, true)
-					if code != 0 {
-						err = fmt.Errorf("screencapture failed: %s", stderr)
-					}
-				default:
-					err = takeLinuxScreenshot(ctx, tmp)
-				}
-				if err != nil {
-					return core.ErrorResult(err)
-				}
-				data, err := os.ReadFile(tmp)
-				if err != nil {
-					return core.ErrorResult(err)
-				}
+				var data []byte
 				var imgW, imgH int
-				data, imgW, imgH = normalizePNGImage(data, maxWidth)
+				var err error
+				fastCaptured := false
+				if runtime.GOOS == "windows" {
+					if fastPNG, fw, fh, ferr := captureVirtualScreenPNGWindows(maxWidth); ferr == nil && len(fastPNG) > 0 {
+						data, imgW, imgH = fastPNG, fw, fh
+						fastCaptured = true
+					}
+				}
+				if !fastCaptured {
+					tmp := filepath.Join(os.TempDir(), fmt.Sprintf("localmcp-shot-%d.png", time.Now().UnixNano()))
+					defer os.Remove(tmp)
+
+					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					switch runtime.GOOS {
+					case "android":
+						_, stderr, code, _ := runExec(ctx, "screencap", []string{"-p", tmp}, cfg.State().Cwd, true)
+						if code != 0 {
+							err = fmt.Errorf("screencap failed (enable Android Accessibility bridge or ADB/root): %s", stderr)
+						}
+					case "windows":
+						ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $bmp.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()`, strings.ReplaceAll(tmp, "'", "''"))
+						choice := core.ResolveShell("powershell", "powershell")
+						exe, argv := core.BuildShellCommand(choice, ps)
+						_, stderr, code, _ := runExecOnCurrentDesktop(ctx, exe, argv, cfg.State().Cwd, true, core.ChildEnvironment())
+						if code != 0 {
+							err = fmt.Errorf("screenshot failed: %s", stderr)
+						}
+					case "darwin":
+						_, stderr, code, _ := runExec(ctx, "screencapture", []string{"-x", tmp}, cfg.State().Cwd, true)
+						if code != 0 {
+							err = fmt.Errorf("screencapture failed: %s", stderr)
+						}
+					default:
+						err = takeLinuxScreenshot(ctx, tmp)
+					}
+					if err != nil {
+						return core.ErrorResult(err)
+					}
+					data, err = os.ReadFile(tmp)
+					if err != nil {
+						return core.ErrorResult(err)
+					}
+					data, imgW, imgH = normalizePNGImage(data, maxWidth)
+				}
 				savedPath := ""
 				if rawSave != "" {
 					if !cfg.State().AllowWrites {

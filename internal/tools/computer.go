@@ -51,7 +51,7 @@ var computerCoreFields = []string{
 	"text", "keys", "key", "holdMs",
 	"restoreClipboard", "tool", "wait_ms",
 	"includeImage", "includeAudio", "includeBase64", "includeUiTree", "maxWidth", "savePath",
-	"voice", "muted", "after_seq", "keep_listening",
+	"voice", "muted", "after_seq", "keep_listening", "transcribe", "silence_ms",
 	"display", "include_strip", "wait_still", "still_quiet_ms", "still_timeout_ms", "capture", "capture_still",
 	"shape", "points", "color", "stroke", "fill", "line_width", "commands",
 	"speed", "yield_on_human",
@@ -206,6 +206,12 @@ func validateComputerMergedArgs(merged map[string]any) error {
 			return fmt.Errorf("maxWidth must be between 320 and 4096")
 		}
 	}
+	if _, exists := merged["silence_ms"]; exists {
+		sm := intArg(merged, "silence_ms", -1)
+		if sm != 0 && (sm < 120 || sm > 3000) {
+			return fmt.Errorf("silence_ms must be between 120 and 3000")
+		}
+	}
 	return nil
 }
 
@@ -282,6 +288,12 @@ func runDirectVoiceListenToolCall(
 	keepListening := boolArg(args, "keep_listening", true)
 	includeAudio := boolArg(args, "includeAudio", true)
 	includeBase64 := boolArg(args, "includeBase64", false)
+	silenceMs := max(0, intArg(args, "silence_ms", 0))
+	var transcribePtr *bool
+	if _, hasTr := args["transcribe"]; hasTr {
+		v := boolArg(args, "transcribe", false)
+		transcribePtr = &v
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+3*time.Second)
 	defer cancel()
@@ -289,6 +301,8 @@ func runDirectVoiceListenToolCall(
 		AfterSeq:      afterSeq,
 		Timeout:       timeout,
 		KeepListening: keepListening,
+		Transcribe:    transcribePtr,
+		SilenceMs:     silenceMs,
 	})
 	if err != nil {
 		return core.ErrorResult(err)
@@ -324,9 +338,14 @@ func runDirectVoiceListenToolCall(
 		"mimeType":             "audio/wav",
 		"audioBytes":           utt.AudioBytes,
 		"rms":                  utt.RMS,
+		"audioPrimary":         res.AudioPrimary,
+		"transcribeEnabled":    res.TranscribeEnabled,
 		"voiceLockActive":      utt.VoiceLockActive,
 		"voiceprintVerified":   utt.VoiceprintVerified,
 		"voiceprintSimilarity": utt.VoiceprintSimilarity,
+	}
+	if res.AudioPrimary {
+		meta["audioHint"] = "Speech transcription is disabled (audio-first mode); listen to the attached 16 kHz audio/wav block (or fetch mediaUrl) directly."
 	}
 	if utt.Transcript != "" {
 		meta["transcript"] = utt.Transcript
@@ -355,8 +374,8 @@ func runDirectVoiceListenToolCall(
 			DisplayID:    disp,
 			IncludeStrip: stripPtr,
 			WaitStill:    true,
-			Quiet:        120 * time.Millisecond,
-			Timeout:      1200 * time.Millisecond,
+			Quiet:        80 * time.Millisecond,
+			Timeout:      800 * time.Millisecond,
 		})
 		fcancel()
 		if ferr == nil && frame.ImageBase64 != "" {
@@ -605,8 +624,8 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				stripPtr = &v
 			}
 			disp := uint32(max(0, intArg(merged, "display", 0)))
-			quietMs := intArg(merged, "still_quiet_ms", 160)
-			timeoutMs := intArg(merged, "still_timeout_ms", 1800)
+			quietMs := intArg(merged, "still_quiet_ms", 80)
+			timeoutMs := intArg(merged, "still_timeout_ms", 900)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(max(timeoutMs, 500)+2000)*time.Millisecond)
 			defer cancel()
 			frame, err := mgr.CaptureStillFrame(ctx, skydive.CaptureFrameOptions{
@@ -646,8 +665,8 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					}
 					disp := uint32(max(0, intArg(merged, "display", 0)))
 					waitStill := boolArg(merged, "wait_still", true)
-					quietMs := intArg(merged, "still_quiet_ms", 160)
-					timeoutMs := intArg(merged, "still_timeout_ms", 1800)
+					quietMs := intArg(merged, "still_quiet_ms", 80)
+					timeoutMs := intArg(merged, "still_timeout_ms", 900)
 					ctx, cancel := context.WithTimeout(context.Background(), time.Duration(max(timeoutMs, 500)+2000)*time.Millisecond)
 					defer cancel()
 					frame, cerr := mgr.CaptureStillFrame(ctx, skydive.CaptureFrameOptions{
@@ -794,6 +813,9 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			speed, serr := parseSkydiveSpeed(strArg(merged, "speed"))
 			if serr != nil {
 				return core.ErrorResult(serr)
+			}
+			if speed == "" {
+				speed = skydive.Fast
 			}
 			disp := uint32(max(0, intArg(merged, "display", 0)))
 			yieldOnHuman := boolArg(merged, "yield_on_human", true)
@@ -1145,6 +1167,8 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"muted":            map[string]any{"type": "boolean", "description": "Mute or unmute microphone during active voice listening (action=mute)."},
 				"after_seq":        map[string]any{"type": "integer", "minimum": 0, "description": "Return next spoken utterance after utteranceSeq (action=listen)."},
 				"keep_listening":   map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
+				"transcribe":       map[string]any{"type": "boolean", "description": "Run local/configured ASR speech transcription on action=listen (default false / SKYDIVE_VOICE_TRANSCRIBE=0 so multimodal models rely directly on native 16 kHz audio/wav with <1ms commit latency)."},
+				"silence_ms":       map[string]any{"type": "integer", "minimum": 120, "maximum": 3000, "description": "Optional trailing-silence threshold in ms before VAD commits a spoken utterance on action=listen (default adaptive 320-380ms)."},
 				"display":          map[string]any{"type": "integer", "minimum": 0, "description": "Target display ID (0 = auto multi-display with right-edge thumbnail strip)."},
 				"include_strip":    map[string]any{"type": "boolean", "description": "Include Skydive's 128px right-edge multi-display thumbnail strip in screenshot/wait_still."},
 				"wait_still":       map[string]any{"type": "boolean", "description": "Wait for desktop frame stillness (ignoring cursor blink & spinners) before returning screenshot."},

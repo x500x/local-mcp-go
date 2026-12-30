@@ -10,3 +10,8 @@ import (
 func localOfflineTranscribeWAV(_ context.Context, _ []byte, _ string) (string, error) {
 	return "", errors.New("offline speech recognizer unavailable on this platform")
 }
+
+func prewarmHostTTS() {}
+
+func closeHostTTS() {}
+

@@ -74,6 +74,8 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				"voice":          map[string]any{"type": "boolean", "description": "Enable or disable zero-config MCP direct live voice listening (or toggle voice on an active sub-loop)."},
 				"muted":          map[string]any{"type": "boolean", "description": "Mute or unmute microphone during active voice mode."},
 				"keep_listening": map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
+				"transcribe":     map[string]any{"type": "boolean", "description": "Run local/configured ASR speech transcription on action=listen (default false / SKYDIVE_VOICE_TRANSCRIBE=0 so multimodal models rely directly on native 16 kHz audio/wav with <1ms commit latency)."},
+				"silence_ms":     map[string]any{"type": "integer", "minimum": 120, "maximum": 3000, "description": "Optional trailing-silence threshold in ms before VAD commits a spoken utterance on action=listen (default adaptive 320-380ms)."},
 				"includeAudio":   map[string]any{"type": "boolean", "description": "Include native MCP audio/wav block in action=listen response (default true)."},
 				"includeBase64":  map[string]any{"type": "boolean", "description": "Also include raw WAV dataBase64 in JSON metadata for text-only MCP channels (default false)."},
 				"savePath":       map[string]any{"type": "string", "description": "Optional path inside allowed roots to save the captured spoken WAV (action=listen)."},

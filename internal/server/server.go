@@ -85,6 +85,7 @@ func New(cfg *core.RuntimeConfig) *Server {
 			Speed:            skydive.Speed(st.SkydiveSpeed),
 			Display:          uint32(max(0, st.SkydiveDisplay)),
 			Voice:            st.SkydiveVoice,
+			VoiceTranscribe:  st.SkydiveVoiceTranscribe,
 			VoiceLock:        st.SkydiveVoiceLock,
 			VoiceThreshold:   st.SkydiveVoiceThreshold,
 			SystemAudioGuard: st.SkydiveSystemAudioGuard,

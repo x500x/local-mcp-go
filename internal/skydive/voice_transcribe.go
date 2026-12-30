@@ -30,18 +30,62 @@ const (
 
 // utteranceVAD segments a continuous 16 kHz mono s16le PCM stream (20ms frames) into discrete spoken utterances.
 type utteranceVAD struct {
-	noiseRMS float64
-	preRoll  [][]byte
-	active   bool
-	onset    int
-	silence  int
-	voiced   int
-	frames   int
-	buf      bytes.Buffer
+	noiseRMS            float64
+	preRoll             [][]byte
+	active              bool
+	onset               int
+	silence             int
+	voiced              int
+	frames              int
+	startFrames         int
+	minVoicedFrames     int
+	customSilenceFrames int
+	adaptiveFast        bool
+	buf                 bytes.Buffer
 }
 
 func newUtteranceVAD() *utteranceVAD {
-	return &utteranceVAD{noiseRMS: 0.003}
+	return &utteranceVAD{
+		noiseRMS:        0.003,
+		startFrames:     vadStartFrames,
+		minVoicedFrames: vadMinVoicedFrames,
+	}
+}
+
+// newFastDirectUtteranceVAD returns a low-latency VAD tuned for live MCP Direct Voice commands:
+// 80ms speech onset (4 frames), 160ms minimum voiced energy (8 frames), and adaptive 320ms-380ms trailing silence.
+func newFastDirectUtteranceVAD() *utteranceVAD {
+	return &utteranceVAD{
+		noiseRMS:        0.003,
+		startFrames:     4,
+		minVoicedFrames: 8,
+		adaptiveFast:    true,
+	}
+}
+
+func (v *utteranceVAD) setSilenceMs(ms int) {
+	if v == nil {
+		return
+	}
+	if ms <= 0 {
+		v.customSilenceFrames = 0
+		return
+	}
+	ms = max(120, min(3000, ms))
+	v.customSilenceFrames = max(6, (ms+10)/20)
+}
+
+func (v *utteranceVAD) targetSilenceFrames() int {
+	if v.customSilenceFrames > 0 {
+		return v.customSilenceFrames
+	}
+	if v.adaptiveFast {
+		if v.voiced >= 14 {
+			return 16 // 320ms once >=280ms of clear speech is heard
+		}
+		return 19 // 380ms for very short 1-2 syllable commands
+	}
+	return vadSilenceFrames
 }
 
 func (v *utteranceVAD) startThreshold() float64 {
@@ -63,7 +107,11 @@ func (v *utteranceVAD) feed(pcm16k []byte, rms float64) (utterance []byte, ready
 			if len(v.preRoll) > vadPreRollFrames {
 				v.preRoll = v.preRoll[len(v.preRoll)-vadPreRollFrames:]
 			}
-			if v.onset >= vadStartFrames {
+			startNeed := v.startFrames
+			if startNeed <= 0 {
+				startNeed = vadStartFrames
+			}
+			if v.onset >= startNeed {
 				v.active = true
 				v.silence = 0
 				v.voiced = v.onset
@@ -96,7 +144,7 @@ func (v *utteranceVAD) feed(pcm16k []byte, rms float64) (utterance []byte, ready
 		v.silence++
 	}
 
-	if v.silence >= vadSilenceFrames || v.frames >= vadMaxFrames {
+	if v.silence >= v.targetSilenceFrames() || v.frames >= vadMaxFrames {
 		return v.commit()
 	}
 	return nil, false
@@ -118,7 +166,11 @@ func (v *utteranceVAD) commit() ([]byte, bool) {
 	v.silence = 0
 	v.voiced = 0
 	v.frames = 0
-	if voiced < vadMinVoicedFrames || len(out) == 0 {
+	minVoiced := v.minVoicedFrames
+	if minVoiced <= 0 {
+		minVoiced = vadMinVoicedFrames
+	}
+	if voiced < minVoiced || len(out) == 0 {
 		return nil, false
 	}
 	return out, true

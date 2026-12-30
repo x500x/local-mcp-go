@@ -398,8 +398,13 @@ func queryOrUnmuteCaptureEndpoint(unmute bool) (supported bool, muted bool, volu
 	return supported, muted, volume
 }
 
-// inspectHostMicHealth inspects Windows microphone device count, privacy consent, and WASAPI endpoint mute/gain.
-func inspectHostMicHealth() MicHardwareHealth {
+var (
+	hostMicHealthCacheMu sync.Mutex
+	hostMicHealthCached  MicHardwareHealth
+	hostMicHealthAt      time.Time
+)
+
+func inspectHostMicHealthFresh() MicHardwareHealth {
 	cnt, _, devName := listWaveInDevices()
 	priv := isWindowsMicPrivacyAllowed()
 	sup, muted, vol := queryOrUnmuteCaptureEndpoint(false)
@@ -421,20 +426,37 @@ func inspectHostMicHealth() MicHardwareHealth {
 	case sup && vol < 0.05:
 		h.Issue = fmt.Sprintf("Windows 系统麦克风输入音量过低 (%.0f%%)", vol*100)
 	}
+	hostMicHealthCacheMu.Lock()
+	hostMicHealthCached = h
+	hostMicHealthAt = time.Now()
+	hostMicHealthCacheMu.Unlock()
 	return h
+}
+
+// inspectHostMicHealth inspects Windows microphone device count, privacy consent, and WASAPI endpoint mute/gain
+// with a short 5s TTL cache so Status() / Permission() / displays return in <0.5ms instead of ~90ms WASAPI COM round-trips.
+func inspectHostMicHealth() MicHardwareHealth {
+	hostMicHealthCacheMu.Lock()
+	if !hostMicHealthAt.IsZero() && time.Since(hostMicHealthAt) < 5*time.Second {
+		cached := hostMicHealthCached
+		hostMicHealthCacheMu.Unlock()
+		return cached
+	}
+	hostMicHealthCacheMu.Unlock()
+	return inspectHostMicHealthFresh()
 }
 
 // unmuteHostMicrophone unmutes Windows' default capture endpoints via WASAPI IAudioEndpointVolume and ensures usable input gain.
 func unmuteHostMicrophone() (MicHardwareHealth, error) {
 	cnt, _, _ := listWaveInDevices()
 	if cnt <= 0 {
-		return inspectHostMicHealth(), errors.New("未检测到 Windows 麦克风录音设备")
+		return inspectHostMicHealthFresh(), errors.New("未检测到 Windows 麦克风录音设备")
 	}
 	if !isWindowsMicPrivacyAllowed() {
-		return inspectHostMicHealth(), errors.New("Windows 麦克风隐私权限已关闭，请在「系统设置 -> 隐私和安全性 -> 麦克风」中允许桌面应用访问麦克风")
+		return inspectHostMicHealthFresh(), errors.New("Windows 麦克风隐私权限已关闭，请在「系统设置 -> 隐私和安全性 -> 麦克风」中允许桌面应用访问麦克风")
 	}
 	_, _, _ = queryOrUnmuteCaptureEndpoint(true)
-	after := inspectHostMicHealth()
+	after := inspectHostMicHealthFresh()
 	if after.Supported && after.EndpointMuted {
 		return after, errors.New("Windows 系统麦克风仍处于硬件静音锁定状态，请按键盘麦克风静音键（如 Fn+F4）或在系统声音设置中取消静音")
 	}

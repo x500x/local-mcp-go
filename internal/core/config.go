@@ -134,6 +134,7 @@ type ConfigState struct {
 	SkydiveSpeed            string
 	SkydiveDisplay          int
 	SkydiveVoice            bool
+	SkydiveVoiceTranscribe  bool
 	SkydiveVoiceLock        bool
 	SkydiveVoiceThreshold   float64
 	SkydiveSystemAudioGuard bool
@@ -586,6 +587,7 @@ var (
 		"SKYDIVE_ACCOUNT":                 {},
 		"SKYDIVE_HIDE_WINDOWS":            {},
 		"SKYDIVE_VOICE":                   {},
+		"SKYDIVE_VOICE_TRANSCRIBE":        {},
 		"SKYDIVE_VOICE_LOCK":              {},
 		"SKYDIVE_VOICE_THRESHOLD":         {},
 		"SKYDIVE_SYSTEM_AUDIO_GUARD":      {},
@@ -1084,6 +1086,7 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			SkydiveSpeed:            normalizeSkydiveSpeed(merged["SKYDIVE_SPEED"]),
 			SkydiveDisplay:          max(0, parseIntEnv(merged["SKYDIVE_DISPLAY"], 0)),
 			SkydiveVoice:            ParseEnvFlag(merged["SKYDIVE_VOICE"], false),
+			SkydiveVoiceTranscribe:  ParseEnvFlag(merged["SKYDIVE_VOICE_TRANSCRIBE"], false),
 			SkydiveVoiceLock:        ParseEnvFlag(merged["SKYDIVE_VOICE_LOCK"], false),
 			SkydiveVoiceThreshold:   normalizeSkydiveVoiceThreshold(merged["SKYDIVE_VOICE_THRESHOLD"]),
 			SkydiveSystemAudioGuard: ParseEnvFlag(merged["SKYDIVE_SYSTEM_AUDIO_GUARD"], true),
@@ -1287,6 +1290,7 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	rc.state.SkydiveSpeed = normalizeSkydiveSpeed(pickVal("SKYDIVE_SPEED"))
 	rc.state.SkydiveDisplay = max(0, parseIntEnv(pickVal("SKYDIVE_DISPLAY"), 0))
 	rc.state.SkydiveVoice = ParseEnvFlag(pickVal("SKYDIVE_VOICE"), false)
+	rc.state.SkydiveVoiceTranscribe = ParseEnvFlag(pickVal("SKYDIVE_VOICE_TRANSCRIBE"), false)
 	rc.state.SkydiveVoiceLock = ParseEnvFlag(pickVal("SKYDIVE_VOICE_LOCK"), false)
 	rc.state.SkydiveVoiceThreshold = normalizeSkydiveVoiceThreshold(pickVal("SKYDIVE_VOICE_THRESHOLD"))
 	rc.state.SkydiveSystemAudioGuard = ParseEnvFlag(pickVal("SKYDIVE_SYSTEM_AUDIO_GUARD"), true)
@@ -1755,6 +1759,11 @@ func (rc *RuntimeConfig) PersistToEnv() error {
 		existing["SKYDIVE_VOICE"] = "1"
 	} else if _, had := existing["SKYDIVE_VOICE"]; had {
 		existing["SKYDIVE_VOICE"] = "0"
+	}
+	if s.SkydiveVoiceTranscribe {
+		existing["SKYDIVE_VOICE_TRANSCRIBE"] = "1"
+	} else if _, had := existing["SKYDIVE_VOICE_TRANSCRIBE"]; had {
+		existing["SKYDIVE_VOICE_TRANSCRIBE"] = "0"
 	}
 	if s.SkydiveVoiceLock {
 		existing["SKYDIVE_VOICE_LOCK"] = "1"

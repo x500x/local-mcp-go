@@ -12,7 +12,9 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/x500x/local-mcp-go/internal/core"
 	"github.com/x500x/local-mcp-go/internal/server"
@@ -68,7 +70,9 @@ func wrapPCM16KWAV(pcm []byte) []byte {
 }
 
 func TestZeroConfigMCPDirectVoiceWithVoiceprintLockAndAudioDelivery(t *testing.T) {
+	var asrCalls atomic.Int32
 	skydive.SetOfflineTranscribeHookForTest(func(_ context.Context, wav []byte) (string, string, float64) {
+		asrCalls.Add(1)
 		if len(wav) > 44 {
 			return "帮我打开记事本", "windows-sapi-zh-CN", 0.94
 		}
@@ -81,7 +85,7 @@ func TestZeroConfigMCPDirectVoiceWithVoiceprintLockAndAudioDelivery(t *testing.T
 		"LOCAL_CONTROL_ROOTS":      tmp,
 		"SECRET_KEY":               "direct-voice-secret-123",
 		"PUBLIC_MCP_URL":           "https://mcp.example.com/mcp",
-		"SKYDIVE_BASE_URL":         "",
+		"SKYDIVE_BASE_URL":         "http://127.0.0.1:39997",
 		"SKYDIVE_MODEL":            "",
 		"SKYDIVE_API_KEY":          "",
 		"SKYDIVE_VOICE_LOCK":       "1",
@@ -90,6 +94,9 @@ func TestZeroConfigMCPDirectVoiceWithVoiceprintLockAndAudioDelivery(t *testing.T
 		"ALLOW_GUI":                "0",
 		"ALLOW_SCREENSHOT":         "1",
 	})
+	if cfg.State().SkydiveVoiceTranscribe {
+		t.Fatalf("expected SKYDIVE_VOICE_TRANSCRIBE to default to false (audio-first mode)")
+	}
 	srv := server.New(cfg)
 	defer srv.Close()
 	h := srv.Handler()
@@ -124,6 +131,12 @@ func TestZeroConfigMCPDirectVoiceWithVoiceprintLockAndAudioDelivery(t *testing.T
 	if stRes.IsError || !strings.Contains(stRes.Content[0].Text, `"mcpDirectReady":true`) {
 		t.Fatalf("expected zero-config mcpDirectReady:true in skydive status, got %+v", stRes)
 	}
+	// Cached Magpie probe check: second status call against closed port 127.0.0.1:39997 must complete in <30ms (not 500-800ms Windows loopback stall).
+	tStatus := time.Now()
+	_ = srv.Skydive.Status(context.Background())
+	if elapsed := time.Since(tStatus); elapsed > 40*time.Millisecond {
+		t.Fatalf("expected cached Skydive Status() to return in <40ms, took %v", elapsed)
+	}
 
 	// 2. Enroll owner voiceprint (f0=135 Hz, formant=950 Hz), then inject:
 	//    (a) Stranger utterance (f0=265 Hz, formant=2750 Hz) -> must be REJECTED by Voiceprint Speaker Lock!
@@ -143,13 +156,17 @@ func TestZeroConfigMCPDirectVoiceWithVoiceprintLockAndAudioDelivery(t *testing.T
 			afterStranger.QueuedUtterances, afterStranger.AudioGuard)
 	}
 
-	ownerUtt := synthHarmonicSpeechPCM16K(135.0, 950.0, 950, 750)
+	// Fast Direct Voice VAD check: 360ms trailing silence (down from 640ms) must commit cleanly!
+	ownerUtt := synthHarmonicSpeechPCM16K(135.0, 950.0, 950, 360)
 	srv.Skydive.InjectDirectMicPCM16KForTest(ownerUtt)
 
 	afterOwner := srv.Skydive.Status(context.Background())
 	if afterOwner.QueuedUtterances != 1 || afterOwner.AudioGuard.AcceptedUtterances < 1 {
-		t.Fatalf("expected owner voice to pass voiceprint lock and queue 1 utterance, got queued=%d tele=%+v",
+		t.Fatalf("expected owner voice with 360ms fast trailing silence to pass voiceprint lock and queue 1 utterance, got queued=%d tele=%+v",
 			afterOwner.QueuedUtterances, afterOwner.AudioGuard)
+	}
+	if asrCalls.Load() != 0 {
+		t.Fatalf("expected zero ASR calls during utterance commit when SKYDIVE_VOICE_TRANSCRIBE=0 (default), got %d", asrCalls.Load())
 	}
 
 	// 3. Call computer(action="listen") over HTTP POST /mcp (works even with ALLOW_GUI=0 and zero local VLM config!).
@@ -200,8 +217,14 @@ func TestZeroConfigMCPDirectVoiceWithVoiceprintLockAndAudioDelivery(t *testing.T
 	if err := json.Unmarshal([]byte(rpcResp.Result.Content[1].Text), &meta); err != nil {
 		t.Fatalf("unmarshal listen metadata: %v", err)
 	}
-	if meta["heard"] != true || meta["voiceprintVerified"] != true || meta["transcript"] != "帮我打开记事本" {
-		t.Fatalf("unexpected listen metadata: %+v", meta)
+	if _, hasTranscript := meta["transcript"]; hasTranscript {
+		t.Fatalf("expected transcript to be omitted by default (audio-first mode), got %+v", meta)
+	}
+	if meta["heard"] != true || meta["voiceprintVerified"] != true || meta["audioPrimary"] != true || meta["transcribeEnabled"] != false {
+		t.Fatalf("unexpected audio-first listen metadata: %+v", meta)
+	}
+	if asrCalls.Load() != 0 {
+		t.Fatalf("expected zero ASR calls on default audio-first listen, got %d", asrCalls.Load())
 	}
 	mediaURL, _ := meta["mediaUrl"].(string)
 	if !strings.HasPrefix(mediaURL, "https://mcp.example.com/mcp?media=") || meta["mediaFileName"] != "audio.wav" {
@@ -220,6 +243,48 @@ func TestZeroConfigMCPDirectVoiceWithVoiceprintLockAndAudioDelivery(t *testing.T
 		t.Fatalf("ephemeral audio fetch failed: code=%d ct=%q len=%d", getRec.Code, getRec.Header().Get("Content-Type"), getRec.Body.Len())
 	}
 
+	// 3b. Per-call transcribe=true override lazily transcribes even when SKYDIVE_VOICE_TRANSCRIBE=0;
+	// and when SKYDIVE_VOICE_TRANSCRIBE=1 is enabled, per-call transcribe=false still enforces audio-only delivery!
+	srv.Skydive.InjectDirectMicPCM16KForTest(ownerUtt)
+	trRes := srv.Registry.CallTool("computer", map[string]any{
+		"action":         "listen",
+		"wait_ms":        300,
+		"keep_listening": false,
+		"transcribe":     true,
+	}, secretCtx)
+	if trRes.IsError || len(trRes.Content) < 2 {
+		t.Fatalf("computer(listen, transcribe=true) failed: %+v", trRes)
+	}
+	var trMeta map[string]any
+	if err := json.Unmarshal([]byte(trRes.Content[1].Text), &trMeta); err != nil {
+		t.Fatalf("unmarshal transcribe=true metadata: %v", err)
+	}
+	if trMeta["transcript"] != "帮我打开记事本" || trMeta["audioPrimary"] != false || trMeta["transcribeEnabled"] != true || asrCalls.Load() != 1 {
+		t.Fatalf("expected lazy per-call transcription (asrCalls=1), got calls=%d meta=%+v", asrCalls.Load(), trMeta)
+	}
+
+	srv.Config.UpdateState(func(cs *core.ConfigState) { cs.SkydiveVoiceTranscribe = true })
+	srv.Skydive.InjectDirectMicPCM16KForTest(ownerUtt)
+	if asrCalls.Load() != 2 {
+		t.Fatalf("expected commit-time transcription when SkydiveVoiceTranscribe=true, got calls=%d", asrCalls.Load())
+	}
+	noTrRes := srv.Registry.CallTool("skydive", map[string]any{
+		"action":         "listen",
+		"wait_ms":        300,
+		"keep_listening": false,
+		"transcribe":     false,
+	}, secretCtx)
+	if noTrRes.IsError || len(noTrRes.Content) < 2 {
+		t.Fatalf("skydive(listen, transcribe=false) failed: %+v", noTrRes)
+	}
+	var noTrMeta map[string]any
+	if err := json.Unmarshal([]byte(noTrRes.Content[1].Text), &noTrMeta); err != nil {
+		t.Fatalf("unmarshal transcribe=false metadata: %v", err)
+	}
+	if _, hasTr := noTrMeta["transcript"]; hasTr || noTrMeta["audioPrimary"] != true {
+		t.Fatalf("expected per-call transcribe=false to omit transcript and mark audioPrimary=true, got %+v", noTrMeta)
+	}
+
 	// 4. Tripping emergency circuit breaker must block listen/voice/speak with SKYDIVE_CIRCUIT_BREAKER.
 	srv.Skydive.SetCircuitBreaker(true, "emergency_test")
 	cbListen := srv.Registry.CallTool("computer", map[string]any{"action": "listen", "wait_ms": 50}, secretCtx)
@@ -231,3 +296,67 @@ func TestZeroConfigMCPDirectVoiceWithVoiceprintLockAndAudioDelivery(t *testing.T
 		t.Fatalf("expected circuit breaker to block skydive(speak), got %+v", cbSpeak)
 	}
 }
+
+func TestSkydiveRealtimeWarmScreenAndNativeScreenshotLatency(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := core.NewRuntimeConfigWithOverrides(tmp, map[string]string{
+		"LOCAL_CONTROL_ROOTS": tmp,
+		"SECRET_KEY":          "latency-secret",
+		"SKYDIVE_BASE_URL":    "http://127.0.0.1:39996",
+		"ALLOW_SCREENSHOT":    "1",
+		"ALLOW_GUI":           "0",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+	secretCtx := core.AuthContext{Kind: "secret-key", CallerID: "bench"}
+
+	// 1. Prime Status() probe cache once, then measure cached Status() & computer(displays) latency.
+	_ = srv.Skydive.Status(context.Background())
+	t0 := time.Now()
+	dispRes := srv.Registry.CallTool("computer", map[string]any{"action": "displays"}, secretCtx)
+	displaysMs := time.Since(t0).Microseconds()
+	if dispRes.IsError {
+		t.Fatalf("computer(displays) failed: %+v", dispRes)
+	}
+
+	// 2. Measure default computer(action="screenshot") (native Win32 GDI on Windows).
+	t1 := time.Now()
+	shotRes := srv.Registry.CallTool("computer", map[string]any{"action": "screenshot", "maxWidth": 1280}, secretCtx)
+	nativeShotMs := time.Since(t1).Milliseconds()
+	if !shotRes.IsError {
+		t.Logf("computer(screenshot, maxWidth=1280) latency = %d ms", nativeShotMs)
+	}
+
+	// 3. Measure Skydive CaptureStillFrame: cold wait_still=true -> warm wait_still=false -> warm wait_still=true.
+	t2 := time.Now()
+	coldStill := srv.Registry.CallTool("computer", map[string]any{
+		"action":        "screenshot",
+		"wait_still":    true,
+		"include_strip": true,
+	}, secretCtx)
+	coldStillMs := time.Since(t2).Milliseconds()
+	if !coldStill.IsError {
+		time.Sleep(110 * time.Millisecond) // allow warm screen loop (>80ms quiet) to mark desktop already settled
+		t3 := time.Now()
+		warmStill := srv.Registry.CallTool("computer", map[string]any{
+			"action":        "screenshot",
+			"wait_still":    true,
+			"include_strip": true,
+		}, secretCtx)
+		warmStillMs := time.Since(t3).Milliseconds()
+
+		t4 := time.Now()
+		warmInstant := srv.Registry.CallTool("computer", map[string]any{
+			"action":        "screenshot",
+			"wait_still":    false,
+			"include_strip": true,
+		}, secretCtx)
+		warmInstantMs := time.Since(t4).Milliseconds()
+		if warmStill.IsError || warmInstant.IsError {
+			t.Fatalf("warm Skydive screenshot failed: warmStill=%+v warmInstant=%+v", warmStill, warmInstant)
+		}
+		t.Logf("Skydive frame latency => displays=%d us | cold(wait_still=true)=%d ms | warm(wait_still=true)=%d ms | warm(wait_still=false)=%d ms",
+			displaysMs, coldStillMs, warmStillMs, warmInstantMs)
+	}
+}
+

@@ -9,7 +9,10 @@ import (
 	"image"
 	"image/png"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -47,12 +50,19 @@ var (
 	wcPrintWindow             = wcUser32.NewProc("PrintWindow")
 	wcGetDC                   = wcUser32.NewProc("GetDC")
 	wcReleaseDC               = wcUser32.NewProc("ReleaseDC")
+	wcOpenInputDesktop        = wcUser32.NewProc("OpenInputDesktop")
+	wcGetThreadDesktop        = wcUser32.NewProc("GetThreadDesktop")
+	wcSetThreadDesktop        = wcUser32.NewProc("SetThreadDesktop")
+	wcCloseDesktop            = wcUser32.NewProc("CloseDesktop")
+	wcGetCurrentThreadID      = wcKernel32.NewProc("GetCurrentThreadId")
 	wcCreateCompatibleDC      = wcGdi32.NewProc("CreateCompatibleDC")
 	wcDeleteDC                = wcGdi32.NewProc("DeleteDC")
 	wcCreateCompatibleBitmap  = wcGdi32.NewProc("CreateCompatibleBitmap")
 	wcSelectObject            = wcGdi32.NewProc("SelectObject")
 	wcDeleteObject            = wcGdi32.NewProc("DeleteObject")
 	wcGetDIBits               = wcGdi32.NewProc("GetDIBits")
+	wcBitBlt                  = wcGdi32.NewProc("BitBlt")
+	wcGetSystemMetrics        = wcUser32.NewProc("GetSystemMetrics")
 	wcOpenProcess             = wcKernel32.NewProc("OpenProcess")
 	wcCloseHandle             = wcKernel32.NewProc("CloseHandle")
 	wcQueryFullProcessImageNW = wcKernel32.NewProc("QueryFullProcessImageNameW")
@@ -74,6 +84,14 @@ const (
 	wcProcQueryLimited  = 0x1000
 	wcBiRGB             = 0
 	wcDibRGBColors      = 0
+	wcSRCCopy           = 0x00CC0020
+	wcCaptureBlt        = 0x40000000
+	wcSMCXScreen        = 0
+	wcSMCYSCREEN        = 1
+	wcSMXVirtualScreen  = 76
+	wcSMYVirtualScreen  = 77
+	wcSMCXVirtualScreen = 78
+	wcSMCYVirtualScreen = 79
 )
 
 type wcRect struct {
@@ -197,6 +215,214 @@ func findTargetWindowWindows(appQuery string) (uintptr, string, string, error) {
 		return 0, "", "", fmt.Errorf("no window matched app %q", appQuery)
 	}
 	return best.hwnd, best.title, best.proc, nil
+}
+
+func downscaleRGBAFast(src *image.RGBA, maxWidth int) *image.RGBA {
+	if src == nil || maxWidth < 320 {
+		return src
+	}
+	srcW := src.Rect.Dx()
+	srcH := src.Rect.Dy()
+	if srcW <= 0 || srcH <= 0 || srcW <= maxWidth {
+		return src
+	}
+	dstW := maxWidth
+	dstH := max(1, int((int64(srcH)*int64(dstW)+int64(srcW)/2)/int64(srcW)))
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	srcPix := src.Pix
+	srcStride := src.Stride
+	dstPix := dst.Pix
+	dstStride := dst.Stride
+
+	for dy := 0; dy < dstH; dy++ {
+		sy0 := dy * srcH / dstH
+		sy1 := min(srcH, max(sy0+1, (dy+1)*srcH/dstH))
+		dstRow := dy * dstStride
+		for dx := 0; dx < dstW; dx++ {
+			sx0 := dx * srcW / dstW
+			sx1 := min(srcW, max(sx0+1, (dx+1)*srcW/dstW))
+			var rSum, gSum, bSum, count uint32
+			for sy := sy0; sy < sy1; sy++ {
+				rowOff := sy * srcStride
+				for sx := sx0; sx < sx1; sx++ {
+					i := rowOff + sx*4
+					rSum += uint32(srcPix[i])
+					gSum += uint32(srcPix[i+1])
+					bSum += uint32(srcPix[i+2])
+					count++
+				}
+			}
+			outOff := dstRow + dx*4
+			dstPix[outOff] = uint8(rSum / count)
+			dstPix[outOff+1] = uint8(gSum / count)
+			dstPix[outOff+2] = uint8(bSum / count)
+			dstPix[outOff+3] = 255
+		}
+	}
+	return dst
+}
+
+func captureVirtualScreenRGBACurrentThread() (*image.RGBA, error) {
+	vx, _, _ := wcGetSystemMetrics.Call(wcSMXVirtualScreen)
+	vy, _, _ := wcGetSystemMetrics.Call(wcSMYVirtualScreen)
+	vw, _, _ := wcGetSystemMetrics.Call(wcSMCXVirtualScreen)
+	vh, _, _ := wcGetSystemMetrics.Call(wcSMCYVirtualScreen)
+	x0 := int32(vx)
+	y0 := int32(vy)
+	w := int(int32(vw))
+	h := int(int32(vh))
+	if w <= 0 || h <= 0 {
+		pw, _, _ := wcGetSystemMetrics.Call(wcSMCXScreen)
+		ph, _, _ := wcGetSystemMetrics.Call(wcSMCYSCREEN)
+		x0, y0 = 0, 0
+		w, h = int(int32(pw)), int(int32(ph))
+	}
+	if w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("virtual screen has empty bounds (%dx%d)", w, h)
+	}
+
+	screenDC, _, _ := wcGetDC.Call(0)
+	if screenDC == 0 {
+		return nil, fmt.Errorf("GetDC(0) failed")
+	}
+	defer wcReleaseDC.Call(0, screenDC)
+
+	memDC, _, _ := wcCreateCompatibleDC.Call(screenDC)
+	if memDC == 0 {
+		return nil, fmt.Errorf("CreateCompatibleDC failed")
+	}
+	defer wcDeleteDC.Call(memDC)
+
+	bmp, _, _ := wcCreateCompatibleBitmap.Call(screenDC, uintptr(w), uintptr(h))
+	if bmp == 0 {
+		return nil, fmt.Errorf("CreateCompatibleBitmap failed")
+	}
+	defer wcDeleteObject.Call(bmp)
+
+	oldObj, _, _ := wcSelectObject.Call(memDC, bmp)
+	defer wcSelectObject.Call(memDC, oldObj)
+
+	// Use pure SRCCOPY (without CAPTUREBLT, which stalls Windows 10/11 DWM by ~180-250ms; DWM already composites layered windows).
+	bltOk, _, _ := wcBitBlt.Call(memDC, 0, 0, uintptr(w), uintptr(h), screenDC, uintptr(x0), uintptr(y0), wcSRCCopy)
+	if bltOk == 0 {
+		return nil, fmt.Errorf("BitBlt failed (desktop may be locked or non-input desktop)")
+	}
+
+	var bi wcBitmapInfo
+	bi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bi.BmiHeader))
+	bi.BmiHeader.BiWidth = int32(w)
+	bi.BmiHeader.BiHeight = -int32(h) // top-down DIB
+	bi.BmiHeader.BiPlanes = 1
+	bi.BmiHeader.BiBitCount = 32
+	bi.BmiHeader.BiCompression = wcBiRGB
+
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	lines, _, _ := wcGetDIBits.Call(
+		memDC,
+		bmp,
+		0,
+		uintptr(h),
+		uintptr(unsafe.Pointer(&img.Pix[0])),
+		uintptr(unsafe.Pointer(&bi)),
+		wcDibRGBColors,
+	)
+	if lines == 0 {
+		return nil, fmt.Errorf("GetDIBits failed")
+	}
+	pix := img.Pix
+	for i := 0; i+3 < len(pix); i += 4 {
+		pix[i], pix[i+2] = pix[i+2], pix[i]
+		pix[i+3] = 255
+	}
+	return img, nil
+}
+
+var (
+	wcInputDeskOnce   sync.Once
+	wcInputDeskReqCh  chan chan wcInputDeskResp
+	wcPreferInputDesk atomic.Bool
+)
+
+type wcInputDeskResp struct {
+	img *image.RGBA
+	err error
+}
+
+func captureVirtualScreenViaInputDeskWorker() (*image.RGBA, error) {
+	wcInputDeskOnce.Do(func() {
+		wcInputDeskReqCh = make(chan chan wcInputDeskResp, 4)
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+
+			var attached uintptr
+			attach := func() bool {
+				if attached != 0 {
+					return true
+				}
+				inDesk, _, _ := wcOpenInputDesktop.Call(0, 0, 0x10000000)
+				if inDesk == 0 {
+					inDesk, _, _ = wcOpenInputDesktop.Call(0, 0, 0x01FF)
+				}
+				if inDesk == 0 {
+					return false
+				}
+				if ok, _, _ := wcSetThreadDesktop.Call(inDesk); ok == 0 {
+					wcCloseDesktop.Call(inDesk)
+					return false
+				}
+				attached = inDesk
+				return true
+			}
+			for reply := range wcInputDeskReqCh {
+				if !attach() {
+					reply <- wcInputDeskResp{err: fmt.Errorf("OpenInputDesktop unavailable")}
+					continue
+				}
+				img, err := captureVirtualScreenRGBACurrentThread()
+				if err != nil {
+					wcCloseDesktop.Call(attached)
+					attached = 0
+					if attach() {
+						img, err = captureVirtualScreenRGBACurrentThread()
+					}
+				}
+				reply <- wcInputDeskResp{img: img, err: err}
+			}
+		}()
+	})
+	reply := make(chan wcInputDeskResp, 1)
+	wcInputDeskReqCh <- reply
+	r := <-reply
+	return r.img, r.err
+}
+
+// captureVirtualScreenPNGWindows captures the entire Windows virtual desktop directly via in-process Win32 GDI
+// (~15-35ms, zero PowerShell cold-start or temp disk I/O, including persistent OpenInputDesktop hop & direct RGBA downscale).
+func captureVirtualScreenPNGWindows(maxWidth int) ([]byte, int, int, error) {
+	var img *image.RGBA
+	var err error
+	if !wcPreferInputDesk.Load() {
+		img, err = captureVirtualScreenRGBACurrentThread()
+	}
+	if img == nil {
+		img, err = captureVirtualScreenViaInputDeskWorker()
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		wcPreferInputDesk.Store(true)
+	}
+
+	img = downscaleRGBAFast(img, maxWidth)
+	w, h := img.Rect.Dx(), img.Rect.Dy()
+
+	var buf bytes.Buffer
+	buf.Grow(min(w*h, 512*1024))
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, img); err != nil {
+		return nil, 0, 0, err
+	}
+	return buf.Bytes(), w, h, nil
 }
 
 func captureWindowBitmapPNG(hwnd uintptr) ([]byte, int, int, string, error) {

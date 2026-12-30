@@ -315,7 +315,7 @@ func (h *winHost) winMicCaptureLoop(ctx context.Context, done chan struct{}, hwi
 
 	nextIdx := 0
 	for ctx.Err() == nil {
-		_, _, _ = pWaitForSingleObject.Call(ev, 40)
+		_, _, _ = pWaitForSingleObject.Call(ev, 20)
 		if ctx.Err() != nil {
 			return
 		}
@@ -405,45 +405,66 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 }
 `
 
+func (d *winTTSDaemon) ensureStartedLocked() error {
+	if d.cmd != nil && d.stdin != nil && d.stdout != nil {
+		return nil
+	}
+	ps, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command", psTTSWorkerScript)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: winNoWindow}
+	inPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	outPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	d.cmd = cmd
+	d.stdin = inPipe
+	d.stdout = bufio.NewReaderSize(outPipe, 512*1024)
+	return nil
+}
+
+func (d *winTTSDaemon) resetLocked() {
+	if d.stdin != nil {
+		_ = d.stdin.Close()
+		d.stdin = nil
+	}
+	if d.cmd != nil && d.cmd.Process != nil {
+		_ = d.cmd.Process.Kill()
+		_ = d.cmd.Wait()
+	}
+	d.cmd = nil
+	d.stdout = nil
+}
+
+func prewarmHostTTS() {
+	sharedWinTTS.mu.Lock()
+	defer sharedWinTTS.mu.Unlock()
+	_ = sharedWinTTS.ensureStartedLocked()
+}
+
+func closeHostTTS() {
+	sharedWinTTS.mu.Lock()
+	defer sharedWinTTS.mu.Unlock()
+	sharedWinTTS.resetLocked()
+}
+
 func (d *winTTSDaemon) synthesize(ctx context.Context, text string) ([]byte, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.cmd == nil || d.stdin == nil || d.stdout == nil {
-		ps, err := exec.LookPath("powershell.exe")
-		if err != nil {
-			return nil, err
-		}
-		cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command", psTTSWorkerScript)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: winNoWindow}
-		inPipe, err := cmd.StdinPipe()
-		if err != nil {
-			return nil, err
-		}
-		outPipe, err := cmd.StdoutPipe()
-		if err != nil {
-			return nil, err
-		}
-		if err := cmd.Start(); err != nil {
-			return nil, err
-		}
-		d.cmd = cmd
-		d.stdin = inPipe
-		d.stdout = bufio.NewReaderSize(outPipe, 512*1024)
+	if err := d.ensureStartedLocked(); err != nil {
+		return nil, err
 	}
-
-	resetLocked := func() {
-		if d.stdin != nil {
-			_ = d.stdin.Close()
-			d.stdin = nil
-		}
-		if d.cmd != nil && d.cmd.Process != nil {
-			_ = d.cmd.Process.Kill()
-			_ = d.cmd.Wait()
-		}
-		d.cmd = nil
-		d.stdout = nil
-	}
+	resetLocked := d.resetLocked
 
 	lang := "en"
 	if containsCJK(text) {

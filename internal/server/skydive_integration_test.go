@@ -234,6 +234,7 @@ func TestSkydiveSubsystemComputerFusionGuardsAndAdminOpsPanel(t *testing.T) {
 		"speed":            "fast",
 		"display":          0,
 		"voice":            true,
+		"voiceTranscribe":  true,
 		"voiceLock":        true,
 		"voiceThreshold":   0.83,
 		"systemAudioGuard": false,
@@ -250,7 +251,7 @@ func TestSkydiveSubsystemComputerFusionGuardsAndAdminOpsPanel(t *testing.T) {
 		t.Fatalf("POST /api/ui/skydive/config failed: %d %s", cfgRec.Code, cfgRec.Body.String())
 	}
 	stCfg := srv.Config.State()
-	if !stCfg.SkydiveHideWindows || !stCfg.SkydiveVoice || stCfg.SkydiveVoiceThreshold != 0.83 || stCfg.SkydiveSystemAudioGuard || stCfg.SkydiveTranscribeModel != "workbuddy/workbuddy-transcribe" {
+	if !stCfg.SkydiveHideWindows || !stCfg.SkydiveVoice || !stCfg.SkydiveVoiceTranscribe || stCfg.SkydiveVoiceThreshold != 0.83 || stCfg.SkydiveSystemAudioGuard || stCfg.SkydiveTranscribeModel != "workbuddy/workbuddy-transcribe" {
 		t.Fatalf("unexpected state after /api/ui/skydive/config: %+v", stCfg)
 	}
 
@@ -266,6 +267,7 @@ func TestSkydiveSubsystemComputerFusionGuardsAndAdminOpsPanel(t *testing.T) {
 		"SKYDIVE_SPEED=fast",
 		"SKYDIVE_MEMORY=0",
 		"SKYDIVE_VOICE=1",
+		"SKYDIVE_VOICE_TRANSCRIBE=1",
 		"SKYDIVE_HIDE_WINDOWS=1",
 		"SKYDIVE_VOICE_THRESHOLD=0.83",
 		"SKYDIVE_SYSTEM_AUDIO_GUARD=0",

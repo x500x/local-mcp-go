@@ -1777,6 +1777,14 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
               </div>
               <input id="skydiveSystemAudioGuardCheck" type="checkbox" checked onchange="applySkydiveGuardQuick()" style="width:18px;height:18px;cursor:pointer" />
             </div>
+
+            <div class="row" style="margin-top:6px">
+              <div>
+                <div class="row-title">附带本地语音转写文本 (SKYDIVE_VOICE_TRANSCRIBE)</div>
+                <div class="row-desc">默认关闭（音频优先极速模式）：关闭时不执行本地 ASR 转写、不输出 transcript 字段，断句入队延迟 &lt;1ms，强制上游多模态大模型直接听取原生 16 kHz audio/wav 语音；仅在对接无原生音频理解能力的纯文本模型时开启</div>
+              </div>
+              <input id="skydiveVoiceTranscribeCheck" type="checkbox" onchange="applySkydiveGuardQuick()" style="width:18px;height:18px;cursor:pointer" />
+            </div>
           </div>
         </div>
 
@@ -6576,6 +6584,8 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
     }
     var sag = document.getElementById('skydiveSystemAudioGuardCheck');
     if (sag) sag.checked = s.systemAudioGuard !== false;
+    var vtc = document.getElementById('skydiveVoiceTranscribeCheck');
+    if (vtc) vtc.checked = !!s.voiceTranscribe;
     var rem = document.getElementById('skydiveRememberCheck');
     if (rem) rem.checked = s.remember !== false;
     var hwc = document.getElementById('skydiveHideWindowsCheck');
@@ -6644,6 +6654,7 @@ async function saveSkydiveConfig() {
       speed: document.getElementById('skydiveSpeedSelect')?.value || 'balanced',
       display: parseInt(document.getElementById('skydiveDisplaySelect')?.value || '0', 10) || 0,
       voice: !!document.getElementById('skydiveVoiceCheck')?.checked,
+      voiceTranscribe: !!document.getElementById('skydiveVoiceTranscribeCheck')?.checked,
       voiceLock: !!document.getElementById('skydiveVoiceLockCheck')?.checked,
       voiceThreshold: parseFloat(document.getElementById('skydiveVoiceThresholdRange')?.value || '0.78') || 0.78,
       systemAudioGuard: !!document.getElementById('skydiveSystemAudioGuardCheck')?.checked,
@@ -6747,7 +6758,8 @@ async function applySkydiveGuardQuick() {
     var payload = {
       voiceLock: !!document.getElementById('skydiveVoiceLockCheck')?.checked,
       voiceThreshold: parseFloat(document.getElementById('skydiveVoiceThresholdRange')?.value || '0.78') || 0.78,
-      systemAudioGuard: !!document.getElementById('skydiveSystemAudioGuardCheck')?.checked
+      systemAudioGuard: !!document.getElementById('skydiveSystemAudioGuardCheck')?.checked,
+      voiceTranscribe: !!document.getElementById('skydiveVoiceTranscribeCheck')?.checked
     };
     var r = await api('/api/ui/skydive/config', {
       method: 'POST',

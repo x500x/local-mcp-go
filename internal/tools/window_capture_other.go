@@ -27,6 +27,10 @@ type WindowCaptureMeta struct {
 	Method   string `json:"captureMethod,omitempty"`
 }
 
+func captureVirtualScreenPNGWindows(_ int) ([]byte, int, int, error) {
+	return nil, 0, 0, fmt.Errorf("windows virtual screen capture unsupported on %s", runtime.GOOS)
+}
+
 func captureSingleWindow(ctx context.Context, windowID int64, appQuery string) ([]byte, WindowCaptureMeta, error) {
 	switch runtime.GOOS {
 	case "darwin":

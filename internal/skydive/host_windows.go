@@ -44,6 +44,10 @@ var (
 	pIsWindowVisible               = wUser32.NewProc("IsWindowVisible")
 	pGetDC                         = wUser32.NewProc("GetDC")
 	pReleaseDC                     = wUser32.NewProc("ReleaseDC")
+	pOpenInputDesktop              = wUser32.NewProc("OpenInputDesktop")
+	pGetThreadDesktop              = wUser32.NewProc("GetThreadDesktop")
+	pSetThreadDesktop              = wUser32.NewProc("SetThreadDesktop")
+	pCloseDesktop                  = wUser32.NewProc("CloseDesktop")
 	pSetWindowsHookExW             = wUser32.NewProc("SetWindowsHookExW")
 	pUnhookWindowsHookEx           = wUser32.NewProc("UnhookWindowsHookEx")
 	pCallNextHookEx                = wUser32.NewProc("CallNextHookEx")
@@ -309,41 +313,53 @@ func (h *winHost) Permission(p Permission, _ bool) Grant {
 	return h.permissionWin(p)
 }
 
+var (
+	enumDisplaysMu      sync.Mutex
+	enumDisplaysScratch []Display
+	enumDisplaysIdx     uint32
+	enumDisplaysCBOnce  = sync.OnceValue(func() uintptr {
+		return syscall.NewCallback(func(hMon uintptr, _ uintptr, _ uintptr, _ uintptr) uintptr {
+			var mi wMonitorInfoEx
+			mi.CbSize = uint32(unsafe.Sizeof(mi))
+			ret, _, _ := pGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+			if ret == 0 {
+				return 1
+			}
+			w := float64(mi.RcMonitor.Right - mi.RcMonitor.Left)
+			ht := float64(mi.RcMonitor.Bottom - mi.RcMonitor.Top)
+			if w <= 0 || ht <= 0 {
+				return 1
+			}
+			enumDisplaysIdx++
+			name := syscall.UTF16ToString(mi.SzDevice[:])
+			if name == "" {
+				name = fmt.Sprintf("Display %d", enumDisplaysIdx)
+			}
+			id := uint32(hMon & 0x7fffffff)
+			if id == 0 {
+				id = enumDisplaysIdx
+			}
+			enumDisplaysScratch = append(enumDisplaysScratch, Display{
+				ID:     id,
+				Name:   name,
+				Main:   (mi.DwFlags & 1) != 0,
+				Rect:   Rect{X: float64(mi.RcMonitor.Left), Y: float64(mi.RcMonitor.Top), W: w, H: ht},
+				Pixels: 1.0,
+			})
+			return 1
+		})
+	})
+)
+
 func (h *winHost) Displays() []Display {
 	ensureWinDPIAware()
-	var list []Display
-	var idx uint32
-	cb := syscall.NewCallback(func(hMon uintptr, _ uintptr, _ uintptr, _ uintptr) uintptr {
-		var mi wMonitorInfoEx
-		mi.CbSize = uint32(unsafe.Sizeof(mi))
-		ret, _, _ := pGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
-		if ret == 0 {
-			return 1
-		}
-		w := float64(mi.RcMonitor.Right - mi.RcMonitor.Left)
-		ht := float64(mi.RcMonitor.Bottom - mi.RcMonitor.Top)
-		if w <= 0 || ht <= 0 {
-			return 1
-		}
-		idx++
-		name := syscall.UTF16ToString(mi.SzDevice[:])
-		if name == "" {
-			name = fmt.Sprintf("Display %d", idx)
-		}
-		id := uint32(hMon & 0x7fffffff)
-		if id == 0 {
-			id = idx
-		}
-		list = append(list, Display{
-			ID:     id,
-			Name:   name,
-			Main:   (mi.DwFlags & 1) != 0,
-			Rect:   Rect{X: float64(mi.RcMonitor.Left), Y: float64(mi.RcMonitor.Top), W: w, H: ht},
-			Pixels: 1.0,
-		})
-		return 1
-	})
+	cb := enumDisplaysCBOnce()
+	enumDisplaysMu.Lock()
+	enumDisplaysScratch = enumDisplaysScratch[:0]
+	enumDisplaysIdx = 0
 	_, _, _ = pEnumDisplayMonitors.Call(0, 0, cb, 0)
+	list := slices.Clone(enumDisplaysScratch)
+	enumDisplaysMu.Unlock()
 	if len(list) == 0 {
 		cx, _, _ := pGetSystemMetrics.Call(smCxScreen)
 		cy, _, _ := pGetSystemMetrics.Call(smCyScreen)
@@ -385,15 +401,7 @@ func (h *winHost) Displays() []Display {
 	return list
 }
 
-func captureRectRGBA(r Rect) (*image.RGBA, error) {
-	w := int(math.Round(r.W))
-	ht := int(math.Round(r.H))
-	if w <= 0 || ht <= 0 {
-		return nil, errors.New("empty display bounds")
-	}
-	x0 := int32(math.Round(r.X))
-	y0 := int32(math.Round(r.Y))
-
+func captureRectRGBAOnCurrentThread(w, ht int, x0, y0 int32) (*image.RGBA, error) {
 	screenDC, _, _ := pGetDC.Call(0)
 	if screenDC == 0 {
 		return nil, errors.New("GetDC(0) failed")
@@ -448,6 +456,95 @@ func captureRectRGBA(r Rect) (*image.RGBA, error) {
 		pix[i+3] = 255
 	}
 	return img, nil
+}
+
+type inputDeskCaptureReq struct {
+	w, ht  int
+	x0, y0 int32
+	reply  chan inputDeskCaptureResp
+}
+
+type inputDeskCaptureResp struct {
+	img *image.RGBA
+	err error
+}
+
+var (
+	inputDeskWorkerOnce sync.Once
+	inputDeskWorkerCh   chan inputDeskCaptureReq
+	preferInputDeskHop  atomic.Bool
+)
+
+func captureViaInputDesktopWorker(w, ht int, x0, y0 int32) (*image.RGBA, error) {
+	inputDeskWorkerOnce.Do(func() {
+		inputDeskWorkerCh = make(chan inputDeskCaptureReq, 4)
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+
+			var attachedDesk uintptr
+			attach := func() bool {
+				if attachedDesk != 0 {
+					return true
+				}
+				inDesk, _, _ := pOpenInputDesktop.Call(0, 0, 0x10000000)
+				if inDesk == 0 {
+					inDesk, _, _ = pOpenInputDesktop.Call(0, 0, 0x01FF)
+				}
+				if inDesk == 0 {
+					return false
+				}
+				if ok, _, _ := pSetThreadDesktop.Call(inDesk); ok == 0 {
+					pCloseDesktop.Call(inDesk)
+					return false
+				}
+				attachedDesk = inDesk
+				return true
+			}
+
+			for req := range inputDeskWorkerCh {
+				if !attach() {
+					req.reply <- inputDeskCaptureResp{err: errors.New("BitBlt failed and OpenInputDesktop unavailable")}
+					continue
+				}
+				img, err := captureRectRGBAOnCurrentThread(req.w, req.ht, req.x0, req.y0)
+				if err != nil {
+					// Input desktop may have switched (e.g. lock/unlock); re-open once.
+					pCloseDesktop.Call(attachedDesk)
+					attachedDesk = 0
+					if attach() {
+						img, err = captureRectRGBAOnCurrentThread(req.w, req.ht, req.x0, req.y0)
+					}
+				}
+				req.reply <- inputDeskCaptureResp{img: img, err: err}
+			}
+		}()
+	})
+	reply := make(chan inputDeskCaptureResp, 1)
+	inputDeskWorkerCh <- inputDeskCaptureReq{w: w, ht: ht, x0: x0, y0: y0, reply: reply}
+	res := <-reply
+	return res.img, res.err
+}
+
+func captureRectRGBA(r Rect) (*image.RGBA, error) {
+	w := int(math.Round(r.W))
+	ht := int(math.Round(r.H))
+	if w <= 0 || ht <= 0 {
+		return nil, errors.New("empty display bounds")
+	}
+	x0 := int32(math.Round(r.X))
+	y0 := int32(math.Round(r.Y))
+
+	if !preferInputDeskHop.Load() {
+		if img, err := captureRectRGBAOnCurrentThread(w, ht, x0, y0); err == nil {
+			return img, nil
+		}
+	}
+	img, err := captureViaInputDesktopWorker(w, ht, x0, y0)
+	if err == nil {
+		preferInputDeskHop.Store(true)
+	}
+	return img, err
 }
 
 func (h *winHost) StartScreen(d Display, f Frame, beside []Thumb, fps, bitrate int, hide []uint32) error {
@@ -516,7 +613,7 @@ func (h *winHost) captureLoop(ctx context.Context, done chan struct{}, fps int, 
 
 	interval := time.Second / time.Duration(max(fps, 1))
 	if !videoMode {
-		interval = 80 * time.Millisecond
+		interval = 40 * time.Millisecond
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -731,12 +828,28 @@ func (h *winHost) Still(ctx context.Context, quiet, most time.Duration) ([]byte,
 	}
 	h.mu.Lock()
 	d, f, beside := h.activeD, h.activeF, slices.Clone(h.beside)
+	capturing := h.capturing
 	shapes := h.canvas.Shapes()
+	freshImg := h.lastImg
+	freshAt := h.lastAt
 	thumbsCopy := make(map[uint32]*image.RGBA, len(h.thumbs))
 	for k, v := range h.thumbs {
 		thumbsCopy[k] = v
 	}
 	h.mu.Unlock()
+
+	// Reuse warm captureLoop frame directly when fresh (<160ms old) and no unrendered ink shapes exist,
+	// eliminating GDI BitBlt contention with the 25-FPS background stillness tracker.
+	maxReuseAge := 25 * time.Millisecond
+	if capturing {
+		maxReuseAge = 160 * time.Millisecond
+	}
+	if freshImg != nil && len(shapes) == 0 && freshImg.Rect.Dx() == f.W && freshImg.Rect.Dy() == f.H && time.Since(freshAt) <= maxReuseAge {
+		jpg, err := EncodeFrameJPEG(freshImg)
+		if err == nil {
+			return jpg, freshAt, nil
+		}
+	}
 
 	if f.W <= 0 || f.H <= 0 {
 		ds := h.Displays()

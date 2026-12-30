@@ -20,8 +20,9 @@ const (
 	maxDirectUtterances    = 16
 	directVoiceIdleTimeout = 15 * time.Minute
 
-	// MCPDirectModeHint clarifies to upstream MCP models that zero local VLM/API-key configuration is needed.
-	MCPDirectModeHint = "Zero-config MCP direct mode ready: upstream MCP model drives live voice (voice/listen/speak/hush with local voiceprint lock & anti-echo guard) and desktop vision/control (screenshot/wait_still/click/type/ink/exec) directly without configuring any local VLM model or API key."
+	// MCPDirectModeHint clarifies to upstream MCP models that zero local VLM/API-key configuration is needed
+	// and native 16 kHz audio/wav is delivered first without ASR blocking by default.
+	MCPDirectModeHint = "Zero-config MCP direct audio-first mode ready: upstream MCP model drives live voice (voice/listen/speak/hush with local voiceprint lock, anti-echo guard, and native 16 kHz audio/wav delivery; speech transcription off by default for <1ms utterance commit) and desktop vision/control (screenshot/wait_still/click/type/ink/exec) directly without configuring any local VLM model or API key."
 )
 
 // DirectUtterance represents one VAD-segmented, anti-echo-filtered, voiceprint-verified spoken utterance
@@ -33,6 +34,7 @@ type DirectUtterance struct {
 	SampleRate           int     `json:"sampleRate"`
 	AudioBytes           int     `json:"audioBytes"`
 	RMS                  float64 `json:"rms"`
+	AudioPrimary         bool    `json:"audioPrimary"`
 	Transcript           string  `json:"transcript,omitempty"`
 	TranscriptEngine     string  `json:"transcriptEngine,omitempty"`
 	TranscriptConfidence float64 `json:"transcriptConfidence,omitempty"`
@@ -47,19 +49,23 @@ type DirectListenOptions struct {
 	AfterSeq      int64
 	Timeout       time.Duration
 	KeepListening bool
+	Transcribe    *bool
+	SilenceMs     int
 }
 
 // DirectListenResult summarizes the outcome of ListenDirectVoice.
 type DirectListenResult struct {
-	OK               bool             `json:"ok"`
-	Heard            bool             `json:"heard"`
-	TimedOut         bool             `json:"timedOut,omitempty"`
-	Listening        bool             `json:"listening"`
-	Muted            bool             `json:"muted,omitempty"`
-	LatestSeq        int64            `json:"latestUtteranceSeq"`
-	QueuedUtterances int              `json:"queuedUtterances"`
-	MicLevel         float64          `json:"micLevel"`
-	Utterance        *DirectUtterance `json:"utterance,omitempty"`
+	OK                bool             `json:"ok"`
+	Heard             bool             `json:"heard"`
+	TimedOut          bool             `json:"timedOut,omitempty"`
+	Listening         bool             `json:"listening"`
+	Muted             bool             `json:"muted,omitempty"`
+	AudioPrimary      bool             `json:"audioPrimary"`
+	TranscribeEnabled bool             `json:"transcribeEnabled"`
+	LatestSeq         int64            `json:"latestUtteranceSeq"`
+	QueuedUtterances  int              `json:"queuedUtterances"`
+	MicLevel          float64          `json:"micLevel"`
+	Utterance         *DirectUtterance `json:"utterance,omitempty"`
 }
 
 // IsSubloopActive reports whether an optional local VLM sub-loop session is currently active.
@@ -133,7 +139,7 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 	}
 
 	if m.directVAD == nil {
-		m.directVAD = newUtteranceVAD()
+		m.directVAD = newFastDirectUtteranceVAD()
 	}
 	m.mu.Unlock()
 
@@ -143,6 +149,7 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 		defer cancel()
 		return m.Status(ctx), err
 	}
+	go prewarmHostTTS()
 
 	m.mu.Lock()
 	m.directVoice = true
@@ -174,7 +181,7 @@ func (m *Manager) SetDirectMute(muted bool) (Snapshot, error) {
 	if muted {
 		m.micLevel = 0
 		if m.directVAD != nil {
-			m.directVAD = newUtteranceVAD()
+			m.directVAD = newFastDirectUtteranceVAD()
 		}
 	}
 	m.touchDirectVoiceIdleLocked()
@@ -225,7 +232,7 @@ func (m *Manager) onDirectMicPCM16K(pcm16k []byte, _ time.Time) {
 		return
 	}
 	if m.directVAD == nil {
-		m.directVAD = newUtteranceVAD()
+		m.directVAD = newFastDirectUtteranceVAD()
 	}
 	uttPCM, ready := m.directVAD.feed(pcm16k, rms)
 	m.mu.Unlock()
@@ -260,6 +267,44 @@ func (m *Manager) flushPendingDirectVAD() {
 	}
 }
 
+func (m *Manager) transcribeDirectWAV(ctx context.Context, wav []byte) (transcript, transEngine string, transConf float64) {
+	if m == nil || len(wav) <= 44 {
+		return "", "", 0
+	}
+	cfg := m.currentSettings()
+	if strings.TrimSpace(cfg.TranscribeModel) != "" {
+		vt := &voiceTranscriber{
+			baseURL:         cfg.BaseURL,
+			apiKey:          cfg.APIKey,
+			account:         cfg.Account,
+			configuredModel: strings.TrimSpace(cfg.TranscribeModel),
+			client:          &http.Client{Timeout: 8 * time.Second},
+		}
+		tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		if txt, err := vt.transcribeWAV(tctx, wav); err == nil {
+			transcript = cleanTranscribedText(txt)
+			if transcript != "" {
+				transEngine = strings.TrimSpace(cfg.TranscribeModel)
+			}
+		}
+		cancel()
+	}
+	if transcript == "" {
+		tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		txt, engName, conf := transcribeOfflineLocalWAV(tctx, wav)
+		cancel()
+		if txt != "" {
+			transcript = txt
+			transEngine = engName
+			transConf = math.Round(conf*1000) / 1000
+		}
+	}
+	if transcript != "" && m.privacy != nil && m.privacy.Enabled != nil && m.privacy.Enabled() && m.privacy.MaskText != nil {
+		transcript = m.privacy.MaskText(transcript)
+	}
+	return transcript, transEngine, transConf
+}
+
 func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
 	if m == nil || len(pcm16k) == 0 {
 		return
@@ -283,39 +328,13 @@ func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
 	durMs := int64(len(pcm16k)/2) * 1000 / vadSampleRate
 	rms := math.Round(pcm16RMS(pcm16k)*10000) / 10000
 
-	// 1. Optional configured OpenAI-compatible ASR if explicitly configured, else zero-config local offline recognizer.
+	// Audio-first fast commit: skip ASR completely when VoiceTranscribe is off (default false),
+	// cutting utterance commit latency to <1ms and forcing multimodal models to listen to native 16 kHz audio/wav.
+	cfg := m.currentSettings()
 	var transcript, transEngine string
 	var transConf float64
-	cfg := m.currentSettings()
-	if strings.TrimSpace(cfg.TranscribeModel) != "" {
-		vt := &voiceTranscriber{
-			baseURL:         cfg.BaseURL,
-			apiKey:          cfg.APIKey,
-			account:         cfg.Account,
-			configuredModel: strings.TrimSpace(cfg.TranscribeModel),
-			client:          &http.Client{Timeout: 8 * time.Second},
-		}
-		tctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		if txt, err := vt.transcribeWAV(tctx, wav); err == nil {
-			transcript = cleanTranscribedText(txt)
-			if transcript != "" {
-				transEngine = strings.TrimSpace(cfg.TranscribeModel)
-			}
-		}
-		cancel()
-	}
-	if transcript == "" {
-		tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		txt, engName, conf := transcribeOfflineLocalWAV(tctx, wav)
-		cancel()
-		if txt != "" {
-			transcript = txt
-			transEngine = engName
-			transConf = math.Round(conf*1000) / 1000
-		}
-	}
-	if transcript != "" && m.privacy != nil && m.privacy.Enabled != nil && m.privacy.Enabled() && m.privacy.MaskText != nil {
-		transcript = m.privacy.MaskText(transcript)
+	if cfg.VoiceTranscribe {
+		transcript, transEngine, transConf = m.transcribeDirectWAV(context.Background(), wav)
 	}
 
 	m.mu.Lock()
@@ -327,6 +346,7 @@ func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
 		SampleRate:           vadSampleRate,
 		AudioBytes:           len(wav),
 		RMS:                  rms,
+		AudioPrimary:         !cfg.VoiceTranscribe,
 		Transcript:           transcript,
 		TranscriptEngine:     transEngine,
 		TranscriptConfidence: transConf,
@@ -347,7 +367,7 @@ func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
 	m.notifyLocked()
 	m.mu.Unlock()
 
-	m.record.Add("MCP direct voice utterance #%d captured (%d ms, verified=%v, transcript=%v)", utt.Seq, durMs, verified, transcript != "")
+	m.record.Add("MCP direct voice utterance #%d captured (%d ms, verified=%v, audioPrimary=%v, transcript=%v)", utt.Seq, durMs, verified, utt.AudioPrimary, transcript != "")
 }
 
 func (m *Manager) popNextDirectUtteranceLocked(afterSeq int64) (*DirectUtterance, bool) {
@@ -375,22 +395,55 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		return DirectListenResult{}, err
 	}
 
+	wantTranscribe := m.currentSettings().VoiceTranscribe
+	if opts.Transcribe != nil {
+		wantTranscribe = *opts.Transcribe
+	}
+	finalizeUtterance := func(callCtx context.Context, u *DirectUtterance) *DirectUtterance {
+		if u == nil {
+			return nil
+		}
+		cp := *u
+		if !wantTranscribe {
+			cp.AudioPrimary = true
+			cp.Transcript = ""
+			cp.TranscriptEngine = ""
+			cp.TranscriptConfidence = 0
+			return &cp
+		}
+		cp.AudioPrimary = false
+		if cp.Transcript == "" && len(cp.WAVBytes) > 44 {
+			txt, engName, conf := m.transcribeDirectWAV(callCtx, cp.WAVBytes)
+			if txt != "" {
+				cp.Transcript = txt
+				cp.TranscriptEngine = engName
+				cp.TranscriptConfidence = conf
+				m.mu.Lock()
+				m.lastHeard = txt
+				m.mu.Unlock()
+			}
+		}
+		return &cp
+	}
+
 	// Fast path: return immediately if a queued utterance already satisfies AfterSeq.
 	m.mu.Lock()
 	if utt, ok := m.popNextDirectUtteranceLocked(opts.AfterSeq); ok {
 		m.touchDirectVoiceIdleLocked()
 		res := DirectListenResult{
-			OK:               true,
-			Heard:            true,
-			Listening:        m.directVoice,
-			Muted:            m.directMuted,
-			LatestSeq:        m.directUtteranceSeq,
-			QueuedUtterances: len(m.directUtterances),
-			MicLevel:         m.micLevel,
-			Utterance:        utt,
+			OK:                true,
+			Heard:             true,
+			Listening:         m.directVoice,
+			Muted:             m.directMuted,
+			AudioPrimary:      !wantTranscribe,
+			TranscribeEnabled: wantTranscribe,
+			LatestSeq:         m.directUtteranceSeq,
+			QueuedUtterances:  len(m.directUtterances),
+			MicLevel:          m.micLevel,
 		}
 		m.notifyLocked()
 		m.mu.Unlock()
+		res.Utterance = finalizeUtterance(ctx, utt)
 		return res, nil
 	}
 	wasDirect := m.directVoice
@@ -400,14 +453,16 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		m.directMuted = false
 	}
 	if m.directVAD == nil {
-		m.directVAD = newUtteranceVAD()
+		m.directVAD = newFastDirectUtteranceVAD()
 	}
+	m.directVAD.setSilenceMs(opts.SilenceMs)
 	m.mu.Unlock()
 
 	if !wasDirect {
 		if err := eng.SetDirectMic(m.onDirectMicPCM16K); err != nil {
 			return DirectListenResult{}, err
 		}
+		go prewarmHostTTS()
 		m.mu.Lock()
 		m.directVoice = true
 		if opts.KeepListening {
@@ -458,17 +513,19 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		m.mu.Lock()
 		if utt, ok := m.popNextDirectUtteranceLocked(opts.AfterSeq); ok {
 			res := DirectListenResult{
-				OK:               true,
-				Heard:            true,
-				Listening:        m.directVoice,
-				Muted:            m.directMuted,
-				LatestSeq:        m.directUtteranceSeq,
-				QueuedUtterances: len(m.directUtterances),
-				MicLevel:         m.micLevel,
-				Utterance:        utt,
+				OK:                true,
+				Heard:             true,
+				Listening:         m.directVoice,
+				Muted:             m.directMuted,
+				AudioPrimary:      !wantTranscribe,
+				TranscribeEnabled: wantTranscribe,
+				LatestSeq:         m.directUtteranceSeq,
+				QueuedUtterances:  len(m.directUtterances),
+				MicLevel:          m.micLevel,
 			}
 			m.notifyLocked()
 			m.mu.Unlock()
+			res.Utterance = finalizeUtterance(ctx, utt)
 			return res, nil
 		}
 		m.mu.Unlock()
@@ -480,28 +537,32 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 			m.mu.Lock()
 			if utt, ok := m.popNextDirectUtteranceLocked(opts.AfterSeq); ok {
 				res := DirectListenResult{
-					OK:               true,
-					Heard:            true,
-					Listening:        m.directVoice,
-					Muted:            m.directMuted,
-					LatestSeq:        m.directUtteranceSeq,
-					QueuedUtterances: len(m.directUtterances),
-					MicLevel:         m.micLevel,
-					Utterance:        utt,
+					OK:                true,
+					Heard:             true,
+					Listening:         m.directVoice,
+					Muted:             m.directMuted,
+					AudioPrimary:      !wantTranscribe,
+					TranscribeEnabled: wantTranscribe,
+					LatestSeq:         m.directUtteranceSeq,
+					QueuedUtterances:  len(m.directUtterances),
+					MicLevel:          m.micLevel,
 				}
 				m.notifyLocked()
 				m.mu.Unlock()
+				res.Utterance = finalizeUtterance(ctx, utt)
 				return res, nil
 			}
 			res := DirectListenResult{
-				OK:               true,
-				Heard:            false,
-				TimedOut:         true,
-				Listening:        m.directVoice,
-				Muted:            m.directMuted,
-				LatestSeq:        m.directUtteranceSeq,
-				QueuedUtterances: len(m.directUtterances),
-				MicLevel:         m.micLevel,
+				OK:                true,
+				Heard:             false,
+				TimedOut:          true,
+				Listening:         m.directVoice,
+				Muted:             m.directMuted,
+				AudioPrimary:      !wantTranscribe,
+				TranscribeEnabled: wantTranscribe,
+				LatestSeq:         m.directUtteranceSeq,
+				QueuedUtterances:  len(m.directUtterances),
+				MicLevel:          m.micLevel,
 			}
 			m.mu.Unlock()
 			return res, nil

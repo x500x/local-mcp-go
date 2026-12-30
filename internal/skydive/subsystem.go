@@ -341,15 +341,14 @@ func (m *Manager) SubsystemTopology(ctx context.Context) DisplaysTopology {
 		return DisplaysTopology{Platform: PlatformName()}
 	}
 	snap := m.Status(ctx)
-	m.mu.Lock()
-	host := m.host
-	m.mu.Unlock()
-
-	var ds []Display
-	if host != nil {
-		ds = host.Displays()
-	} else {
-		ds = snap.Displays
+	ds := snap.Displays
+	if len(ds) == 0 {
+		m.mu.Lock()
+		host := m.host
+		m.mu.Unlock()
+		if host != nil {
+			ds = host.Displays()
+		}
 	}
 	sh, hasShot := shotOf(ds, snap.Settings.Display, 0)
 	views := make([]DisplayView, 0, len(ds))
@@ -438,25 +437,22 @@ func (m *Manager) CaptureStillFrame(ctx context.Context, opts CaptureFrameOption
 	}
 	thumbs := sh.thumbs(sh.frame)
 	if !sessionLive {
-		if err := host.StartScreen(sh.Display, sh.frame, thumbs, 15, 0, nil); err != nil {
+		if err := m.ensureWarmScreenDirectLocked(host, sh, thumbs); err != nil {
 			return CapturedFrame{}, err
 		}
-		defer host.StopScreen()
 	}
 
 	quiet := opts.Quiet
 	timeout := opts.Timeout
 	if !opts.WaitStill {
 		quiet = 0
-		if timeout <= 0 {
-			timeout = 400 * time.Millisecond
-		}
+		timeout = 0
 	} else {
 		if quiet <= 0 {
-			quiet = 160 * time.Millisecond
+			quiet = 80 * time.Millisecond
 		}
 		if timeout <= 0 {
-			timeout = 1800 * time.Millisecond
+			timeout = 900 * time.Millisecond
 		}
 	}
 	started := time.Now()
