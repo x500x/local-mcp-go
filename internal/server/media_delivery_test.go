@@ -263,25 +263,29 @@ func TestDesktopFallbackPNGDownscaleAndEphemeralHTTPMediaBridge(t *testing.T) {
 		t.Fatalf("unmarshal text metadata: %v", err)
 	}
 	mediaURL, _ := meta["mediaUrl"].(string)
+	mediaFileName, _ := meta["mediaFileName"].(string)
 	viewHint, _ := meta["viewHint"].(string)
-	if !strings.HasPrefix(mediaURL, "https://mcp.example.com/sub/mcp/media/") || !strings.HasSuffix(mediaURL, "/diagram.png") {
-		t.Fatalf("unexpected mediaUrl: %q", mediaURL)
+	if !strings.HasPrefix(mediaURL, "https://mcp.example.com/sub/mcp?media=") {
+		t.Fatalf("expected exact-path ?media=<token> default mediaUrl, got %q", mediaURL)
 	}
-	if !strings.Contains(viewHint, "view_file") {
-		t.Fatalf("expected viewHint to guide text-only bridge to view_file, got %q", viewHint)
+	if mediaFileName != "diagram.png" {
+		t.Fatalf("expected mediaFileName=diagram.png, got %q", mediaFileName)
+	}
+	if !strings.Contains(viewHint, "view_file") || !strings.Contains(viewHint, "mediaFileName") {
+		t.Fatalf("expected viewHint to guide text-only bridge with mediaFileName & view_file, got %q", viewHint)
 	}
 
-	// 3. Simulate cloud sandbox curl fetching mediaUrl WITHOUT X-Secret-Key or Bearer token (even under QUICK_TUNNEL=1!).
+	// 3. Simulate cloud sandbox curl fetching default mediaUrl (?media=<token> on exact /sub/mcp path) WITHOUT X-Secret-Key or Bearer token (even under QUICK_TUNNEL=1!).
 	parsedURL, err := url.Parse(mediaURL)
 	if err != nil {
 		t.Fatalf("parse mediaUrl: %v", err)
 	}
-	fetchReq := httptest.NewRequest(http.MethodGet, parsedURL.Path, nil)
+	fetchReq := httptest.NewRequest(http.MethodGet, parsedURL.RequestURI(), nil)
 	fetchReq.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)")
 	fetchRec := httptest.NewRecorder()
 	h.ServeHTTP(fetchRec, fetchReq)
 	if fetchRec.Code != http.StatusOK {
-		t.Fatalf("unauthenticated sandbox GET %s failed: %d %s", parsedURL.Path, fetchRec.Code, fetchRec.Body.String())
+		t.Fatalf("unauthenticated sandbox GET %s failed: %d %s", parsedURL.RequestURI(), fetchRec.Code, fetchRec.Body.String())
 	}
 	if ct := fetchRec.Header().Get("Content-Type"); ct != "image/png" {
 		t.Fatalf("expected Content-Type image/png, got %q", ct)
@@ -294,14 +298,13 @@ func TestDesktopFallbackPNGDownscaleAndEphemeralHTTPMediaBridge(t *testing.T) {
 		t.Fatalf("fetched ephemeral media bytes (%d) != original PNG (%d)", len(gotBody), len(origPNG))
 	}
 
-	// 4. Also verify ?media=<token> fallback on exact /sub/mcp path works.
-	parts := strings.Split(strings.TrimPrefix(parsedURL.Path, "/sub/mcp/media/"), "/")
-	tok := parts[0]
-	queryReq := httptest.NewRequest(http.MethodGet, "/sub/mcp?media="+tok, nil)
-	queryRec := httptest.NewRecorder()
-	h.ServeHTTP(queryRec, queryReq)
-	if queryRec.Code != http.StatusOK || !bytes.Equal(queryRec.Body.Bytes(), origPNG) {
-		t.Fatalf("?media=<token> fallback failed: code=%d len=%d", queryRec.Code, queryRec.Body.Len())
+	// 4. Also verify subpath /sub/mcp/media/<token>/<filename> compatibility alias works.
+	tok := parsedURL.Query().Get("media")
+	subpathReq := httptest.NewRequest(http.MethodGet, "/sub/mcp/media/"+tok+"/diagram.png", nil)
+	subpathRec := httptest.NewRecorder()
+	h.ServeHTTP(subpathRec, subpathReq)
+	if subpathRec.Code != http.StatusOK || !bytes.Equal(subpathRec.Body.Bytes(), origPNG) {
+		t.Fatalf("subpath /media/<token> alias failed: code=%d len=%d", subpathRec.Code, subpathRec.Body.Len())
 	}
 
 	// 5. Invalid/wrong token must return 404.
@@ -347,12 +350,15 @@ func TestDesktopFallbackPNGDownscaleAndEphemeralHTTPMediaBridge(t *testing.T) {
 	if shotMeta["width"] != float64(400) || shotMeta["height"] != float64(200) {
 		t.Fatalf("expected downscaled 400x200 screenshot metadata, got %+v", shotMeta)
 	}
+	if shotMeta["mediaFileName"] != "screenshot.png" {
+		t.Fatalf("expected mediaFileName=screenshot.png, got %+v", shotMeta["mediaFileName"])
+	}
 	shotMediaURL, _ := shotMeta["mediaUrl"].(string)
 	shotParsed, err := url.Parse(shotMediaURL)
-	if err != nil || !strings.HasPrefix(shotMediaURL, "https://mcp.example.com/sub/mcp/media/") {
+	if err != nil || !strings.HasPrefix(shotMediaURL, "https://mcp.example.com/sub/mcp?media=") {
 		t.Fatalf("invalid screenshot mediaUrl: %q err=%v", shotMediaURL, err)
 	}
-	shotFetchReq := httptest.NewRequest(http.MethodGet, shotParsed.Path, nil)
+	shotFetchReq := httptest.NewRequest(http.MethodGet, shotParsed.RequestURI(), nil)
 	shotFetchRec := httptest.NewRecorder()
 	h.ServeHTTP(shotFetchRec, shotFetchReq)
 	if shotFetchRec.Code != http.StatusOK {

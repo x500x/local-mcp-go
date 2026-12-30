@@ -24,7 +24,7 @@ const (
 	// TextOnlyMediaBridgeHint guides text-only MCP bridges (such as cloud connectors that drop
 	// ContentItem{Type:"image"|"audio"|"resource"} and forward only text blocks) to fetch the
 	// post-masking ephemeral mediaUrl and open it with their native file/image viewer tool.
-	TextOnlyMediaBridgeHint = "If your MCP connector stripped the native image/audio block and only delivered text metadata, download mediaUrl into your sandbox (setting User-Agent 'Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)') and open the saved file with your image/file viewer tool (such as view_file) to inspect the actual visual/audio content directly."
+	TextOnlyMediaBridgeHint = "If your MCP connector stripped the native image/audio block and only delivered text metadata, download mediaUrl into your sandbox using mediaFileName's extension (e.g. curl -sSL -A 'Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)' '<mediaUrl>' -o /tmp/<mediaFileName>) and open /tmp/<mediaFileName> with your image/file viewer tool (such as view_file) to inspect the actual visual/audio content directly."
 )
 
 type ephemeralMediaEntry struct {
@@ -264,9 +264,10 @@ func SanitizeToolResultForWire(res ToolResult) ToolResult {
 }
 
 // EnrichToolResultForHTTP sanitizes res and, for HTTP /mcp tool calls returning binary media,
-// mints short-lived capability URLs under <baseMcpEndpoint>/media/<token>/<filename> and injects
-// mediaUrl + viewHint into the accompanying text metadata block while keeping Content[0] intact
-// for native multimodal MCP clients.
+// mints short-lived capability URLs on the exact MCP endpoint (<baseMcpEndpoint>?media=<token>)
+// so reverse proxies/tunnels (e.g. FRP/Nginx) forwarding only exact /mcp work out of the box,
+// and injects mediaUrl + mediaFileName + viewHint into the accompanying text metadata block
+// while keeping Content[0] intact for native multimodal MCP clients.
 func (c *EphemeralMediaCache) EnrichToolResultForHTTP(res ToolResult, baseMcpEndpoint string, forceTextFallback bool) ToolResult {
 	res = SanitizeToolResultForWire(res)
 	if c == nil || res.IsError || len(res.Content) == 0 {
@@ -297,8 +298,13 @@ func (c *EphemeralMediaCache) EnrichToolResultForHTTP(res ToolResult, baseMcpEnd
 		}
 	}
 
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+	}
 	var urls []string
 	primaryMime := ""
+	primaryFileName := ""
 	for _, item := range res.Content {
 		var b64, mimeType, itemHint string
 		switch item.Type {
@@ -333,8 +339,9 @@ func (c *EphemeralMediaCache) EnrichToolResultForHTTP(res ToolResult, baseMcpEnd
 		}
 		if primaryMime == "" {
 			primaryMime = mimeType
+			primaryFileName = normName
 		}
-		urls = append(urls, base+"/media/"+tok+"/"+url.PathEscape(normName))
+		urls = append(urls, base+sep+"media="+tok)
 	}
 	if len(urls) == 0 {
 		return res
@@ -353,6 +360,11 @@ func (c *EphemeralMediaCache) EnrichToolResultForHTTP(res ToolResult, baseMcpEnd
 			if _, exists := parsedMeta["mediaUrl"]; !exists {
 				parsedMeta["mediaUrl"] = urls[0]
 			}
+			if primaryFileName != "" {
+				if _, exists := parsedMeta["mediaFileName"]; !exists {
+					parsedMeta["mediaFileName"] = primaryFileName
+				}
+			}
 			if len(urls) > 1 {
 				parsedMeta["mediaUrls"] = urls
 			}
@@ -365,13 +377,14 @@ func (c *EphemeralMediaCache) EnrichToolResultForHTTP(res ToolResult, baseMcpEnd
 			}
 		} else {
 			cpContent[textIdx].Text = strings.TrimSpace(cpContent[textIdx].Text) +
-				fmt.Sprintf("\nmediaUrl: %s (expires in %ds) — %s", urls[0], ttlSec, TextOnlyMediaBridgeHint)
+				fmt.Sprintf("\nmediaUrl: %s (fileName: %s, expires in %ds) — %s", urls[0], primaryFileName, ttlSec, TextOnlyMediaBridgeHint)
 		}
 	} else if forceTextFallback {
 		fallback := map[string]any{
 			"ok":                true,
 			"mimeType":          primaryMime,
 			"mediaUrl":          urls[0],
+			"mediaFileName":     primaryFileName,
 			"mediaExpiresInSec": ttlSec,
 			"viewHint":          TextOnlyMediaBridgeHint,
 		}
