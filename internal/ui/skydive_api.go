@@ -202,12 +202,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 				core.SendJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "ALLOW_GUI=1 and ALLOW_SCREENSHOT=1 are required"}, nil)
 				return true
 			}
-		case "voice":
-			if body.On && (!st.AllowGui || !st.AllowScreenshot) {
-				core.SendJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "ALLOW_GUI=1 and ALLOW_SCREENSHOT=1 are required"}, nil)
-				return true
-			}
-		case "mute", "pause", "stop", "end", "reject", "clear", "speed", "display", "letgo":
+		case "voice", "mute", "pause", "stop", "end", "reject", "clear", "speed", "display", "letgo":
 		default:
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "unsupported subsystem ops order (chat text injection is disabled in /admin)"}, nil)
 			return true
@@ -215,7 +210,25 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 		body.Do = do
 		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 		defer cancel()
-		snap := u.skydive.Order(ctx, body)
+		var snap skydive.Snapshot
+		if !u.skydive.IsSubloopActive() && (do == "voice" || do == "mute" || do == "stop" || do == "end") {
+			var oerr error
+			switch do {
+			case "voice":
+				snap, oerr = u.skydive.SetDirectVoice(body.On)
+			case "mute":
+				snap, oerr = u.skydive.SetDirectMute(body.On)
+			case "stop", "end":
+				u.skydive.HushDirectVoice()
+				snap, oerr = u.skydive.SetDirectVoice(false)
+			}
+			if oerr != nil {
+				core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": oerr.Error(), "skydive": snap}, nil)
+				return true
+			}
+		} else {
+			snap = u.skydive.Order(ctx, body)
+		}
 		core.SendJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,
 			"skydive":  snap,

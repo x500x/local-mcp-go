@@ -88,6 +88,12 @@ type Snapshot struct {
 	Voice           bool                `json:"voice"`
 	Muted           bool                `json:"muted"`
 	MicLevel        float64             `json:"micLevel"`
+	McpDirectReady     bool             `json:"mcpDirectReady"`
+	McpVoiceReady      bool             `json:"mcpVoiceReady"`
+	DirectVoice        bool             `json:"directVoice"`
+	QueuedUtterances   int              `json:"queuedUtterances,omitempty"`
+	LatestUtteranceSeq int64            `json:"latestUtteranceSeq,omitempty"`
+	ModeHint           string           `json:"modeHint,omitempty"`
 	Voiceprint      VoiceprintStatus    `json:"voiceprint"`
 	AudioGuard      AudioGuardTelemetry `json:"audioGuard"`
 	MicHealth       MicHardwareHealth   `json:"micHealth"`
@@ -178,6 +184,14 @@ type Manager struct {
 	directPressed  bool
 	directKeyed    time.Time
 	directLastEsc  time.Time
+
+	directVoice           bool
+	directVoicePersistent bool
+	directMuted           bool
+	directVoiceTimer      *time.Timer
+	directVAD             *utteranceVAD
+	directUtteranceSeq    int64
+	directUtterances      []DirectUtterance
 }
 
 // NewManager creates a Skydive Manager storing 30-day task memory under artifactDir/skydive-memory.
@@ -254,6 +268,8 @@ func (m *Manager) EffectiveHideWindows(globalFallback bool) bool {
 // Close stops any active Skydive session and releases held keys/buttons/hooks.
 func (m *Manager) Close() {
 	m.StopHumanTap()
+	m.stopDirectVoiceAndHush()
+	closeOfflineLocalASR()
 	m.mu.Lock()
 	eng := m.eng
 	host := m.host
@@ -539,7 +555,7 @@ func (m *Manager) onEngineNote(n Note) {
 		m.reason = n.Reason
 		m.voice = n.Voice
 		m.muted = n.Muted
-		if !n.Voice || n.Muted || n.State == Ended || n.State == Idle {
+		if (!n.Voice || n.Muted || n.State == Ended || n.State == Idle) && (!m.directVoice || m.directMuted) {
 			m.micLevel = 0
 		}
 		if n.Error != "" {
@@ -628,6 +644,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 	if err := m.CheckDirectGuard(0, false); err != nil {
 		return m.Status(ctx), err
 	}
+	m.stopDirectVoiceAndHush()
 	cfg := m.currentSettings()
 	baseURL := cmp.Or(strings.TrimSpace(req.BaseURL), strings.TrimSpace(cfg.BaseURL), DefaultMagpieGateway)
 	apiKey := cmp.Or(strings.TrimSpace(req.APIKey), cfg.APIKey)
@@ -801,6 +818,7 @@ func (m *Manager) Wait(ctx context.Context, afterSeq int64, waitTurnDone bool) S
 		st := m.state
 		stepsCount := len(m.steps)
 		errTxt := m.errText
+		directHeard := (st == "" || st == Idle || st == Ended) && m.directVoice && len(m.directUtterances) > 0
 		m.mu.Unlock()
 
 		if !waitTurnDone {
@@ -808,6 +826,9 @@ func (m *Manager) Wait(ctx context.Context, afterSeq int64, waitTurnDone bool) S
 				return m.Status(ctx)
 			}
 		} else {
+			if directHeard && seq > afterSeq {
+				return m.Status(ctx)
+			}
 			if st == Ended || st == Paused || errTxt != "" {
 				return m.Status(ctx)
 			}
@@ -842,22 +863,35 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 	if m.state != "" && m.state != Idle && m.state != Ended {
 		hideWin = m.activeHideWin
 	}
+	effState := cmp.Or(m.state, Idle)
+	effVoice := m.voice
+	effMuted := m.muted
+	if (m.state == "" || m.state == Idle || m.state == Ended) && m.directVoice {
+		effState = Listening
+		effVoice = true
+		effMuted = m.directMuted
+	}
 	snap := Snapshot{
-		Available:       Available,
-		WebRTCSupported: WebRTCSupported,
-		Platform:        PlatformName(),
-		Seq:             m.seq,
-		SessionID:       m.sessionID,
-		State:           cmp.Or(m.state, Idle),
-		Reason:          m.reason,
-		Error:           m.errText,
-		Label:           m.label,
-		Prompt:          m.prompt,
-		LastHeard:       m.lastHeard,
-		Voice:           m.voice,
-		Muted:           m.muted,
-		MicLevel:        m.micLevel,
-		Voiceprint:      vpStatus,
+		Available:          Available,
+		WebRTCSupported:    WebRTCSupported,
+		Platform:           PlatformName(),
+		Seq:                m.seq,
+		SessionID:          m.sessionID,
+		State:              effState,
+		Reason:             m.reason,
+		Error:              m.errText,
+		Label:              m.label,
+		Prompt:             m.prompt,
+		LastHeard:          m.lastHeard,
+		Voice:              effVoice,
+		Muted:              effMuted,
+		MicLevel:           m.micLevel,
+		McpDirectReady:     Available,
+		DirectVoice:        m.directVoice,
+		QueuedUtterances:   len(m.directUtterances),
+		LatestUtteranceSeq: m.directUtteranceSeq,
+		ModeHint:           MCPDirectModeHint,
+		Voiceprint:         vpStatus,
 		AudioGuard:      guardTele,
 		ActiveModel:     m.activeModel,
 		ActiveMode:      m.activeMode,
@@ -888,6 +922,7 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 	}
 	micHealth := inspectHostMicHealth()
 	snap.MicHealth = micHealth
+	snap.McpVoiceReady = micHealth.DeviceCount > 0 && micHealth.PrivacyAllowed
 	if len(snap.Grants) >= 3 {
 		if micHealth.DeviceCount <= 0 || !micHealth.PrivacyAllowed {
 			snap.Grants[2] = "denied"

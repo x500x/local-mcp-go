@@ -20,15 +20,15 @@ type MicHardwareHealth struct {
 	Issue          string  `json:"issue,omitempty"`
 }
 
-// IsStills reports whether the current Engine session runs in turn-based stills mode (DirectLink)
-// rather than continuous H.264/Opus WebRTC mode.
+// IsStills reports whether the current Engine session runs in turn-based stills or zero-config
+// MCP direct voice mode (streaming 16 kHz PCM) rather than continuous H.264/Opus WebRTC mode.
 func (e *Engine) IsStills() bool {
 	if e == nil {
 		return false
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.stills
+	return e.stills || e.directVoiceSink != nil
 }
 
 // IsReadingTTS reports whether Skydive is currently reading TTS aloud (or inside its post-TTS echo tail).

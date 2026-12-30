@@ -281,8 +281,9 @@ type Engine struct {
 	// the user's are sent, one after another. Both are taken before those.
 	turn, words sync.Mutex
 
-	mu        sync.Mutex
-	cfg       Config
+	mu              sync.Mutex
+	directVoiceSink func(pcm16k []byte, at time.Time)
+	cfg             Config
 	link      Link
 	shot      shot // what is in the picture
 	state     string
@@ -1140,12 +1141,106 @@ func (e *Engine) over(seen time.Time) {
 
 func (e *Engine) Sound(b []byte, at time.Time) {
 	e.mu.Lock()
-	l, goes := e.link, e.aloud.sound(heardSound{b, at, e.awake()})
+	l, sink := e.link, e.directVoiceSink
+	wasReading := e.aloud.on()
+	goes := e.aloud.sound(heardSound{b, at, e.awake()})
+	bargeIn := wasReading && !e.aloud.on()
 	e.mu.Unlock()
+	if bargeIn {
+		go e.stopReading()
+	}
 	if l != nil {
 		for _, s := range goes {
 			l.Audio(s.b, s.at)
 		}
+		return
+	}
+	if sink != nil {
+		for _, s := range goes {
+			sink(s.b, s.at)
+		}
+	}
+}
+
+// SetDirectMic starts or stops zero-config MCP direct microphone capture when no VLM Link owns the Engine.
+func (e *Engine) SetDirectMic(sink func(pcm16k []byte, at time.Time)) error {
+	if e == nil || e.Host == nil {
+		return &CommandError{Code: "capture", Message: "skydive host unavailable"}
+	}
+	e.sound.Lock()
+	defer e.sound.Unlock()
+
+	e.mu.Lock()
+	hasLink := e.link != nil
+	wasMic := e.mic
+	if sink != nil {
+		e.directVoiceSink = sink
+	} else {
+		e.directVoiceSink = nil
+		if !hasLink {
+			e.mic = false
+			e.silent()
+		}
+	}
+	e.mu.Unlock()
+
+	if hasLink {
+		return nil
+	}
+	if sink == nil {
+		if wasMic {
+			e.Host.StopMic()
+		}
+		return nil
+	}
+	if wasMic {
+		return nil
+	}
+	if err := e.Host.StartMic(); err != nil {
+		e.mu.Lock()
+		e.directVoiceSink = nil
+		e.mic = false
+		e.mu.Unlock()
+		return err
+	}
+	e.mu.Lock()
+	e.mic = true
+	e.mu.Unlock()
+	return nil
+}
+
+// DirectSpeak reads text aloud on the host speakers in zero-config MCP direct mode,
+// enabling automatic speaker-echo deafening and user voice barge-in.
+func (e *Engine) DirectSpeak(text string) error {
+	if e == nil || e.Host == nil {
+		return &CommandError{Code: "tts", Message: "skydive host unavailable"}
+	}
+	if text == "" {
+		return nil
+	}
+	e.hush()
+	e.reader.Lock()
+	defer e.reader.Unlock()
+	e.mu.Lock()
+	e.readings++
+	n := e.readings
+	e.aloud.begin(e.awake())
+	e.mu.Unlock()
+	if err := e.Host.Speak(n, text); err != nil {
+		e.mu.Lock()
+		if e.readings == n {
+			e.aloud.end(e.awake())
+		}
+		e.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// DirectHush stops any active speaker TTS reading immediately.
+func (e *Engine) DirectHush() {
+	if e != nil {
+		e.hush()
 	}
 }
 

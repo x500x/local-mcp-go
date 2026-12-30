@@ -6323,11 +6323,12 @@ function renderSkydiveModels(mr) {
 function renderSkydiveSnapshot(snap, fillInputs, topo) {
   skydiveLastSnap = snap;
   var cbTripped = !!snap.circuitBreaker;
-  var sessionLive = !!(snap.state && snap.state !== 'idle' && snap.state !== 'ended');
+  var directVoiceLive = !!snap.directVoice;
+  var sessionLive = !!(snap.state && snap.state !== 'idle' && snap.state !== 'ended' && snap.state !== 'listening');
 
   var navBadge = document.getElementById('navSkydiveBadge');
   if (navBadge) {
-    navBadge.textContent = cbTripped ? '已熔断' : (sessionLive ? '运行中' : '就绪');
+    navBadge.textContent = cbTripped ? '已熔断' : (directVoiceLive ? '监听中' : (sessionLive ? '运行中' : '就绪'));
     navBadge.style.color = cbTripped ? 'var(--err)' : '';
   }
 
@@ -6336,11 +6337,14 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
     if (cbTripped) {
       stTag.textContent = '已紧急熔断 (' + (snap.circuitReason || 'manual') + ')';
       stTag.className = 'tag warn';
+    } else if (directVoiceLive) {
+      stTag.textContent = 'MCP 实时语音监听中' + (snap.muted ? ' (已静音)' : '');
+      stTag.className = snap.muted ? 'tag warn' : 'tag ok';
     } else if (sessionLive) {
       stTag.textContent = '子回路: ' + snap.state + (snap.activeModel ? (' · ' + snap.activeModel) : '');
       stTag.className = (snap.state === 'reviewing' || snap.state === 'paused' || snap.state === 'yielding') ? 'tag warn' : 'tag ok';
     } else {
-      stTag.textContent = 'MCP 直驱就绪 (idle)';
+      stTag.textContent = 'MCP 屏幕+语音零配置直驱就绪';
       stTag.className = 'tag ok';
     }
   }
@@ -6419,11 +6423,13 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
   var hwRun = document.getElementById('skydiveHwRuntime');
   if (hwRun) {
     if (cbTripped) {
-      hwRun.textContent = '桌面注入已被紧急熔断阻断';
+      hwRun.textContent = '桌面注入与语音已被紧急熔断阻断';
+    } else if (directVoiceLive) {
+      hwRun.textContent = 'MCP 零配置实时语音监听中' + (snap.muted ? ' (已静音)' : ' · 声纹与防回声守护中');
     } else if (sessionLive) {
       hwRun.textContent = '委派子回路运行中: ' + snap.state + (snap.activeModel ? (' (' + snap.activeModel + ')') : '');
     } else {
-      hwRun.textContent = 'MCP computer 零配置直驱就绪 · 子回路空闲';
+      hwRun.textContent = 'MCP 屏幕+语音零配置直驱就绪 · 无需配置本地模型';
     }
   }
 
@@ -6440,9 +6446,12 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
   if (rejectBtn) rejectBtn.style.display = reviewing ? '' : 'none';
   if (pauseBtn) pauseBtn.style.display = (sessionLive && snap.state !== 'paused') ? '' : 'none';
   if (resumeBtn) resumeBtn.style.display = (snap.state === 'paused') ? '' : 'none';
-  if (stopSubBtn) stopSubBtn.style.display = sessionLive ? '' : 'none';
+  if (stopSubBtn) {
+    stopSubBtn.style.display = (sessionLive || directVoiceLive) ? '' : 'none';
+    stopSubBtn.textContent = directVoiceLive ? '停止语音监听' : '终止子回路';
+  }
   if (muteBtn) {
-    if (sessionLive && snap.voice) {
+    if ((sessionLive || directVoiceLive) && snap.voice) {
       muteBtn.style.display = '';
       muteBtn.textContent = snap.muted ? '取消静音' : '静音麦克风';
     } else {

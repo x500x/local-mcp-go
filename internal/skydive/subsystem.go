@@ -57,10 +57,16 @@ type DisplaysTopology struct {
 	ShowsDrawings   bool              `json:"showsDrawings"`
 	TapActive       bool          `json:"tapActive"`
 	HumanYielding   bool          `json:"humanYielding"`
-	CircuitBreaker  bool          `json:"circuitBreaker"`
-	CircuitReason   string        `json:"circuitReason,omitempty"`
-	SubloopState    string        `json:"subloopState"`
-	SubloopReady    bool          `json:"subloopReady"`
+	CircuitBreaker     bool              `json:"circuitBreaker"`
+	CircuitReason      string            `json:"circuitReason,omitempty"`
+	McpDirectReady     bool              `json:"mcpDirectReady"`
+	McpVoiceReady      bool              `json:"mcpVoiceReady"`
+	DirectVoice        bool              `json:"directVoice"`
+	QueuedUtterances   int               `json:"queuedUtterances,omitempty"`
+	LatestUtteranceSeq int64             `json:"latestUtteranceSeq,omitempty"`
+	ModeHint           string            `json:"modeHint,omitempty"`
+	SubloopState       string            `json:"subloopState"`
+	SubloopReady       bool              `json:"subloopReady"`
 }
 
 // CaptureFrameOptions configures zero-VLM Skydive frame capture with stillness detection and multi-display strip.
@@ -281,6 +287,7 @@ func (m *Manager) SetCircuitBreaker(tripped bool, reason string) Snapshot {
 
 	if tripped {
 		m.record.Add("circuit breaker tripped (%s)", cmp.Or(strings.TrimSpace(reason), "manual"))
+		m.stopDirectVoiceAndHush()
 		if eng != nil {
 			eng.Do(Order{Do: "end", Reason: "circuit_breaker"})
 		}
@@ -392,10 +399,16 @@ func (m *Manager) SubsystemTopology(ctx context.Context) DisplaysTopology {
 		ShowsDrawings:   snap.ShowsDrawings,
 		TapActive:       snap.TapActive,
 		HumanYielding:   snap.HumanYielding,
-		CircuitBreaker:  snap.CircuitBreaker,
-		CircuitReason:   snap.CircuitReason,
-		SubloopState:    snap.State,
-		SubloopReady:    snap.MagpieDetected || strings.TrimSpace(snap.Settings.Model) != "",
+		CircuitBreaker:     snap.CircuitBreaker,
+		CircuitReason:      snap.CircuitReason,
+		McpDirectReady:     snap.McpDirectReady,
+		McpVoiceReady:      snap.McpVoiceReady,
+		DirectVoice:        snap.DirectVoice,
+		QueuedUtterances:   snap.QueuedUtterances,
+		LatestUtteranceSeq: snap.LatestUtteranceSeq,
+		ModeHint:           snap.ModeHint,
+		SubloopState:       snap.State,
+		SubloopReady:       snap.MagpieDetected || strings.TrimSpace(snap.Settings.Model) != "",
 	}
 }
 

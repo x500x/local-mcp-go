@@ -16,12 +16,15 @@ const maxSkydiveWaitMs = 25000
 
 // IsReadOnlySkydiveCall reports whether a skydive subsystem tool invocation is strictly read-only.
 func IsReadOnlySkydiveCall(args map[string]any) bool {
+	if stepHasSavePath(args) {
+		return false
+	}
 	action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
 	if action == "" {
 		action = "status"
 	}
 	switch action {
-	case "status", "diagnostics", "wait":
+	case "status", "diagnostics", "wait", "listen":
 		return true
 	default:
 		return false
@@ -46,7 +49,7 @@ func parseSkydiveSpeed(raw string) (skydive.Speed, error) {
 func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr func() *skydive.Manager) ToolDef {
 	return ToolDef{
 		Name:        "skydive",
-		Description: "Skydive desktop subsystem controller: inspect subsystem health/topology/circuit-breaker status, execute frame-space computer.* command batches, or control an optional local VLM sub-loop / live-voice session (prefer the `computer` tool for zero-config direct screenshots, stillness waiting, multi-display strip, screen ink, and human-yielded actions; hardware config & voiceprint calibration belong in /admin).",
+		Description: "Skydive desktop subsystem controller: zero-config MCP direct live voice I/O with enrolled voiceprint speaker lock & anti-echo guard (voice / listen / speak / hush / mute — NO local VLM model or API key required; upstream MCP model drives voice & screen directly!), subsystem health/topology/circuit-breaker status, frame-space computer.* command batches, or optional local VLM sub-loop delegation (hardware self-check & voiceprint calibration belong in /admin).",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -55,20 +58,25 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 					"type": "string",
 					"enum": []string{
 						"status", "wait", "diagnostics",
+						"listen", "speak", "hush", "voice", "mute",
 						"exec", "clear_drawings",
 						"start", "delegate", "say",
 						"pause", "resume", "stop", "end",
-						"approve", "reject", "voice", "mute",
+						"approve", "reject",
 					},
 				},
-				"prompt":         map[string]any{"type": "string", "description": "Task prompt for optional local VLM sub-loop (action=start/delegate)."},
-				"text":           map[string]any{"type": "string", "description": "Follow-up instruction or stop/reject reason."},
-				"model":          map[string]any{"type": "string", "description": "Optional local VLM model override."},
+				"prompt":         map[string]any{"type": "string", "description": "Task prompt for optional local VLM sub-loop (action=start/delegate) or spoken text fallback (action=speak)."},
+				"text":           map[string]any{"type": "string", "description": "Text to speak aloud on host speakers (action=speak), follow-up sub-loop instruction (action=say), or stop/reject reason."},
+				"model":          map[string]any{"type": "string", "description": "Optional local VLM model override (only used by action=start/delegate; not needed for MCP direct voice/listen/speak)."},
 				"mode":           map[string]any{"type": "string", "enum": []string{"auto", "direct", "webrtc"}},
 				"speed":          map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
 				"display":        map[string]any{"type": "integer", "minimum": 0},
-				"voice":          map[string]any{"type": "boolean", "description": "Toggle live voice I/O on an active sub-loop session."},
+				"voice":          map[string]any{"type": "boolean", "description": "Enable or disable zero-config MCP direct live voice listening (or toggle voice on an active sub-loop)."},
 				"muted":          map[string]any{"type": "boolean", "description": "Mute or unmute microphone during active voice mode."},
+				"keep_listening": map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
+				"includeAudio":   map[string]any{"type": "boolean", "description": "Include native MCP audio/wav block in action=listen response (default true)."},
+				"includeBase64":  map[string]any{"type": "boolean", "description": "Also include raw WAV dataBase64 in JSON metadata for text-only MCP channels (default false)."},
+				"savePath":       map[string]any{"type": "string", "description": "Optional path inside allowed roots to save the captured spoken WAV (action=listen)."},
 				"instructions":   map[string]any{"type": "string"},
 				"folder":         map[string]any{"type": "string"},
 				"new_session":    map[string]any{"type": "boolean"},
@@ -128,6 +136,9 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				defer cancel()
 				snap := mgr.Wait(ctx, afterSeq, waitTurn)
 				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
+
+			case "listen":
+				return runDirectVoiceListenToolCall(cfg, auth, mgr, args, strArg(args, "control_pin"), authCtx)
 			}
 
 			if err := auth.VerifyControlPin(authCtx, strArg(args, "control_pin")); err != nil {
@@ -248,25 +259,37 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 
 			case "voice":
 				on := boolArg(args, "voice", true)
-				if on {
-					if err := requireGuiAndScreen(true); err != nil {
-						return core.ErrorResult(err)
-					}
-					if err := mgr.CheckDirectGuard(0, false); err != nil {
-						return core.ErrorResult(err)
-					}
+				snap, err := mgr.SetDirectVoice(on)
+				if err != nil {
+					return core.ErrorResult(err)
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				snap := mgr.Order(ctx, skydive.Order{Do: "voice", On: on})
-				return core.JSONResult(map[string]any{"ok": true, "voice": on, "skydive": snap})
+				return core.JSONResult(map[string]any{"ok": true, "voice": snap.Voice, "directVoice": snap.DirectVoice, "skydive": snap})
 
 			case "mute":
 				on := boolArg(args, "muted", true)
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				snap, err := mgr.SetDirectMute(on)
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				return core.JSONResult(map[string]any{"ok": true, "muted": snap.Muted, "skydive": snap})
+
+			case "speak":
+				txt := cmp.Or(strings.TrimSpace(strArg(args, "text")), strings.TrimSpace(strArg(args, "prompt")))
+				if txt == "" {
+					return core.ErrorResult(fmt.Errorf("text or prompt is required for action=speak"))
+				}
+				if err := mgr.SpeakDirectVoice(txt); err != nil {
+					return core.ErrorResult(err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
-				snap := mgr.Order(ctx, skydive.Order{Do: "mute", On: on})
-				return core.JSONResult(map[string]any{"ok": true, "muted": on, "skydive": snap})
+				return core.JSONResult(map[string]any{"ok": true, "spoken": txt, "skydive": mgr.Status(ctx)})
+
+			case "hush":
+				mgr.HushDirectVoice()
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				return core.JSONResult(map[string]any{"ok": true, "skydive": mgr.Status(ctx)})
 
 			case "exec":
 				captureStill := boolArg(args, "capture_still", false)
