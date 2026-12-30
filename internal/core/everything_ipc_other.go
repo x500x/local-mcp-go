@@ -12,7 +12,7 @@ import (
 
 // QueryEverythingMultiRoot queries Spotlight across multiple roots on macOS.
 func QueryEverythingMultiRoot(ctx context.Context, roots []string, query string, maxResults int) ([]string, bool) {
-	if runtime.GOOS != "darwin" || query == "" {
+	if runtime.GOOS != "darwin" || strings.TrimSpace(query) == "" {
 		return nil, false
 	}
 	if len(roots) == 0 {
@@ -41,18 +41,24 @@ func QueryEverythingMultiRoot(ctx context.Context, roots []string, query string,
 	return out, anyOK
 }
 
-// QueryEverything uses Spotlight mdfind on macOS; returns false on Linux.
+// QueryEverything uses Spotlight mdfind on macOS; returns false on Linux/Android.
+// Supports both Spotlight metadata predicates (`kMDItemFSName == ...`) and plain `-name` substrings.
 func QueryEverything(ctx context.Context, rootDir, query string, maxResults int) ([]string, bool) {
-	if runtime.GOOS != "darwin" || query == "" {
+	q := strings.TrimSpace(query)
+	if runtime.GOOS != "darwin" || q == "" {
 		return nil, false
 	}
 	tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	args := []string{}
+	args := make([]string, 0, 4)
 	if rootDir != "" {
 		args = append(args, "-onlyin", rootDir)
 	}
-	args = append(args, "-name", query)
+	if strings.Contains(q, "kMDItem") {
+		args = append(args, q)
+	} else {
+		args = append(args, "-name", q)
+	}
 	out, err := exec.CommandContext(tctx, "mdfind", args...).Output()
 	if err != nil {
 		return nil, false

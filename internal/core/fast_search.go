@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -182,6 +184,62 @@ func (sp filePatternSpec) toEverythingQuery() string {
 		return ""
 	}
 	return "<" + strings.Join(orParts, "|") + ">"
+}
+
+// toSpotlightQuery converts a non-regex filePatternSpec into a macOS Spotlight (mdfind)
+// metadata predicate (`kMDItemFSName == "*term*"cd`) instead of Windows Everything syntax.
+func (sp filePatternSpec) toSpotlightQuery() string {
+	if sp.re != nil || len(sp.branches) == 0 {
+		return ""
+	}
+	escapeSpotlight := func(t string) string {
+		clean := strings.TrimSpace(t)
+		if clean == "" {
+			return ""
+		}
+		// Strip path separators or extract basename tokens if caller passed a relative path fragment;
+		// Spotlight kMDItemFSName only indexes entry names, while path segments are verified post-query
+		// (and fall back to go-walk if 0 hits are returned).
+		if idx := strings.LastIndexAny(clean, `/\`); idx >= 0 {
+			clean = strings.TrimSpace(clean[idx+1:])
+		}
+		if clean == "" {
+			return ""
+		}
+		var b strings.Builder
+		for _, r := range clean {
+			switch r {
+			case '\\', '"', '*':
+				b.WriteByte('\\')
+				b.WriteRune(r)
+			default:
+				b.WriteRune(r)
+			}
+		}
+		return fmt.Sprintf(`kMDItemFSName == "*%s*"cd`, b.String())
+	}
+
+	orParts := make([]string, 0, len(sp.branches))
+	for _, br := range sp.branches {
+		andParts := make([]string, 0, len(br))
+		for _, term := range br {
+			if q := escapeSpotlight(term); q != "" {
+				andParts = append(andParts, q)
+			}
+		}
+		if len(andParts) == 1 {
+			orParts = append(orParts, andParts[0])
+		} else if len(andParts) > 1 {
+			orParts = append(orParts, "("+strings.Join(andParts, " && ")+")")
+		}
+	}
+	if len(orParts) == 0 {
+		return ""
+	}
+	if len(orParts) == 1 {
+		return orParts[0]
+	}
+	return "(" + strings.Join(orParts, " || ") + ")"
 }
 
 func isNoiseCachePath(fullPath string) bool {
@@ -522,20 +580,30 @@ func SearchFiles(ctx context.Context, opts SearchOptions) SearchResult {
 		engine := "go-walk"
 		nativeAuthoritative := false
 
-		// Try native Everything / Spotlight first for non-regex queries with no maxDepth
+		// Try native Everything (Windows) / Spotlight (macOS) first for non-regex queries with no maxDepth.
 		if !opts.IsRegex && !spec.isEmpty() && opts.MaxDepth == 0 {
-			evQuery := spec.toEverythingQuery()
-			if evQuery != "" {
+			var nativeQuery string
+			if runtime.GOOS == "darwin" {
+				nativeQuery = spec.toSpotlightQuery()
+			} else {
+				nativeQuery = spec.toEverythingQuery()
+			}
+			if nativeQuery != "" {
 				var nativePaths []string
 				var ok bool
 				if len(roots) > 1 {
-					nativePaths, ok = QueryEverythingMultiRoot(ctx, roots, evQuery, opts.MaxResults*6)
+					nativePaths, ok = QueryEverythingMultiRoot(ctx, roots, nativeQuery, opts.MaxResults*6)
 				} else {
-					nativePaths, ok = QueryEverything(ctx, roots[0], evQuery, opts.MaxResults*6)
+					nativePaths, ok = QueryEverything(ctx, roots[0], nativeQuery, opts.MaxResults*6)
 				}
 				if ok {
 					engine = "native-index"
-					nativeAuthoritative = true
+					// Windows Everything IPC indexes full NTFS paths synchronously; macOS Spotlight only
+					// indexes kMDItemFSName and silently returns empty on unindexed/temp/privacy-excluded
+					// folders or directory-segment queries, so darwin falls back to go-walk when hits == 0.
+					if runtime.GOOS != "darwin" {
+						nativeAuthoritative = true
+					}
 					for _, p := range nativePaths {
 						safeReal, safeOK := resolveSafeSearchPath(p, roots, realRoots, opts)
 						if !safeOK {
@@ -604,6 +672,9 @@ func SearchFiles(ctx context.Context, opts SearchOptions) SearchResult {
 							Score: score,
 							modTs: st.ModTime().UnixNano(),
 						})
+					}
+					if runtime.GOOS == "darwin" && len(hits) > 0 {
+						nativeAuthoritative = true
 					}
 				}
 			}

@@ -8,10 +8,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 )
-
 type androidBridgeHealth struct {
 	OK                         bool `json:"ok"`
 	Paused                     bool `json:"paused"`
@@ -93,16 +93,46 @@ func callAndroidBridgeHealth(ctx context.Context) (androidBridgeHealth, error) {
 	return out, nil
 }
 
-func callAndroidBridgeShizukuExec(ctx context.Context, argv []string, cwd string, timeoutMs int) (shizukuExecResult, error) {
+func wrapShizukuArgvWithEnv(argv []string, extraEnv map[string]string) []string {
+	if len(extraEnv) == 0 || len(argv) == 0 {
+		return argv
+	}
+	keys := make([]string, 0, len(extraEnv))
+	for k := range extraEnv {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, 1+len(keys)+len(argv))
+	out = append(out, "/system/bin/env")
+	for _, k := range keys {
+		out = append(out, k+"="+extraEnv[k])
+	}
+	out = append(out, argv...)
+	return out
+}
+
+func buildShizukuShellScript(command string, strict bool) string {
+	if !strict {
+		return command
+	}
+	return "set -eu\n" + strings.ReplaceAll(command, "\r\n", "\n")
+}
+
+func callAndroidBridgeShizukuExec(ctx context.Context, argv []string, cwd string, extraEnv map[string]string, timeoutMs int) (shizukuExecResult, error) {
 	base := androidBridgeURL()
 	if base == "" {
 		return shizukuExecResult{}, fmt.Errorf("Android bridge is not configured (LOCALMCP_ANDROID_BRIDGE)")
 	}
-	body, err := json.Marshal(map[string]any{
-		"command":   argv,
+	execArgv := wrapShizukuArgvWithEnv(argv, extraEnv)
+	payload := map[string]any{
+		"command":   execArgv,
 		"cwd":       cwd,
 		"timeoutMs": timeoutMs,
-	})
+	}
+	if len(extraEnv) > 0 {
+		payload["env"] = extraEnv
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return shizukuExecResult{}, err
 	}

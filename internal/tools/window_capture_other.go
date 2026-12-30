@@ -42,8 +42,10 @@ func captureSingleWindowDarwin(ctx context.Context, windowID int64, appQuery str
 	meta := WindowCaptureMeta{WindowID: windowID, AppName: appQuery, Method: "screencapture"}
 	if windowID <= 0 {
 		jxa := `ObjC.import("CoreGraphics");
+ObjC.import("Foundation");
 const list = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, 0));
-const q = ($.NSProcessInfo.processInfo.environment.objectForKey("LMCP_APP_QUERY").js || "").toLowerCase();
+const rawQ = $.NSProcessInfo.processInfo.environment.objectForKey("LMCP_APP_QUERY");
+const q = String(ObjC.unwrap(rawQ) || "").toLowerCase();
 let best = null;
 for (const w of list || []) {
   if (w.kCGWindowLayer !== 0) continue;
@@ -51,9 +53,9 @@ for (const w of list || []) {
   const name = String(w.kCGWindowName || "");
   const ol = owner.toLowerCase(), nl = name.toLowerCase();
   let score = 0;
-  if (ol === q) score = 100;
-  else if (ol.includes(q)) score = 70;
-  else if (nl.includes(q)) score = 50;
+  if (q && ol === q) score = 100;
+  else if (q && ol.includes(q)) score = 70;
+  else if (q && nl.includes(q)) score = 50;
   if (!score) continue;
   const b = w.kCGWindowBounds || {};
   const area = (b.Width || 0) * (b.Height || 0);
@@ -101,38 +103,95 @@ JSON.stringify(best || {});`
 
 func captureSingleWindowLinux(ctx context.Context, windowID int64, appQuery string) ([]byte, WindowCaptureMeta, error) {
 	meta := WindowCaptureMeta{WindowID: windowID, AppName: appQuery}
-	if os.Getenv("WAYLAND_DISPLAY") != "" && os.Getenv("DISPLAY") == "" {
-		return nil, meta, fmt.Errorf("single-window screenshot requires an X11 session (Wayland does not allow background window capture without portal)")
+	env := resolveLinuxDisplayEnv(ctx)
+	envMap := envSliceToMap(env)
+	backend := detectLinuxDesktopBackend(envMap)
+
+	// Native Hyprland Wayland single-window capture via `hyprctl clients -j` geometry + `grim -g`.
+	if backend == "hyprland" {
+		if _, err := exec.LookPath("grim"); err == nil {
+			res, herr := hyprlandDesktopInspect(ctx, env, "windows", appQuery, "", int(windowID))
+			if herr == nil {
+				m, _ := res.(map[string]any)
+				wins, _ := m["windows"].([]map[string]any)
+				if len(wins) == 0 && appQuery != "" {
+					if res2, herr2 := hyprlandDesktopInspect(ctx, env, "windows", "", appQuery, int(windowID)); herr2 == nil {
+						m2, _ := res2.(map[string]any)
+						wins, _ = m2["windows"].([]map[string]any)
+					}
+				}
+				if len(wins) > 0 {
+					w0 := wins[0]
+					bounds, _ := w0["bounds"].(map[string]int)
+					bw, bh := bounds["width"], bounds["height"]
+					if bw > 0 && bh > 0 {
+						if wid, ok := w0["hwnd"].(int64); ok {
+							meta.WindowID = wid
+						}
+						meta.Title, _ = w0["title"].(string)
+						meta.AppName, _ = w0["process"].(string)
+						meta.Method = "grim"
+						tmp := filepath.Join(os.TempDir(), fmt.Sprintf("localmcp-win-%d.png", time.Now().UnixNano()))
+						defer os.Remove(tmp)
+						geom := fmt.Sprintf("%d,%d %dx%d", bounds["x"], bounds["y"], bw, bh)
+						if out, gerr := runLinuxEnvCmd(ctx, env, "grim", "-g", geom, tmp); gerr != nil {
+							return nil, meta, fmt.Errorf("grim -g %q failed: %v (%s)", geom, gerr, strings.TrimSpace(string(out)))
+						}
+						data, rerr := os.ReadFile(tmp)
+						if rerr != nil {
+							return nil, meta, rerr
+						}
+						if cfg, cerr := png.DecodeConfig(bytes.NewReader(data)); cerr == nil {
+							meta.Width = cfg.Width
+							meta.Height = cfg.Height
+						}
+						return data, meta, nil
+					}
+				}
+			}
+			return nil, meta, fmt.Errorf("no Hyprland window matched window_id=%d app=%q", windowID, appQuery)
+		}
 	}
-	widStr := ""
+
+	if envMap["WAYLAND_DISPLAY"] != "" && envMap["DISPLAY"] == "" {
+		return nil, meta, fmt.Errorf("single-window screenshot on %s Wayland requires Hyprland (grim) or an X11/XWayland DISPLAY", backend)
+	}
+
+	var widNum int64
 	if windowID > 0 {
-		widStr = strconv.FormatInt(windowID, 10)
+		widNum = windowID
 	} else {
 		q := strings.ToLower(strings.TrimSpace(appQuery))
-		if xdotool, err := exec.LookPath("xdotool"); err == nil {
-			if out, err := exec.CommandContext(ctx, xdotool, "search", "--name", q).Output(); err == nil {
-				for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-					if id := strings.TrimSpace(line); id != "" {
-						widStr = id
-						if n, nerr := strconv.ParseInt(id, 10, 64); nerr == nil {
+		if _, err := exec.LookPath("wmctrl"); err == nil {
+			if out, werr := runLinuxEnvCmd(ctx, env, "wmctrl", "-lp"); werr == nil {
+				for _, line := range strings.Split(string(out), "\n") {
+					fields := strings.Fields(line)
+					if len(fields) < 4 {
+						continue
+					}
+					pid, _ := strconv.Atoi(fields[2])
+					procName := strings.ToLower(linuxProcName(pid))
+					if strings.Contains(procName, q) || strings.Contains(strings.ToLower(line), q) {
+						if n, nerr := strconv.ParseInt(fields[0], 0, 64); nerr == nil && n > 0 {
+							widNum = n
 							meta.WindowID = n
+							if len(fields) >= 5 {
+								meta.Title = strings.Join(fields[4:], " ")
+							}
+							break
 						}
-						break
 					}
 				}
 			}
 		}
-		if widStr == "" {
-			if wmctrl, err := exec.LookPath("wmctrl"); err == nil {
-				if out, err := exec.CommandContext(ctx, wmctrl, "-lp").Output(); err == nil {
-					for _, line := range strings.Split(string(out), "\n") {
-						if strings.Contains(strings.ToLower(line), q) {
-							fields := strings.Fields(line)
-							if len(fields) > 0 {
-								widStr = fields[0]
-								if n, nerr := strconv.ParseInt(widStr, 0, 64); nerr == nil {
-									meta.WindowID = n
-								}
+		if widNum <= 0 {
+			if _, err := exec.LookPath("xdotool"); err == nil {
+				if out, xerr := runLinuxEnvCmd(ctx, env, "xdotool", "search", "--onlyvisible", "--name", q); xerr == nil {
+					for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+						if id := strings.TrimSpace(line); id != "" {
+							if n, nerr := strconv.ParseInt(id, 0, 64); nerr == nil && n > 0 {
+								widNum = n
+								meta.WindowID = n
 								break
 							}
 						}
@@ -140,22 +199,25 @@ func captureSingleWindowLinux(ctx context.Context, windowID int64, appQuery stri
 				}
 			}
 		}
-		if widStr == "" {
-			return nil, meta, fmt.Errorf("no X11 window matched app %q (ensure xdotool or wmctrl is installed)", appQuery)
+		if widNum <= 0 {
+			return nil, meta, fmt.Errorf("no X11 window matched app %q (ensure wmctrl or xdotool is installed)", appQuery)
 		}
 	}
 
+	widDec := strconv.FormatInt(widNum, 10)
+	widHex := fmt.Sprintf("0x%x", widNum)
 	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("localmcp-win-%d.png", time.Now().UnixNano()))
 	defer os.Remove(tmp)
-	if imp, err := exec.LookPath("import"); err == nil {
+	if _, err := exec.LookPath("import"); err == nil {
 		meta.Method = "import"
-		if out, err := exec.CommandContext(ctx, imp, "-window", widStr, tmp).CombinedOutput(); err != nil {
-			return nil, meta, fmt.Errorf("import -window %s failed: %v (%s)", widStr, err, strings.TrimSpace(string(out)))
+		if out, ierr := runLinuxEnvCmd(ctx, env, "import", "-window", widHex, tmp); ierr != nil {
+			return nil, meta, fmt.Errorf("import -window %s failed: %v (%s)", widHex, ierr, strings.TrimSpace(string(out)))
 		}
-	} else if maim, err := exec.LookPath("maim"); err == nil {
+	} else if _, err := exec.LookPath("maim"); err == nil {
 		meta.Method = "maim"
-		if out, err := exec.CommandContext(ctx, maim, "-i", widStr, tmp).CombinedOutput(); err != nil {
-			return nil, meta, fmt.Errorf("maim -i %s failed: %v (%s)", widStr, err, strings.TrimSpace(string(out)))
+		// Always pass decimal window ID to `maim -i`, as maim parses base-10 integer IDs on several Linux distros.
+		if out, merr := runLinuxEnvCmd(ctx, env, "maim", "-i", widDec, tmp); merr != nil {
+			return nil, meta, fmt.Errorf("maim -i %s failed: %v (%s)", widDec, merr, strings.TrimSpace(string(out)))
 		}
 	} else {
 		return nil, meta, fmt.Errorf("single-window X11 capture requires ImageMagick 'import' or 'maim'")

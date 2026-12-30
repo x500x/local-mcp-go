@@ -254,7 +254,53 @@ func hyprlandResolveAddress(ctx context.Context, env []string, hwnd int, appFilt
 	return addr, nil
 }
 
-func hyprlandDesktopAct(ctx context.Context, env []string, action string, hwnd int, appFilter, titleFilter, value string) (any, error) {
+func linuxWaylandMouseClick(ctx context.Context, env []string, backend string, x, y int, btn string, clicks int) error {
+	if clicks < 1 {
+		clicks = 1
+	}
+	moved := false
+	if backend == "hyprland" {
+		if _, err := exec.LookPath("hyprctl"); err == nil {
+			if _, merr := runLinuxEnvCmd(ctx, env, "hyprctl", "dispatch", "movecursor", strconv.Itoa(x), strconv.Itoa(y)); merr == nil {
+				moved = true
+			}
+		}
+	}
+	if _, err := exec.LookPath("ydotool"); err != nil {
+		return fmt.Errorf("ydotool is required for Wayland mouse click")
+	}
+	if !moved {
+		if out, err := runLinuxEnvCmd(ctx, env, "ydotool", "mousemove", "--absolute", "-x", strconv.Itoa(x), "-y", strconv.Itoa(y)); err != nil {
+			return fmt.Errorf("ydotool mousemove failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+	hexCode, legacyCode := "0xC0", "1"
+	switch strings.ToLower(btn) {
+	case "right":
+		hexCode, legacyCode = "0xC1", "3"
+	case "middle":
+		hexCode, legacyCode = "0xC2", "2"
+	}
+	if out, err := runLinuxEnvCmd(ctx, env, "ydotool", "click", "--repeat", strconv.Itoa(clicks), hexCode); err != nil {
+		if out2, err2 := runLinuxEnvCmd(ctx, env, "ydotool", "click", "--repeat", strconv.Itoa(clicks), legacyCode); err2 != nil {
+			return fmt.Errorf("ydotool click failed: %v (%s)", err, strings.TrimSpace(string(out)+" "+string(out2)))
+		}
+	}
+	return nil
+}
+
+func hyprlandDesktopAct(ctx context.Context, env []string, action string, hwnd int, appFilter, titleFilter, value string, x, y int) (any, error) {
+	if action == "click" && x >= 0 && y >= 0 {
+		if hwnd > 0 || appFilter != "" || titleFilter != "" {
+			if addr, rerr := hyprlandResolveAddress(ctx, env, hwnd, appFilter, titleFilter); rerr == nil && addr != "" {
+				_, _ = runLinuxEnvCmd(ctx, env, "hyprctl", "dispatch", "focuswindow", "address:"+addr)
+			}
+		}
+		if err := linuxWaylandMouseClick(ctx, env, "hyprland", x, y, "left", 1); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "backend": "hyprland", "action": "click", "x": x, "y": y}, nil
+	}
 	addr, err := hyprlandResolveAddress(ctx, env, hwnd, appFilter, titleFilter)
 	if err != nil {
 		return nil, err
@@ -269,6 +315,24 @@ func hyprlandDesktopAct(ctx context.Context, env []string, action string, hwnd i
 		out, err := runLinuxEnvCmd(ctx, env, "hyprctl", "dispatch", "closewindow", "address:"+addr)
 		if err != nil {
 			return nil, fmt.Errorf("hyprctl closewindow failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+	case "maximize":
+		if out, err := runLinuxEnvCmd(ctx, env, "hyprctl", "dispatch", "focuswindow", "address:"+addr); err != nil {
+			return nil, fmt.Errorf("hyprctl focuswindow failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		if out, err := runLinuxEnvCmd(ctx, env, "hyprctl", "dispatch", "fullscreen", "1"); err != nil {
+			return nil, fmt.Errorf("hyprctl maximize failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+	case "restore":
+		if out, err := runLinuxEnvCmd(ctx, env, "hyprctl", "dispatch", "focuswindow", "address:"+addr); err != nil {
+			return nil, fmt.Errorf("hyprctl focuswindow failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		if out, err := runLinuxEnvCmd(ctx, env, "hyprctl", "dispatch", "fullscreen", "0"); err != nil {
+			return nil, fmt.Errorf("hyprctl restore failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+	case "minimize":
+		if out, err := runLinuxEnvCmd(ctx, env, "hyprctl", "dispatch", "movetoworkspacesilent", "special:minimized,address:"+addr); err != nil {
+			return nil, fmt.Errorf("hyprctl minimize failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 	case "set_value":
 		if value == "" {

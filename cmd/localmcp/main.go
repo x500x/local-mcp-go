@@ -781,8 +781,14 @@ func main() {
 		srv.Tunnel.Stop()
 		cli.ClearRuntimeState(workDir)
 		exe, err := os.Executable()
+		if runtime.GOOS == "linux" {
+			if appImg := strings.TrimSpace(os.Getenv("APPIMAGE")); appImg != "" {
+				if st, aerr := os.Stat(appImg); aerr == nil && !st.IsDir() {
+					exe, err = appImg, nil
+				}
+			}
+		}
 		if err == nil && exe != "" {
-			exe = strings.TrimSuffix(exe, ".old")
 			// Re-launch using saved .env state so /admin updates (port, secret key, roots, permissions) take effect.
 			childArgs := []string{cmd, "--no-open"}
 			if *enableTray && cmd != "tray" {

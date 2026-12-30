@@ -38,6 +38,17 @@ func runCmdWithStdin(timeout time.Duration, stdin string, name string, args ...s
 	return strings.TrimSpace(string(out)), nil
 }
 
+func runLinuxGuiCmd(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	env := resolveLinuxDisplayEnv(ctx)
+	out, err := runLinuxEnvCmd(ctx, env, name, args...)
+	if err != nil {
+		return "", fmt.Errorf("%s failed: %v (%s)", name, err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 func darwinKeyCode(k string) (int, bool) {
 	codes := map[string]int{
 		"ENTER": 36, "RETURN": 36, "TAB": 48, "SPACE": 49,
@@ -71,6 +82,59 @@ func linuxKeyName(k string) string {
 	return strings.ToLower(strings.TrimSpace(k))
 }
 
+func buildWtypeKeyArgs(keys []string) ([]string, error) {
+	modMap := map[string]string{
+		"CTRL": "ctrl", "CONTROL": "ctrl",
+		"ALT": "alt", "OPTION": "alt",
+		"SHIFT": "shift",
+		"WIN": "logo", "META": "logo", "SUPER": "logo", "CMD": "logo", "COMMAND": "logo",
+	}
+	var held []string
+	var primary string
+	for _, k := range keys {
+		up := strings.ToUpper(strings.TrimSpace(k))
+		if mod, isMod := modMap[up]; isMod {
+			held = append(held, mod)
+			continue
+		}
+		primary = linuxKeyName(k)
+	}
+	if primary == "" {
+		return nil, fmt.Errorf("keys must include a non-modifier key")
+	}
+	args := make([]string, 0, len(held)*4+2)
+	for _, m := range held {
+		args = append(args, "-M", m)
+	}
+	args = append(args, "-k", primary)
+	for i := len(held) - 1; i >= 0; i-- {
+		args = append(args, "-m", held[i])
+	}
+	return args, nil
+}
+
+func parseHyprctlCursorPos(raw string) (int, int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") {
+		var obj struct {
+			X int `json:"x"`
+			Y int `json:"y"`
+		}
+		if json.Unmarshal([]byte(trimmed), &obj) == nil {
+			return obj.X, obj.Y, true
+		}
+	}
+	parts := strings.Split(trimmed, ",")
+	if len(parts) == 2 {
+		x, errX := strconv.Atoi(strings.TrimSpace(parts[0]))
+		y, errY := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if errX == nil && errY == nil {
+			return x, y, true
+		}
+	}
+	return 0, 0, false
+}
+
 func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []ToolDef {
 	return []ToolDef{
 		{
@@ -95,12 +159,30 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 					}
 					return core.ErrorResult(fmt.Errorf("unexpected cursor output: %s", out))
 				case "linux":
-					out, err := runCmdTimeout(5*time.Second, "xdotool", "getmouselocation", "--shell")
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					env := resolveLinuxDisplayEnv(ctx)
+					backend := detectLinuxDesktopBackend(envSliceToMap(env))
+					if backend == "hyprland" {
+						if _, err := exec.LookPath("hyprctl"); err == nil {
+							if out, herr := runLinuxEnvCmd(ctx, env, "hyprctl", "cursorpos", "-j"); herr == nil {
+								if x, y, ok := parseHyprctlCursorPos(string(out)); ok {
+									return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y, "backend": "hyprland"})
+								}
+							}
+							if out, herr := runLinuxEnvCmd(ctx, env, "hyprctl", "cursorpos"); herr == nil {
+								if x, y, ok := parseHyprctlCursorPos(string(out)); ok {
+									return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y, "backend": "hyprland"})
+								}
+							}
+						}
+					}
+					outBytes, err := runLinuxEnvCmd(ctx, env, "xdotool", "getmouselocation", "--shell")
 					if err != nil {
-						return core.ErrorResult(fmt.Errorf("xdotool required on Linux for get_cursor_position: %w", err))
+						return core.ErrorResult(fmt.Errorf("xdotool (X11) or hyprctl (Hyprland) required on Linux for get_cursor_position: %v (%s)", err, strings.TrimSpace(string(outBytes))))
 					}
 					var x, y int
-					for _, line := range strings.Split(out, "\n") {
+					for _, line := range strings.Split(string(outBytes), "\n") {
 						if strings.HasPrefix(line, "X=") {
 							x, _ = strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(line), "X="))
 						} else if strings.HasPrefix(line, "Y=") {
@@ -142,19 +224,40 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 					}
 					return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y})
 				case "linux":
-					if _, err := exec.LookPath("xdotool"); err == nil {
-						if _, err := runCmdTimeout(5*time.Second, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y)); err != nil {
-							return core.ErrorResult(err)
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					env := resolveLinuxDisplayEnv(ctx)
+					backend := detectLinuxDesktopBackend(envSliceToMap(env))
+					if backend == "hyprland" {
+						if _, err := exec.LookPath("hyprctl"); err == nil {
+							if out, herr := runLinuxEnvCmd(ctx, env, "hyprctl", "dispatch", "movecursor", strconv.Itoa(x), strconv.Itoa(y)); herr == nil {
+								return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y, "backend": "hyprland"})
+							} else if _, yerr := exec.LookPath("ydotool"); yerr != nil {
+								return core.ErrorResult(fmt.Errorf("hyprctl movecursor failed: %v (%s)", herr, strings.TrimSpace(string(out))))
+							}
 						}
-						return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y})
+					}
+					if backend == "x11" {
+						if _, err := exec.LookPath("xdotool"); err == nil {
+							if out, xerr := runLinuxEnvCmd(ctx, env, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y)); xerr != nil {
+								return core.ErrorResult(fmt.Errorf("xdotool mousemove failed: %v (%s)", xerr, strings.TrimSpace(string(out))))
+							}
+							return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y})
+						}
 					}
 					if _, err := exec.LookPath("ydotool"); err == nil {
-						if _, err := runCmdTimeout(5*time.Second, "ydotool", "mousemove", "--absolute", "-x", strconv.Itoa(x), "-y", strconv.Itoa(y)); err != nil {
-							return core.ErrorResult(err)
+						if out, yerr := runLinuxEnvCmd(ctx, env, "ydotool", "mousemove", "--absolute", "-x", strconv.Itoa(x), "-y", strconv.Itoa(y)); yerr != nil {
+							return core.ErrorResult(fmt.Errorf("ydotool mousemove failed: %v (%s)", yerr, strings.TrimSpace(string(out))))
 						}
 						return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y})
 					}
-					return core.ErrorResult(fmt.Errorf("xdotool or ydotool is required on Linux for move_mouse"))
+					if _, err := exec.LookPath("xdotool"); err == nil {
+						if out, xerr := runLinuxEnvCmd(ctx, env, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y)); xerr != nil {
+							return core.ErrorResult(fmt.Errorf("xdotool mousemove failed: %v (%s)", xerr, strings.TrimSpace(string(out))))
+						}
+						return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y})
+					}
+					return core.ErrorResult(fmt.Errorf("xdotool, hyprctl, or ydotool is required on Linux for move_mouse"))
 				default:
 					return core.ErrorResult(fmt.Errorf("move_mouse is not supported on %s", runtime.GOOS))
 				}
@@ -209,6 +312,15 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 					}
 					return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y, "button": btn, "clicks": clicks})
 				case "linux":
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					env := resolveLinuxDisplayEnv(ctx)
+					backend := detectLinuxDesktopBackend(envSliceToMap(env))
+					if backend != "x11" {
+						if err := linuxWaylandMouseClick(ctx, env, backend, x, y, btn, clicks); err == nil {
+							return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y, "button": btn, "clicks": clicks, "backend": backend})
+						}
+					}
 					btnNum := "1"
 					if btn == "middle" {
 						btnNum = "2"
@@ -216,12 +328,18 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 						btnNum = "3"
 					}
 					if _, err := exec.LookPath("xdotool"); err == nil {
-						if _, err := runCmdTimeout(5*time.Second, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y), "click", "--repeat", strconv.Itoa(clicks), btnNum); err != nil {
-							return core.ErrorResult(err)
+						out, xerr := runLinuxEnvCmd(ctx, env, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y), "click", "--repeat", strconv.Itoa(clicks), btnNum)
+						if xerr == nil {
+							return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y, "button": btn, "clicks": clicks})
 						}
+						if _, yerr := exec.LookPath("ydotool"); yerr != nil {
+							return core.ErrorResult(fmt.Errorf("xdotool click failed: %v (%s)", xerr, strings.TrimSpace(string(out))))
+						}
+					}
+					if err := linuxWaylandMouseClick(ctx, env, backend, x, y, btn, clicks); err == nil {
 						return core.JSONResult(map[string]any{"ok": true, "x": x, "y": y, "button": btn, "clicks": clicks})
 					}
-					return core.ErrorResult(fmt.Errorf("xdotool is required on Linux for mouse_click"))
+					return core.ErrorResult(fmt.Errorf("xdotool (X11) or ydotool (Wayland) is required on Linux for mouse_click"))
 				default:
 					return core.ErrorResult(fmt.Errorf("mouse_click is not supported on %s", runtime.GOOS))
 				}
@@ -287,15 +405,47 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 					}
 					return core.JSONResult(map[string]any{"ok": true, "keys": keys})
 				case "linux":
-					mapped := make([]string, 0, len(keys))
-					for _, k := range keys {
-						mapped = append(mapped, linuxKeyName(k))
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					env := resolveLinuxDisplayEnv(ctx)
+					backend := detectLinuxDesktopBackend(envSliceToMap(env))
+					if backend != "x11" {
+						if _, err := exec.LookPath("wtype"); err == nil {
+							wArgs, berr := buildWtypeKeyArgs(keys)
+							if berr != nil {
+								return core.ErrorResult(berr)
+							}
+							if out, werr := runLinuxEnvCmd(ctx, env, "wtype", wArgs...); werr == nil {
+								return core.JSONResult(map[string]any{"ok": true, "keys": keys, "backend": backend})
+							} else if _, xerr := exec.LookPath("xdotool"); xerr != nil {
+								return core.ErrorResult(fmt.Errorf("wtype key press failed: %v (%s)", werr, strings.TrimSpace(string(out))))
+							}
+						}
 					}
-					chord := strings.Join(mapped, "+")
-					if _, err := runCmdTimeout(5*time.Second, "xdotool", "key", "--clearmodifiers", chord); err != nil {
-						return core.ErrorResult(fmt.Errorf("xdotool required on Linux for press_keys: %w", err))
+					if _, err := exec.LookPath("xdotool"); err == nil {
+						mapped := make([]string, 0, len(keys))
+						for _, k := range keys {
+							mapped = append(mapped, linuxKeyName(k))
+						}
+						chord := strings.Join(mapped, "+")
+						out, xerr := runLinuxEnvCmd(ctx, env, "xdotool", "key", "--clearmodifiers", chord)
+						if xerr == nil {
+							return core.JSONResult(map[string]any{"ok": true, "keys": keys})
+						}
+						return core.ErrorResult(fmt.Errorf("xdotool key press failed: %v (%s)", xerr, strings.TrimSpace(string(out))))
 					}
-					return core.JSONResult(map[string]any{"ok": true, "keys": keys})
+					if _, err := exec.LookPath("wtype"); err == nil {
+						wArgs, berr := buildWtypeKeyArgs(keys)
+						if berr != nil {
+							return core.ErrorResult(berr)
+						}
+						out, werr := runLinuxEnvCmd(ctx, env, "wtype", wArgs...)
+						if werr == nil {
+							return core.JSONResult(map[string]any{"ok": true, "keys": keys})
+						}
+						return core.ErrorResult(fmt.Errorf("wtype key press failed: %v (%s)", werr, strings.TrimSpace(string(out))))
+					}
+					return core.ErrorResult(fmt.Errorf("xdotool (X11) or wtype (Wayland) is required on Linux for press_keys"))
 				default:
 					return core.ErrorResult(fmt.Errorf("press_keys is not supported on %s", runtime.GOOS))
 				}
@@ -323,18 +473,68 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 				text := strArg(args, "text")
 				switch runtime.GOOS {
 				case "darwin":
+					// Snapshot existing clipboard before overwriting via pbcopy, and restore after Cmd+V completes.
+					pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
+					prevBytes, prevErr := exec.CommandContext(pctx, "pbpaste").Output()
+					pcancel()
+
 					if _, err := runCmdWithStdin(5*time.Second, text, "pbcopy"); err != nil {
 						return core.ErrorResult(err)
 					}
-					if _, err := runCmdTimeout(5*time.Second, "osascript", "-e", `tell application "System Events" to keystroke "v" using {command down}`); err != nil {
-						return core.ErrorResult(err)
+					_, pasteErr := runCmdTimeout(5*time.Second, "osascript", "-e", `tell application "System Events" to keystroke "v" using {command down}`)
+					if prevErr == nil {
+						time.Sleep(80 * time.Millisecond)
+						_, _ = runCmdWithStdin(3*time.Second, string(prevBytes), "pbcopy")
+					}
+					if pasteErr != nil {
+						return core.ErrorResult(pasteErr)
 					}
 					return core.JSONResult(map[string]any{"ok": true, "length": len(text)})
 				case "linux":
-					if _, err := runCmdTimeout(8*time.Second, "xdotool", "type", "--clearmodifiers", "--delay", "12", "--", text); err != nil {
-						return core.ErrorResult(fmt.Errorf("xdotool required on Linux for type_text: %w", err))
+					ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+					defer cancel()
+					env := resolveLinuxDisplayEnv(ctx)
+					backend := detectLinuxDesktopBackend(envSliceToMap(env))
+					if backend != "x11" {
+						if _, err := exec.LookPath("wtype"); err == nil {
+							if out, werr := runLinuxEnvCmd(ctx, env, "wtype", "--", text); werr == nil {
+								return core.JSONResult(map[string]any{"ok": true, "length": len(text), "backend": backend})
+							} else if _, xerr := exec.LookPath("xdotool"); xerr != nil {
+								if _, yerr := exec.LookPath("ydotool"); yerr != nil {
+									return core.ErrorResult(fmt.Errorf("wtype failed: %v (%s)", werr, strings.TrimSpace(string(out))))
+								}
+							}
+						}
+						if _, err := exec.LookPath("ydotool"); err == nil {
+							if out, yerr := runLinuxEnvCmd(ctx, env, "ydotool", "type", "--", text); yerr == nil {
+								return core.JSONResult(map[string]any{"ok": true, "length": len(text), "backend": backend})
+							} else if _, xerr := exec.LookPath("xdotool"); xerr != nil {
+								return core.ErrorResult(fmt.Errorf("ydotool type failed: %v (%s)", yerr, strings.TrimSpace(string(out))))
+							}
+						}
 					}
-					return core.JSONResult(map[string]any{"ok": true, "length": len(text)})
+					if _, err := exec.LookPath("xdotool"); err == nil {
+						out, xerr := runLinuxEnvCmd(ctx, env, "xdotool", "type", "--clearmodifiers", "--delay", "12", "--", text)
+						if xerr == nil {
+							return core.JSONResult(map[string]any{"ok": true, "length": len(text)})
+						}
+						return core.ErrorResult(fmt.Errorf("xdotool type failed: %v (%s)", xerr, strings.TrimSpace(string(out))))
+					}
+					if _, err := exec.LookPath("wtype"); err == nil {
+						out, werr := runLinuxEnvCmd(ctx, env, "wtype", "--", text)
+						if werr == nil {
+							return core.JSONResult(map[string]any{"ok": true, "length": len(text)})
+						}
+						return core.ErrorResult(fmt.Errorf("wtype failed: %v (%s)", werr, strings.TrimSpace(string(out))))
+					}
+					if _, err := exec.LookPath("ydotool"); err == nil {
+						out, yerr := runLinuxEnvCmd(ctx, env, "ydotool", "type", "--", text)
+						if yerr == nil {
+							return core.JSONResult(map[string]any{"ok": true, "length": len(text)})
+						}
+						return core.ErrorResult(fmt.Errorf("ydotool type failed: %v (%s)", yerr, strings.TrimSpace(string(out))))
+					}
+					return core.ErrorResult(fmt.Errorf("xdotool (X11), wtype, or ydotool (Wayland) is required on Linux for type_text"))
 				default:
 					return core.ErrorResult(fmt.Errorf("type_text is not supported on %s", runtime.GOOS))
 				}

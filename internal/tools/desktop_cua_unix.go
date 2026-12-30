@@ -1,10 +1,13 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -12,6 +15,46 @@ import (
 func jsEscape(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func parseDesktopJXAOutput(out []byte, fallback map[string]any) (any, error) {
+	trimmed := bytes.TrimSpace(out)
+	var parsed any
+	if len(trimmed) > 0 && json.Unmarshal(trimmed, &parsed) == nil {
+		if m, ok := parsed.(map[string]any); ok {
+			if okVal, hasOK := m["ok"].(bool); hasOK && !okVal {
+				errMsg, _ := m["error"].(string)
+				errMsg = strings.TrimSpace(errMsg)
+				if errMsg == "" {
+					errMsg = "desktop UI operation failed"
+				}
+				return nil, fmt.Errorf("%s", errMsg)
+			}
+		}
+		return parsed, nil
+	}
+	if fallback != nil {
+		return fallback, nil
+	}
+	return map[string]any{"ok": true, "output": string(trimmed)}, nil
+}
+
+func linuxProcName(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
+		if name := strings.TrimSpace(string(b)); name != "" {
+			return name
+		}
+	}
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil && len(b) > 0 {
+		arg0 := string(bytes.SplitN(b, []byte{0}, 2)[0])
+		if base := strings.TrimSpace(filepath.Base(arg0)); base != "" && base != "." {
+			return base
+		}
+	}
+	return ""
 }
 
 func darwinDesktopInspect(ctx context.Context, mode, appFilter, titleFilter, queryFilter string, maxNodes int) (any, error) {
@@ -57,11 +100,7 @@ JSON.stringify({ ok: true, mode: 'windows', count: list.length, windows: list })
 		if err != nil {
 			return nil, fmt.Errorf("osascript failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
-		var parsed any
-		if json.Unmarshal(out, &parsed) == nil {
-			return parsed, nil
-		}
-		return map[string]any{"ok": true, "output": strings.TrimSpace(string(out))}, nil
+		return parseDesktopJXAOutput(out, nil)
 	}
 
 	// tree or find mode via System Events Accessibility entireContents
@@ -120,11 +159,7 @@ if (!targetWin) {
 	if err != nil {
 		return nil, fmt.Errorf("osascript failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	var parsed any
-	if json.Unmarshal(out, &parsed) == nil {
-		return parsed, nil
-	}
-	return map[string]any{"ok": true, "output": strings.TrimSpace(string(out))}, nil
+	return parseDesktopJXAOutput(out, nil)
 }
 
 func darwinDesktopAct(ctx context.Context, action, appFilter, titleFilter, elName, value string, x, y int) (any, error) {
@@ -134,11 +169,7 @@ func darwinDesktopAct(ctx context.Context, action, appFilter, titleFilter, elNam
 		if err != nil {
 			return nil, fmt.Errorf("osascript click failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
-		var parsed any
-		if json.Unmarshal(out, &parsed) == nil {
-			return parsed, nil
-		}
-		return map[string]any{"ok": true, "action": "click", "x": x, "y": y}, nil
+		return parseDesktopJXAOutput(out, map[string]any{"ok": true, "action": "click", "x": x, "y": y})
 	}
 
 	jxa := fmt.Sprintf(`
@@ -180,8 +211,13 @@ if (!proc) {
   win.attributes.byName('AXFullScreen').value = true;
   JSON.stringify({ ok: true, action: act, process: String(proc.name()) });
 } else if (act === 'close' && win) {
-  win.buttons.whose({ subrole: 'AXCloseButton' })[0].click();
-  JSON.stringify({ ok: true, action: act, process: String(proc.name()) });
+  var closeBtns = win.buttons.whose({ subrole: 'AXCloseButton' })();
+  if (!closeBtns || !closeBtns.length) {
+    JSON.stringify({ ok: false, error: 'Close button not found on window' });
+  } else {
+    closeBtns[0].click();
+    JSON.stringify({ ok: true, action: act, process: String(proc.name()) });
+  }
 } else if ((act === 'invoke' || act === 'click' || act === 'toggle' || act === 'set_value') && win) {
   var elems = win.entireContents();
   var found = null;
@@ -208,11 +244,7 @@ if (!proc) {
 	if err != nil {
 		return nil, fmt.Errorf("osascript act failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	var parsed any
-	if json.Unmarshal(out, &parsed) == nil {
-		return parsed, nil
-	}
-	return map[string]any{"ok": true, "output": strings.TrimSpace(string(out))}, nil
+	return parseDesktopJXAOutput(out, nil)
 }
 
 func linuxDesktopInspect(ctx context.Context, mode, appFilter, titleFilter string, hwnd int) (any, error) {
@@ -244,63 +276,111 @@ func linuxDesktopInspect(ctx context.Context, mode, appFilter, titleFilter strin
 			w, _ := strconv.Atoi(fields[5])
 			h, _ := strconv.Atoi(fields[6])
 			title := strings.Join(fields[8:], " ")
+			procName := linuxProcName(pid)
 			if hwnd > 0 && int(wid) != hwnd {
 				continue
 			}
 			if titleL != "" && !strings.Contains(strings.ToLower(title), titleL) {
 				continue
 			}
-			if appL != "" && !strings.Contains(strings.ToLower(title), appL) {
+			if appL != "" && !strings.Contains(strings.ToLower(procName), appL) && !strings.Contains(strings.ToLower(title), appL) {
 				continue
 			}
-			windows = append(windows, map[string]any{
+			entry := map[string]any{
 				"hwnd":      wid,
 				"pid":       pid,
 				"title":     title,
 				"isEnabled": true,
 				"bounds":    map[string]int{"x": x, "y": y, "width": w, "height": h},
-			})
+			}
+			if procName != "" {
+				entry["process"] = procName
+			}
+			windows = append(windows, entry)
 		}
 		return map[string]any{"ok": true, "mode": mode, "count": len(windows), "windows": windows}, nil
 	}
 	if _, err := exec.LookPath("xdotool"); err == nil {
-		out, err := exec.CommandContext(ctx, "xdotool", "search", "--onlyvisible", "--name", ".").CombinedOutput()
+		out, err := runLinuxEnvCmd(ctx, env, "xdotool", "search", "--onlyvisible", "--name", ".")
 		if err != nil {
-			return nil, fmt.Errorf("xdotool search failed: %v", err)
+			return nil, fmt.Errorf("xdotool search failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 		var windows []map[string]any
+		appL := strings.ToLower(appFilter)
 		titleL := strings.ToLower(titleFilter)
 		for _, idStr := range strings.Fields(string(out)) {
 			wid, _ := strconv.ParseInt(idStr, 10, 64)
 			if hwnd > 0 && int(wid) != hwnd {
 				continue
 			}
-			nameOut, _ := exec.CommandContext(ctx, "xdotool", "getwindowname", idStr).Output()
+			nameOut, _ := runLinuxEnvCmd(ctx, env, "xdotool", "getwindowname", idStr)
 			title := strings.TrimSpace(string(nameOut))
+			pidOut, _ := runLinuxEnvCmd(ctx, env, "xdotool", "getwindowpid", idStr)
+			pid, _ := strconv.Atoi(strings.TrimSpace(string(pidOut)))
+			procName := linuxProcName(pid)
 			if titleL != "" && !strings.Contains(strings.ToLower(title), titleL) {
 				continue
 			}
-			windows = append(windows, map[string]any{"hwnd": wid, "title": title, "isEnabled": true})
+			if appL != "" && !strings.Contains(strings.ToLower(procName), appL) && !strings.Contains(strings.ToLower(title), appL) {
+				continue
+			}
+			entry := map[string]any{"hwnd": wid, "title": title, "isEnabled": true}
+			if pid > 0 {
+				entry["pid"] = pid
+			}
+			if procName != "" {
+				entry["process"] = procName
+			}
+			windows = append(windows, entry)
 		}
 		return map[string]any{"ok": true, "mode": mode, "count": len(windows), "windows": windows}, nil
 	}
 	return nil, fmt.Errorf("wmctrl or xdotool is required on Linux for desktop_inspect")
 }
 
-func linuxResolveWindowID(ctx context.Context, hwnd int, appFilter, titleFilter string) (string, error) {
+func linuxResolveWindowID(ctx context.Context, env []string, hwnd int, appFilter, titleFilter string) (string, error) {
 	if hwnd > 0 {
 		return strconv.Itoa(hwnd), nil
+	}
+	if appFilter == "" && titleFilter == "" {
+		return "", fmt.Errorf("hwnd, app, or title is required on Linux")
+	}
+	if _, err := exec.LookPath("wmctrl"); err == nil {
+		if out, werr := runLinuxEnvCmd(ctx, env, "wmctrl", "-lp"); werr == nil {
+			appL := strings.ToLower(appFilter)
+			titleL := strings.ToLower(titleFilter)
+			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) < 4 {
+					continue
+				}
+				wid, parseErr := strconv.ParseInt(fields[0], 0, 64)
+				if parseErr != nil || wid <= 0 {
+					continue
+				}
+				pid, _ := strconv.Atoi(fields[2])
+				title := ""
+				if len(fields) >= 5 {
+					title = strings.Join(fields[4:], " ")
+				}
+				procName := linuxProcName(pid)
+				if titleL != "" && !strings.Contains(strings.ToLower(title), titleL) {
+					continue
+				}
+				if appL != "" && !strings.Contains(strings.ToLower(procName), appL) && !strings.Contains(strings.ToLower(title), appL) {
+					continue
+				}
+				return strconv.FormatInt(wid, 10), nil
+			}
+		}
 	}
 	q := titleFilter
 	if q == "" {
 		q = appFilter
 	}
-	if q == "" {
-		return "", fmt.Errorf("hwnd, app, or title is required on Linux")
-	}
-	out, err := exec.CommandContext(ctx, "xdotool", "search", "--onlyvisible", "--name", q).CombinedOutput()
+	out, err := runLinuxEnvCmd(ctx, env, "xdotool", "search", "--onlyvisible", "--name", q)
 	if err != nil {
-		return "", fmt.Errorf("window not found for %q: %v", q, err)
+		return "", fmt.Errorf("window not found for %q: %v (%s)", q, err, strings.TrimSpace(string(out)))
 	}
 	ids := strings.Fields(string(out))
 	if len(ids) == 0 {
@@ -309,13 +389,28 @@ func linuxResolveWindowID(ctx context.Context, hwnd int, appFilter, titleFilter 
 	return ids[0], nil
 }
 
+func formatWmctrlHexID(widDecOrHex string) string {
+	if strings.HasPrefix(strings.ToLower(widDecOrHex), "0x") {
+		return widDecOrHex
+	}
+	if n, err := strconv.ParseInt(widDecOrHex, 10, 64); err == nil && n > 0 {
+		return fmt.Sprintf("0x%x", n)
+	}
+	return widDecOrHex
+}
+
 func linuxDesktopAct(ctx context.Context, action string, hwnd int, appFilter, titleFilter, value string, x, y int) (any, error) {
 	env := resolveLinuxDisplayEnv(ctx)
 	backend := detectLinuxDesktopBackend(envSliceToMap(env))
 	if backend == "hyprland" {
-		return hyprlandDesktopAct(ctx, env, action, hwnd, appFilter, titleFilter, value)
+		return hyprlandDesktopAct(ctx, env, action, hwnd, appFilter, titleFilter, value, x, y)
 	}
 	if backend == "kde" || backend == "gnome" {
+		if action == "click" && x >= 0 && y >= 0 {
+			if err := linuxWaylandMouseClick(ctx, env, backend, x, y, "left", 1); err == nil {
+				return map[string]any{"ok": true, "backend": backend, "action": "click", "x": x, "y": y}, nil
+			}
+		}
 		return nil, fmt.Errorf("desktop_act is not supported on %s Wayland (take_screenshot is supported)", backend)
 	}
 	if action == "click" && x >= 0 && y >= 0 {
@@ -325,7 +420,7 @@ func linuxDesktopAct(ctx context.Context, action string, hwnd int, appFilter, ti
 		}
 		return map[string]any{"ok": true, "action": "click", "x": x, "y": y}, nil
 	}
-	wid, err := linuxResolveWindowID(ctx, hwnd, appFilter, titleFilter)
+	wid, err := linuxResolveWindowID(ctx, env, hwnd, appFilter, titleFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -346,12 +441,12 @@ func linuxDesktopAct(ctx context.Context, action string, hwnd int, appFilter, ti
 			return nil, fmt.Errorf("windowminimize failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 	case "maximize":
-		out, err := runLinuxEnvCmd(ctx, env, "wmctrl", "-i", "-r", wid, "-b", "add,maximized_vert,maximized_horz")
+		out, err := runLinuxEnvCmd(ctx, env, "wmctrl", "-i", "-r", formatWmctrlHexID(wid), "-b", "add,maximized_vert,maximized_horz")
 		if err != nil {
 			return nil, fmt.Errorf("wmctrl maximize failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 	case "restore":
-		out, err := runLinuxEnvCmd(ctx, env, "wmctrl", "-i", "-r", wid, "-b", "remove,maximized_vert,maximized_horz")
+		out, err := runLinuxEnvCmd(ctx, env, "wmctrl", "-i", "-r", formatWmctrlHexID(wid), "-b", "remove,maximized_vert,maximized_horz")
 		if err != nil {
 			return nil, fmt.Errorf("wmctrl restore failed: %v (%s)", err, strings.TrimSpace(string(out)))
 		}

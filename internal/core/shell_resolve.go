@@ -49,21 +49,73 @@ func NormalizeDefaultShell(raw string) string {
 	}
 }
 
+func isWSLSystemBash(p string) bool {
+	low := strings.ToLower(strings.ReplaceAll(filepath.Clean(p), "/", `\`))
+	return strings.HasSuffix(low, `\windows\system32\bash.exe`) ||
+		strings.HasSuffix(low, `\windows\sysnative\bash.exe`)
+}
+
 func findGitBash() string {
-	candidates := []string{
-		`C:\Program Files\Git\bin\bash.exe`,
-		`C:\Program Files\Git\usr\bin\bash.exe`,
-		`C:\Program Files (x86)\Git\bin\bash.exe`,
+	return findGitBashWith(exec.LookPath, os.Getenv, os.Stat)
+}
+
+func findGitBashWith(
+	lookPath func(string) (string, error),
+	getenv func(string) string,
+	statFn func(string) (os.FileInfo, error),
+) string {
+	var candidates []string
+	addGitRoot := func(root string) {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			return
+		}
+		candidates = append(candidates,
+			filepath.Join(root, "bin", "bash.exe"),
+			filepath.Join(root, "usr", "bin", "bash.exe"),
+		)
 	}
-	if pf := os.Getenv("ProgramFiles"); pf != "" {
-		candidates = append([]string{filepath.Join(pf, "Git", "bin", "bash.exe")}, candidates...)
+
+	// Derive Git root dynamically from git.exe on PATH (covers custom drives like D:\Git, Scoop, PortableGit).
+	for _, gitBin := range []string{"git.exe", "git"} {
+		if gp, err := lookPath(gitBin); err == nil && strings.TrimSpace(gp) != "" {
+			resolved := gp
+			if real, rerr := filepath.EvalSymlinks(gp); rerr == nil && real != "" {
+				resolved = real
+			}
+			dir := filepath.Dir(resolved)
+			for depth := 0; depth < 3 && dir != "" && dir != "." && dir != filepath.Dir(dir); depth++ {
+				addGitRoot(dir)
+				dir = filepath.Dir(dir)
+			}
+			break
+		}
 	}
+
+	if pf := getenv("ProgramFiles"); pf != "" {
+		addGitRoot(filepath.Join(pf, "Git"))
+	}
+	if pfx86 := getenv("ProgramFiles(x86)"); pfx86 != "" {
+		addGitRoot(filepath.Join(pfx86, "Git"))
+	}
+	if localApp := getenv("LOCALAPPDATA"); localApp != "" {
+		addGitRoot(filepath.Join(localApp, "Programs", "Git"))
+	}
+	if home := getenv("USERPROFILE"); home != "" {
+		addGitRoot(filepath.Join(home, "scoop", "apps", "git", "current"))
+	}
+	addGitRoot(`C:\Program Files\Git`)
+	addGitRoot(`C:\Program Files (x86)\Git`)
+
 	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+		if isWSLSystemBash(c) {
+			continue
+		}
+		if st, err := statFn(c); err == nil && !st.IsDir() {
 			return c
 		}
 	}
-	if p, err := exec.LookPath("bash.exe"); err == nil {
+	if p, err := lookPath("bash.exe"); err == nil && !isWSLSystemBash(p) {
 		return p
 	}
 	return ""

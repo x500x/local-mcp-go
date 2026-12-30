@@ -419,10 +419,27 @@ public class AndroidBridgeServer {
             writeJson(output, 400, new JSONObject().put("error", "command array is required"));
             return;
         }
-        String[] argv = new String[cmdArr.length()];
-        for (int i = 0; i < cmdArr.length(); i++) {
-            argv[i] = cmdArr.optString(i, "");
+        List<String> argvList = new java.util.ArrayList<>(cmdArr.length() + 8);
+        String firstCmd = cmdArr.optString(0, "");
+        JSONObject envObj = body.optJSONObject("env");
+        if (envObj != null && envObj.length() > 0 && !"/system/bin/env".equals(firstCmd) && !"env".equals(firstCmd)) {
+            argvList.add("/system/bin/env");
+            java.util.Iterator<String> keys = envObj.keys();
+            List<String> sortedKeys = new java.util.ArrayList<>();
+            while (keys.hasNext()) {
+                sortedKeys.add(keys.next());
+            }
+            java.util.Collections.sort(sortedKeys);
+            for (String k : sortedKeys) {
+                if (k != null && !k.isEmpty() && k.indexOf('=') < 0 && k.indexOf('\0') < 0) {
+                    argvList.add(k + "=" + envObj.optString(k, ""));
+                }
+            }
         }
+        for (int i = 0; i < cmdArr.length(); i++) {
+            argvList.add(cmdArr.optString(i, ""));
+        }
+        String[] argv = argvList.toArray(new String[0]);
         String cwd = body.optString("cwd", "");
         try {
             JSONObject res = ShizukuHelper.exec(argv, cwd, timeoutMs);

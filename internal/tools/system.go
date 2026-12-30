@@ -47,6 +47,7 @@ func runExecWithEnv(ctx context.Context, exe string, argv []string, cwd string, 
 
 func runExecOnCurrentDesktop(ctx context.Context, exe string, argv []string, cwd string, hideWindow bool, env []string) (stdout, stderr string, exitCode int, timedOut bool) {
 	cmd := exec.CommandContext(ctx, exe, argv...)
+	core.PrepareProcTree(cmd)
 	if hideWindow {
 		core.HideWindow(cmd)
 	}
@@ -55,7 +56,29 @@ func runExecOnCurrentDesktop(ctx context.Context, exe string, argv []string, cwd
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
-	err := cmd.Run()
+	var pt *core.ProcTree
+	cmd.Cancel = func() error {
+		if pt != nil {
+			pt.Kill()
+		}
+		if cmd.Process != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+	err := cmd.Start()
+	if err == nil {
+		pt = core.AttachProcTree(cmd)
+		err = cmd.Wait()
+		if pt != nil {
+			if ctx.Err() != nil {
+				pt.Kill()
+			} else {
+				pt.Close()
+			}
+		}
+	}
 	if ctx.Err() == context.DeadlineExceeded {
 		timedOut = true
 		exitCode = 124
@@ -192,19 +215,24 @@ func buildSystemTools(
 					if err := auth.VerifyControlPin(authCtx, strArg(args, "control_pin")); err != nil {
 						return core.ErrorResult(err)
 					}
-					if s.Platform == "android" || androidBridgeURL() != "" {
-						check := core.CheckSelfUpdate(context.Background())
-						return core.JSONResult(map[string]any{
-							"ok":                   false,
-							"platform":             "android",
-							"manualUpdateRequired": true,
-							"message":              "Android APK cannot self-overwrite in place; download and install the latest APK from Releases.",
-							"update":               check,
-						})
+					if s.Platform == "android" && androidBridgeURL() == "" {
+						if exe, err := os.Executable(); err == nil && strings.HasPrefix(exe, "/data/app/") {
+							check := core.CheckSelfUpdate(context.Background())
+							return core.JSONResult(map[string]any{
+								"ok":                   false,
+								"platform":             "android",
+								"manualUpdateRequired": true,
+								"message":              "Android APK bridge is unavailable for in-app upgrade; download and install the latest APK from Releases.",
+								"update":               check,
+							})
+						}
 					}
 					st, err := core.StartSelfUpdateAsync("", "", "", true)
 					if err != nil {
 						return core.JSONResult(map[string]any{"ok": false, "error": err.Error(), "status": st})
+					}
+					if androidBridgeURL() != "" {
+						return core.JSONResult(map[string]any{"ok": true, "platform": "android", "message": "Android APK self-update started; downloading and triggering APK installation via Android bridge.", "status": st})
 					}
 					return core.JSONResult(map[string]any{"ok": true, "message": "Self-update started; server will swap binary and restart automatically.", "status": st})
 				case "reload":
@@ -361,14 +389,15 @@ func buildSystemTools(
 						hcancel()
 					}
 					if wantShizuku || autoShizuku {
-						res, err := callAndroidBridgeShizukuExec(ctx, []string{"sh", "-c", strArg(args, "command")}, cwd, timeoutMs)
+						shScript := buildShizukuShellScript(strArg(args, "command"), strict)
+						res, err := callAndroidBridgeShizukuExec(ctx, []string{"sh", "-c", shScript}, cwd, extraEnv, timeoutMs)
 						if err != nil {
 							return core.ErrorResult(err)
 						}
 						return core.JSONResult(map[string]any{
 							"shell":    "shizuku",
+							"strict":   strict,
 							"elevated": "shizuku",
-							"uid":      res.UID,
 							"cwd":      cwd,
 							"exitCode": res.ExitCode,
 							"timedOut": res.TimedOut,
@@ -473,7 +502,7 @@ func buildSystemTools(
 					h, herr := callAndroidBridgeHealth(hctx)
 					hcancel()
 					if herr == nil && h.ShizukuGranted {
-						res, err := callAndroidBridgeShizukuExec(ctx, cmdSlice, cwd, timeoutMs)
+						res, err := callAndroidBridgeShizukuExec(ctx, cmdSlice, cwd, extraEnv, timeoutMs)
 						if err != nil {
 							return core.ErrorResult(err)
 						}

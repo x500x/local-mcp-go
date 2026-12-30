@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/x500x/local-mcp-go/internal/i18n"
@@ -52,6 +53,26 @@ func SaveCollabNodes(artifactDir string, nodes []CollabNode) error {
 	return os.WriteFile(p, b, 0o600)
 }
 
+func windowsStartupDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	appData := os.Getenv("APPDATA")
+	if appData == "" {
+		appData = filepath.Join(home, "AppData", "Roaming")
+	}
+	return filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup"), nil
+}
+
+func windowsLegacyVBSPath() string {
+	dir, err := windowsStartupDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "LocalMCP-Go.vbs")
+}
+
 func autostartUnitPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -59,11 +80,11 @@ func autostartUnitPath() (string, error) {
 	}
 	switch runtime.GOOS {
 	case "windows":
-		appData := os.Getenv("APPDATA")
-		if appData == "" {
-			appData = filepath.Join(home, "AppData", "Roaming")
+		dir, err := windowsStartupDir()
+		if err != nil {
+			return "", err
 		}
-		return filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "LocalMCP-Go.vbs"), nil
+		return filepath.Join(dir, "LocalMCP-Go.lnk"), nil
 	case "darwin":
 		return filepath.Join(home, "Library", "LaunchAgents", "com.x500x.localmcp.plist"), nil
 	default:
@@ -73,37 +94,98 @@ func autostartUnitPath() (string, error) {
 
 // AutostartOptions configures how LocalMCP registers OS startup behavior.
 type AutostartOptions struct {
-	// HeadlessPreLogin registers a Windows BootTrigger scheduled task so LocalMCP
-	// starts headless before user logon (`start --no-tray --no-open --resume`).
+	// HeadlessPreLogin registers a BootTrigger scheduled task / LaunchDaemon / systemd service
+	// so LocalMCP starts headless before user logon (`start --no-tray --no-open --resume`).
 	HeadlessPreLogin bool
 }
 
 const (
 	windowsPreLoginTaskName  = "LocalMCP-Go-PreLogin"
+	macOSLoginLabel          = "com.x500x.localmcp"
 	macOSPreLoginLabel       = "com.x500x.localmcp.prelogin"
 	macOSPreLoginPlistPath   = "/Library/LaunchDaemons/com.x500x.localmcp.prelogin.plist"
 	linuxPreLoginServiceName = "localmcp-go.service"
 	linuxPreLoginUnitPath    = "/etc/systemd/system/localmcp-go.service"
 )
 
+func buildMacOSLaunchdPath(home string) string {
+	var parts []string
+	if h := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(home), `\`, "/"), "/"); h != "" {
+		parts = append(parts,
+			h+"/.local/bin",
+			h+"/.cargo/bin",
+			h+"/.bun/bin",
+		)
+	}
+	parts = append(parts,
+		"/opt/homebrew/bin",
+		"/opt/homebrew/sbin",
+		"/usr/local/bin",
+		"/usr/local/sbin",
+		"/usr/bin",
+		"/bin",
+		"/usr/sbin",
+		"/sbin",
+	)
+	return strings.Join(parts, ":")
+}
+
+// BuildMacOSLoginPlist generates a macOS user LaunchAgent plist with rich Homebrew/user PATH
+// so upstream stdio MCP servers and CLI coding agents (node, npx, uvx, git, claude, codex) resolve reliably.
+func BuildMacOSLoginPlist(exePath, workDir, homeDir string) string {
+	escExe := html.EscapeString(strings.TrimSpace(exePath))
+	escDir := html.EscapeString(strings.TrimSpace(workDir))
+	escPath := html.EscapeString(buildMacOSLaunchdPath(homeDir))
+	homeEntry := ""
+	if h := strings.TrimSpace(homeDir); h != "" {
+		homeEntry = fmt.Sprintf("<key>HOME</key><string>%s</string>\n", html.EscapeString(h))
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>%s</string>
+<key>ProgramArguments</key><array><string>%s</string><string>start</string><string>--no-open</string></array>
+<key>WorkingDirectory</key><string>%s</string>
+<key>EnvironmentVariables</key><dict>
+<key>PATH</key><string>%s</string>
+%s</dict>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+</dict></plist>
+`, macOSLoginLabel, escExe, escDir, escPath, homeEntry)
+}
+
 // BuildMacOSPreLoginPlist generates a macOS system LaunchDaemon plist for pre-login headless boot startup.
 func BuildMacOSPreLoginPlist(exePath, workDir, userName string) string {
 	escExe := html.EscapeString(strings.TrimSpace(exePath))
 	escDir := html.EscapeString(strings.TrimSpace(workDir))
 	userBlock := ""
+	homeDir := ""
 	if u := strings.TrimSpace(userName); u != "" {
 		userBlock = fmt.Sprintf("<key>UserName</key><string>%s</string>\n", html.EscapeString(u))
+		if runtime.GOOS == "darwin" {
+			if usr, err := user.Lookup(u); err == nil && usr.HomeDir != "" {
+				homeDir = usr.HomeDir
+			}
+		}
+		if homeDir == "" && u != "root" {
+			homeDir = "/Users/" + u
+		}
 	}
+	escPath := html.EscapeString(buildMacOSLaunchdPath(homeDir))
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>%s</string>
 %s<key>ProgramArguments</key><array><string>%s</string><string>start</string><string>--no-tray</string><string>--no-open</string><string>--resume</string></array>
 <key>WorkingDirectory</key><string>%s</string>
+<key>EnvironmentVariables</key><dict>
+<key>PATH</key><string>%s</string>
+</dict>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 </dict></plist>
-`, macOSPreLoginLabel, userBlock, escExe, escDir)
+`, macOSPreLoginLabel, userBlock, escExe, escDir, escPath)
 }
 
 // BuildLinuxPreLoginUnit generates a Linux system-level systemd unit for pre-login headless boot startup.
@@ -197,9 +279,18 @@ func AutostartStatus() map[string]any {
 		return map[string]any{"installed": false, "platform": runtime.GOOS}
 	}
 	_, statErr := os.Stat(p)
+	legacyInstalled := false
+	if runtime.GOOS == "windows" && statErr != nil {
+		if legacy := windowsLegacyVBSPath(); legacy != "" {
+			if _, lerr := os.Stat(legacy); lerr == nil {
+				legacyInstalled = true
+				p = legacy
+			}
+		}
+	}
 	preLogin := preLoginInstalled()
 	return map[string]any{
-		"installed":         statErr == nil || preLogin,
+		"installed":         statErr == nil || legacyInstalled || preLogin,
 		"preLoginInstalled": preLogin,
 		"path":              p,
 		"platform":          runtime.GOOS,
@@ -216,6 +307,13 @@ func InstallAutostartWithOptions(workDir string, opts AutostartOptions) (string,
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
+	}
+	if runtime.GOOS == "linux" {
+		if appImg := strings.TrimSpace(os.Getenv("APPIMAGE")); appImg != "" {
+			if st, aerr := os.Stat(appImg); aerr == nil && !st.IsDir() {
+				exe = appImg
+			}
+		}
 	}
 	p, err := autostartUnitPath()
 	if err != nil {
@@ -245,11 +343,14 @@ func InstallAutostartWithOptions(workDir string, opts AutostartOptions) (string,
 			}
 			return fmt.Sprintf("Installed Windows pre-login headless startup task: %s", windowsPreLoginTaskName), nil
 		}
-		vbsWorkDir := strings.ReplaceAll(workDir, `"`, `""`)
-		vbsExe := strings.ReplaceAll(exe, `"`, `""`)
-		vbs := fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.CurrentDirectory = \"%s\"\r\nWshShell.Run \"\"\"%s\"\" tray --hide-window\", 0, False\r\n", vbsWorkDir, vbsExe)
-		if err := os.WriteFile(p, []byte(vbs), 0o644); err != nil {
+		// Write a native Windows Shell Link (.lnk) via IShellLinkW COM — works on Windows 11 24H2+
+		// where VBScript (wscript.exe / .vbs) is deprecated/removed by default.
+		if err := CreateWindowsShortcutLNK(p, exe, "tray --hide-window", workDir, "LocalMCP Go Startup"); err != nil {
 			return "", err
+		}
+		// Clean up any legacy LocalMCP-Go.vbs from earlier versions so it does not double-launch.
+		if legacy := windowsLegacyVBSPath(); legacy != "" {
+			_ = os.Remove(legacy)
 		}
 		return i18n.T("autostart.installed.windows", p), nil
 	case "darwin":
@@ -282,20 +383,18 @@ func InstallAutostartWithOptions(workDir string, opts AutostartOptions) (string,
 			}
 			return fmt.Sprintf("Installed macOS pre-login LaunchDaemon: %s", macOSPreLoginPlistPath), nil
 		}
-		plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>com.x500x.localmcp</string>
-<key>ProgramArguments</key><array><string>%s</string><string>start</string><string>--no-open</string></array>
-<key>WorkingDirectory</key><string>%s</string>
-<key>RunAtLoad</key><true/>
-<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-</dict></plist>
-`, html.EscapeString(exe), html.EscapeString(workDir))
+		home, _ := os.UserHomeDir()
+		plist := BuildMacOSLoginPlist(exe, workDir, home)
 		if err := os.WriteFile(p, []byte(plist), 0o644); err != nil {
 			return "", err
 		}
-		_ = exec.Command("launchctl", "load", p).Run()
+		domain := "gui/" + strconv.Itoa(os.Getuid())
+		_ = exec.Command("launchctl", "bootout", domain+"/"+macOSLoginLabel).Run()
+		_ = exec.Command("launchctl", "bootout", domain, p).Run()
+		if err := exec.Command("launchctl", "bootstrap", domain, p).Run(); err != nil {
+			_ = exec.Command("launchctl", "unload", p).Run()
+			_ = exec.Command("launchctl", "load", "-w", p).Run()
+		}
 		return i18n.T("autostart.installed.macos", p), nil
 	default:
 		if opts.HeadlessPreLogin {
@@ -347,8 +446,14 @@ func UninstallAutostart() (string, error) {
 	case "windows":
 		_ = HideWindow(exec.Command("schtasks", "/Delete", "/TN", "LocalMCP-Go", "/F")).Run()
 		_ = HideWindow(exec.Command("schtasks", "/Delete", "/TN", windowsPreLoginTaskName, "/F")).Run()
+		if legacy := windowsLegacyVBSPath(); legacy != "" {
+			_ = os.Remove(legacy)
+		}
 	case "darwin":
-		_ = exec.Command("launchctl", "unload", p).Run()
+		domain := "gui/" + strconv.Itoa(os.Getuid())
+		if err := exec.Command("launchctl", "bootout", domain+"/"+macOSLoginLabel).Run(); err != nil {
+			_ = exec.Command("launchctl", "unload", "-w", p).Run()
+		}
 		if preLoginInstalled() {
 			shCmd := fmt.Sprintf("(launchctl bootout system/%s 2>/dev/null || launchctl unload -w %s 2>/dev/null || true) && rm -f %s",
 				macOSPreLoginLabel, shellSingleQuote(macOSPreLoginPlistPath), shellSingleQuote(macOSPreLoginPlistPath))

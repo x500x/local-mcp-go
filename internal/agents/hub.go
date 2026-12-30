@@ -950,6 +950,7 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 	var (
 		cmd    *exec.Cmd
 		hidden *core.HiddenProcess
+		pt     *core.ProcTree
 		stdout io.ReadCloser
 		stderr io.ReadCloser
 		err    error
@@ -965,7 +966,8 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 		}
 	}
 	if hidden == nil {
-		cmd = exec.CommandContext(ctx, bin, args...)
+		cmd = exec.Command(bin, args...)
+		core.PrepareProcTree(cmd)
 		if hideTaskWindows {
 			core.HideWindow(cmd)
 		}
@@ -976,18 +978,25 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 		if err = cmd.Start(); err != nil {
 			return "", "", err
 		}
+		pt = core.AttachProcTree(cmd)
 	}
-	var cancelStop chan struct{}
-	if hidden != nil {
-		cancelStop = make(chan struct{})
-		go func() {
-			select {
-			case <-ctx.Done():
+	cancelStop := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			if hidden != nil {
 				_ = hidden.Kill()
-			case <-cancelStop:
+			} else {
+				if pt != nil {
+					pt.Kill()
+				}
+				if cmd != nil && cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
 			}
-		}()
-	}
+		case <-cancelStop:
+		}
+	}()
 	var all strings.Builder
 	var cursorState CursorStreamState
 	var outMu sync.Mutex
@@ -1031,22 +1040,34 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 	go func() { defer wg.Done(); readPipe(stderr, false, "stderr") }()
 	if hidden != nil {
 		_, err = hidden.Wait()
-		close(cancelStop)
-		wgDone := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(wgDone)
-		}()
-		select {
-		case <-wgDone:
-		case <-time.After(250 * time.Millisecond):
-		}
-		_ = stdout.Close()
-		_ = stderr.Close()
-		<-wgDone
 	} else {
-		wg.Wait()
 		err = cmd.Wait()
+		if pt != nil {
+			if ctx.Err() != nil {
+				pt.Kill()
+			} else {
+				pt.Close()
+			}
+		}
+	}
+	close(cancelStop)
+	wgDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(wgDone)
+	}()
+	select {
+	case <-wgDone:
+	case <-time.After(300 * time.Millisecond):
+		// Forcibly close inherited stdout/stderr pipes if any background descendant survived,
+		// preventing readPipe scanners from hanging forever after process exit or cancellation.
+		if stdout != nil {
+			_ = stdout.Close()
+		}
+		if stderr != nil {
+			_ = stderr.Close()
+		}
+		<-wgDone
 	}
 	if cursorStream {
 		if cursorState.AbortError != "" {

@@ -1,15 +1,21 @@
 package core
 
 import (
+	"archive/tar"
+	"archive/zip"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -193,26 +199,98 @@ func isAndroidAppRuntime() bool {
 	return false
 }
 
+func linuxAppImagePath() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	p := strings.TrimSpace(os.Getenv("APPIMAGE"))
+	if p == "" {
+		return ""
+	}
+	if st, err := os.Stat(p); err == nil && !st.IsDir() {
+		return p
+	}
+	return ""
+}
+
+// detectMacAppBundlePath returns the enclosing ".../Name.app" bundle root if exePath
+// resides inside "<Bundle>.app/Contents/MacOS/<bin>", or "" for standalone CLI binaries.
+func detectMacAppBundlePath(exePath string) string {
+	clean := filepath.Clean(strings.TrimSpace(exePath))
+	if clean == "" || clean == "." {
+		return ""
+	}
+	macOSDir := filepath.Dir(clean)
+	if !strings.EqualFold(filepath.Base(macOSDir), "MacOS") {
+		return ""
+	}
+	contentsDir := filepath.Dir(macOSDir)
+	if !strings.EqualFold(filepath.Base(contentsDir), "Contents") {
+		return ""
+	}
+	appDir := filepath.Dir(contentsDir)
+	if strings.HasSuffix(strings.ToLower(filepath.Base(appDir)), ".app") {
+		return appDir
+	}
+	return ""
+}
+
+func resolveSelfUpdateTargetExe(explicitTarget string) (string, error) {
+	if strings.TrimSpace(explicitTarget) != "" {
+		return explicitTarget, nil
+	}
+	if appImg := linuxAppImagePath(); appImg != "" {
+		return appImg, nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		exe = resolved
+	}
+	return exe, nil
+}
+
 func expectedAssetNames() []string {
-	if isAndroidAppRuntime() {
+	targetExe, _ := resolveSelfUpdateTargetExe("")
+	return expectedAssetNamesForTarget(runtime.GOOS, runtime.GOARCH, targetExe, isAndroidAppRuntime(), linuxAppImagePath() != "")
+}
+
+func expectedAssetNamesForTarget(goos, goarch, targetExe string, androidApp, linuxAppImage bool) []string {
+	if androidApp {
 		candidates := []string{
-			fmt.Sprintf("localmcp-android-%s.apk", runtime.GOARCH),
+			fmt.Sprintf("localmcp-android-%s.apk", goarch),
 		}
-		if runtime.GOARCH != "arm64" {
+		if goarch != "arm64" {
 			candidates = append(candidates, "localmcp-android-arm64.apk")
 		}
 		return candidates
 	}
+	if goos == "linux" && linuxAppImage {
+		return []string{
+			fmt.Sprintf("localmcp-linux-%s.AppImage", goarch),
+			fmt.Sprintf("LocalMCP-linux-%s.AppImage", goarch),
+			fmt.Sprintf("localmcp-linux-%s", goarch),
+		}
+	}
+	if goos == "darwin" && detectMacAppBundlePath(targetExe) != "" {
+		return []string{
+			fmt.Sprintf("localmcp-darwin-%s.zip", goarch),
+			fmt.Sprintf("LocalMCP-darwin-%s.zip", goarch),
+			fmt.Sprintf("localmcp-darwin-%s", goarch),
+		}
+	}
 	ext := ""
-	if runtime.GOOS == "windows" {
+	if goos == "windows" {
 		ext = ".exe"
 	}
 	candidates := []string{
-		fmt.Sprintf("localmcp-%s-%s%s", runtime.GOOS, runtime.GOARCH, ext),
-		fmt.Sprintf("localmcp_%s_%s%s", runtime.GOOS, runtime.GOARCH, ext),
-		fmt.Sprintf("local-mcp-go-%s-%s%s", runtime.GOOS, runtime.GOARCH, ext),
+		fmt.Sprintf("localmcp-%s-%s%s", goos, goarch, ext),
+		fmt.Sprintf("localmcp_%s_%s%s", goos, goarch, ext),
+		fmt.Sprintf("local-mcp-go-%s-%s%s", goos, goarch, ext),
 	}
-	if runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
+	if goos == "windows" && goarch == "amd64" {
 		candidates = append(candidates, "localmcp.exe")
 	}
 	return candidates
@@ -749,25 +827,354 @@ func downloadAndInstallAndroidAPK(ctx context.Context, downloadURL, checksumURL,
 	return requestAndroidBridgeInstallAPK(ctx, apkPath)
 }
 
-// DownloadAndSwapBinary downloads a new binary from downloadURL (with system proxy & GitHub mirror fallback),
+func isDirWritable(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".localmcp-writeprobe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func copyFileAtomic(srcPath, destPath string, mode os.FileMode) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	tmpDest := randomTempPath(filepath.Join(filepath.Dir(destPath), ".localmcp-swap"))
+	out, err := os.OpenFile(tmpDest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, src)
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpDest)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpDest)
+		return closeErr
+	}
+	_ = os.Chmod(tmpDest, mode)
+	if err := os.Rename(tmpDest, destPath); err != nil {
+		_ = os.Remove(tmpDest)
+		return err
+	}
+	return nil
+}
+
+func extractZipArchive(ctx context.Context, zipPath, destDir string) error {
+	if runtime.GOOS == "darwin" {
+		if dittoBin, err := exec.LookPath("ditto"); err == nil {
+			// ditto preserves Apple code signatures, resource forks, symlinks, and executable permissions.
+			if out, derr := exec.CommandContext(ctx, dittoBin, "-x", "-k", zipPath, destDir).CombinedOutput(); derr == nil {
+				return nil
+			} else {
+				LogWarn("updater", "ditto -x -k failed (%v: %s); falling back to Go zip extractor", derr, strings.TrimSpace(string(out)))
+			}
+		}
+	}
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	cleanDest := filepath.Clean(destDir)
+	for _, zf := range zr.File {
+		rel := filepath.Clean(filepath.FromSlash(zf.Name))
+		if rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			continue
+		}
+		target := filepath.Join(cleanDest, rel)
+		if !IsPathInside(cleanDest, target) {
+			continue
+		}
+		if zf.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return err
+		}
+		if zf.Mode()&os.ModeSymlink != 0 {
+			linkBytes, lerr := io.ReadAll(io.LimitReader(rc, 4096))
+			_ = rc.Close()
+			if lerr != nil {
+				return lerr
+			}
+			_ = os.Remove(target)
+			if err := os.Symlink(strings.TrimSpace(string(linkBytes)), target); err != nil {
+				return err
+			}
+			continue
+		}
+		mode := zf.Mode().Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+		if err != nil {
+			_ = rc.Close()
+			return err
+		}
+		_, copyErr := io.Copy(out, rc)
+		_ = rc.Close()
+		closeErr := out.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	return nil
+}
+
+func extractTarGzBinary(tarGzPath, destDir string) (string, error) {
+	f, err := os.Open(tarGzPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		return "", err
+	}
+	defer gr.Close()
+	tr := tar.NewReader(gr)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		base := filepath.Base(hdr.Name)
+		if base != "localmcp" && !strings.HasPrefix(base, "localmcp-") {
+			continue
+		}
+		if strings.HasSuffix(base, ".desktop") || strings.HasSuffix(base, ".sh") || strings.HasSuffix(base, ".png") {
+			continue
+		}
+		outBin := filepath.Join(destDir, "localmcp-extracted")
+		out, err := os.OpenFile(outBin, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+		if err != nil {
+			return "", err
+		}
+		_, copyErr := io.Copy(out, tr)
+		closeErr := out.Close()
+		if copyErr != nil {
+			return "", copyErr
+		}
+		if closeErr != nil {
+			return "", closeErr
+		}
+		return outBin, nil
+	}
+	return "", fmt.Errorf("no localmcp executable found inside tar.gz archive")
+}
+
+func locateExtractedMacPayload(extractDir string) (appBundle string, standaloneBin string) {
+	_ = filepath.WalkDir(extractDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".app") {
+			candBin := filepath.Join(p, "Contents", "MacOS", "localmcp")
+			if st, serr := os.Stat(candBin); serr == nil && !st.IsDir() {
+				appBundle = p
+				return filepath.SkipDir
+			}
+		}
+		if !d.IsDir() && d.Name() == "localmcp" && standaloneBin == "" {
+			standaloneBin = p
+		}
+		return nil
+	})
+	return appBundle, standaloneBin
+}
+
+func validateBinaryFileMagicForOS(binPath, goos string) error {
+	f, err := os.Open(binPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var head [4]byte
+	n, err := f.Read(head[:])
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	data := head[:n]
+	if len(data) < 4 {
+		return fmt.Errorf("downloaded binary too small (%d bytes)", len(data))
+	}
+	switch goos {
+	case "windows":
+		if data[0] != 'M' || data[1] != 'Z' {
+			return fmt.Errorf("invalid Windows PE executable header")
+		}
+	case "linux":
+		if data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' {
+			return fmt.Errorf("invalid Linux ELF executable header")
+		}
+	case "darwin":
+		isMachO := (data[0] == 0xcf && data[1] == 0xfa && data[2] == 0xed && data[3] == 0xfe) ||
+			(data[0] == 0xfe && data[1] == 0xed && data[2] == 0xfa && data[3] == 0xcf) ||
+			(data[0] == 0xca && data[1] == 0xfe && data[2] == 0xba && data[3] == 0xbe)
+		if !isMachO {
+			return fmt.Errorf("invalid macOS Mach-O executable header")
+		}
+	}
+	return nil
+}
+
+func repairMacAppBundleSignatureIfNeeded(ctx context.Context, appBundlePath string) {
+	if runtime.GOOS != "darwin" || appBundlePath == "" {
+		return
+	}
+	if xattrBin, err := exec.LookPath("xattr"); err == nil {
+		_ = exec.CommandContext(ctx, xattrBin, "-dr", "com.apple.quarantine", appBundlePath).Run()
+	}
+	if csBin, err := exec.LookPath("codesign"); err == nil {
+		// Verify existing signature; only ad-hoc re-sign if a raw binary replacement invalidated it.
+		if err := exec.CommandContext(ctx, csBin, "--verify", "--deep", "--strict", appBundlePath).Run(); err != nil {
+			_ = exec.CommandContext(ctx, csBin, "--force", "--deep", "--sign", "-", appBundlePath).Run()
+		}
+	}
+}
+
+func swapMacAppBundle(ctx context.Context, newAppPath, targetAppPath string) error {
+	if runtime.GOOS == "darwin" {
+		if xattrBin, err := exec.LookPath("xattr"); err == nil {
+			_ = exec.CommandContext(ctx, xattrBin, "-dr", "com.apple.quarantine", newAppPath).Run()
+		}
+	}
+	parentDir := filepath.Dir(targetAppPath)
+	stagedApp := newAppPath
+	if filepath.Dir(newAppPath) != parentDir {
+		// Stage inside parentDir via ditto/cp so final rename is atomic on the same filesystem.
+		stagedApp = randomTempPath(filepath.Join(parentDir, ".LocalMCP-app-stage"))
+		_ = os.RemoveAll(stagedApp)
+		if dittoBin, err := exec.LookPath("ditto"); err == nil && runtime.GOOS == "darwin" {
+			if out, derr := exec.CommandContext(ctx, dittoBin, newAppPath, stagedApp).CombinedOutput(); derr != nil {
+				_ = os.RemoveAll(stagedApp)
+				return fmt.Errorf("stage .app bundle in %s failed: %v (%s)", parentDir, derr, strings.TrimSpace(string(out)))
+			}
+		} else if err := os.Rename(newAppPath, stagedApp); err != nil {
+			return fmt.Errorf("stage .app bundle in %s failed: %w", parentDir, err)
+		}
+	}
+	backupApp := targetAppPath + ".old"
+	_ = os.RemoveAll(backupApp)
+	hadExisting := false
+	if _, err := os.Stat(targetAppPath); err == nil {
+		hadExisting = true
+		if err := os.Rename(targetAppPath, backupApp); err != nil {
+			if stagedApp != newAppPath {
+				_ = os.RemoveAll(stagedApp)
+			}
+			return err
+		}
+	}
+	if err := os.Rename(stagedApp, targetAppPath); err != nil {
+		if hadExisting {
+			_ = os.Rename(backupApp, targetAppPath)
+		}
+		_ = os.RemoveAll(stagedApp)
+		return err
+	}
+	_ = os.RemoveAll(backupApp)
+	repairMacAppBundleSignatureIfNeeded(ctx, targetAppPath)
+	return nil
+}
+
+func installUnixBinaryWithPrivilegeFallback(ctx context.Context, srcBin, targetExe string) error {
+	_ = os.Chmod(srcBin, 0o755)
+	if filepath.Dir(srcBin) == filepath.Dir(targetExe) {
+		if err := os.Rename(srcBin, targetExe); err == nil {
+			return nil
+		}
+	}
+	if err := copyFileAtomic(srcBin, targetExe, 0o755); err == nil {
+		_ = os.Remove(srcBin)
+		return nil
+	} else if !errors.Is(err, os.ErrPermission) && !strings.Contains(strings.ToLower(err.Error()), "read-only file system") {
+		_ = os.Remove(srcBin)
+		return fmt.Errorf(i18n.T("updater.err.replace_failed"), err)
+	}
+
+	// Non-interactive privilege fallback (`sudo -n install -m 0755`) for system-installed binaries like /usr/bin/localmcp (.deb).
+	if os.Geteuid() != 0 {
+		if sudoBin, err := exec.LookPath("sudo"); err == nil {
+			if installBin, ierr := exec.LookPath("install"); ierr == nil {
+				if err := exec.CommandContext(ctx, sudoBin, "-n", installBin, "-m", "0755", srcBin, targetExe).Run(); err == nil {
+					_ = os.Remove(srcBin)
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("permission denied replacing system binary %s (downloaded & verified update staged at %s; run: sudo install -m 0755 %q %q)", targetExe, srcBin, srcBin, targetExe)
+}
+
+// DownloadAndSwapBinary downloads a new binary or release bundle from downloadURL (with system proxy & GitHub mirror fallback),
 // verifies its executable header and optional SHA-256 checksum, and atomically replaces targetExe (with rollback on failure).
-// On Android APK runtimes, it downloads the release APK into the writable app cache directory and triggers installation via AndroidBridgeServer.
+// Supports Windows hot-rename, macOS signed .app bundles (.zip), Linux AppImages ($APPIMAGE) & .tar.gz, system-dir staging, and Android APKs.
 func DownloadAndSwapBinary(ctx context.Context, downloadURL, checksumURL, assetName, targetExe string) error {
 	if strings.TrimSpace(downloadURL) == "" {
 		return fmt.Errorf("missing downloadUrl")
 	}
-	if targetExe == "" && (isAndroidAppRuntime() || strings.HasSuffix(strings.ToLower(assetName), ".apk") || strings.HasSuffix(strings.ToLower(downloadURL), ".apk")) {
+	lowerAsset := strings.ToLower(strings.TrimSpace(assetName))
+	lowerURL := strings.ToLower(strings.TrimSpace(downloadURL))
+	if targetExe == "" && (isAndroidAppRuntime() || strings.HasSuffix(lowerAsset, ".apk") || strings.HasSuffix(lowerURL, ".apk")) {
 		return downloadAndInstallAndroidAPK(ctx, downloadURL, checksumURL, assetName)
 	}
-	if targetExe == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return err
+	resolvedExe, err := resolveSelfUpdateTargetExe(targetExe)
+	if err != nil {
+		return err
+	}
+	targetExe = resolvedExe
+
+	appBundlePath := ""
+	if runtime.GOOS == "darwin" {
+		appBundlePath = detectMacAppBundlePath(targetExe)
+	}
+	isZip := strings.HasSuffix(lowerAsset, ".zip") || strings.HasSuffix(lowerURL, ".zip")
+	isTarGz := strings.HasSuffix(lowerAsset, ".tar.gz") || strings.HasSuffix(lowerURL, ".tar.gz") || strings.HasSuffix(lowerAsset, ".tgz") || strings.HasSuffix(lowerURL, ".tgz")
+	isArchive := isZip || isTarGz
+
+	// Choose writable staging directory: prefer target directory (or .app parent dir) for same-FS atomic rename,
+	// falling back to os.TempDir() when installed in root-owned /usr/bin or read-only mounts.
+	preferredStageDir := filepath.Dir(targetExe)
+	if appBundlePath != "" {
+		preferredStageDir = filepath.Dir(appBundlePath)
+	}
+	stageDir := preferredStageDir
+	if !isDirWritable(stageDir) {
+		stageDir = filepath.Join(os.TempDir(), "localmcp-updates")
+		if mkErr := os.MkdirAll(stageDir, 0o755); mkErr != nil {
+			return fmt.Errorf(i18n.T("updater.err.download_failed"), mkErr)
 		}
-		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-			exe = resolved
-		}
-		targetExe = exe
 	}
 
 	setUpdaterState(func(st *SelfUpdateStatus) {
@@ -784,16 +1191,20 @@ func DownloadAndSwapBinary(ctx context.Context, downloadURL, checksumURL, assetN
 		st.Error = ""
 	})
 
-	tmpPath := randomTempPath(filepath.Join(filepath.Dir(targetExe), ".localmcp-update"))
-	partPath := updatePartPath(filepath.Dir(targetExe), downloadURL)
+	tmpPath := randomTempPath(filepath.Join(stageDir, ".localmcp-update"))
+	partPath := updatePartPath(stageDir, downloadURL)
+	minBytes := int64(4)
+	if isArchive {
+		minBytes = 64
+	}
 	res, err := DownloadFileWithFallback(ctx, DownloadOptions{
 		Name:         assetName,
 		URL:          downloadURL,
 		DestPath:     tmpPath,
 		PartPath:     partPath,
 		ManualDest:   targetExe,
-		MinBytes:     4,
-		ExpectBinary: true,
+		MinBytes:     minBytes,
+		ExpectBinary: !isArchive,
 		OnProgress: func(p DownloadProgress) {
 			setUpdaterState(func(st *SelfUpdateStatus) {
 				st.DownloadSource = p.Source
@@ -837,6 +1248,71 @@ func DownloadAndSwapBinary(ctx context.Context, downloadURL, checksumURL, assetN
 		st.State = "applying"
 	})
 
+	if isArchive {
+		extractDir := randomTempPath(filepath.Join(stageDir, ".localmcp-extract"))
+		if err := os.MkdirAll(extractDir, 0o755); err != nil {
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf(i18n.T("updater.err.replace_failed"), err)
+		}
+		defer os.RemoveAll(extractDir)
+		defer os.Remove(tmpPath)
+
+		if isZip {
+			if err := extractZipArchive(ctx, tmpPath, extractDir); err != nil {
+				return fmt.Errorf(i18n.T("updater.err.download_failed"), err)
+			}
+			extractedApp, extractedBin := locateExtractedMacPayload(extractDir)
+			if appBundlePath != "" && extractedApp != "" {
+				innerBin := filepath.Join(extractedApp, "Contents", "MacOS", "localmcp")
+				if err := validateBinaryFileMagicForOS(innerBin, runtime.GOOS); err != nil {
+					return fmt.Errorf(i18n.T("updater.err.download_failed"), err)
+				}
+				if err := swapMacAppBundle(ctx, extractedApp, appBundlePath); err != nil {
+					return fmt.Errorf(i18n.T("updater.err.replace_failed"), err)
+				}
+				return nil
+			}
+			if extractedApp != "" && extractedBin == "" {
+				extractedBin = filepath.Join(extractedApp, "Contents", "MacOS", "localmcp")
+			}
+			if extractedBin == "" {
+				return fmt.Errorf(i18n.T("updater.err.download_failed"), fmt.Errorf("no localmcp binary found in zip archive"))
+			}
+			if err := validateBinaryFileMagicForOS(extractedBin, runtime.GOOS); err != nil {
+				return fmt.Errorf(i18n.T("updater.err.download_failed"), err)
+			}
+			stagedBin := randomTempPath(filepath.Join(stageDir, ".localmcp-bin"))
+			if err := os.Rename(extractedBin, stagedBin); err != nil {
+				if cErr := copyFileAtomic(extractedBin, stagedBin, 0o755); cErr != nil {
+					return fmt.Errorf(i18n.T("updater.err.replace_failed"), cErr)
+				}
+			}
+			if err := installUnixBinaryWithPrivilegeFallback(ctx, stagedBin, targetExe); err != nil {
+				return err
+			}
+			if appBundlePath != "" {
+				repairMacAppBundleSignatureIfNeeded(ctx, appBundlePath)
+			}
+			return nil
+		}
+
+		// .tar.gz archive
+		extractedBin, err := extractTarGzBinary(tmpPath, extractDir)
+		if err != nil {
+			return fmt.Errorf(i18n.T("updater.err.download_failed"), err)
+		}
+		if err := validateBinaryFileMagicForOS(extractedBin, runtime.GOOS); err != nil {
+			return fmt.Errorf(i18n.T("updater.err.download_failed"), err)
+		}
+		stagedBin := randomTempPath(filepath.Join(stageDir, ".localmcp-bin"))
+		if err := os.Rename(extractedBin, stagedBin); err != nil {
+			if cErr := copyFileAtomic(extractedBin, stagedBin, 0o755); cErr != nil {
+				return fmt.Errorf(i18n.T("updater.err.replace_failed"), cErr)
+			}
+		}
+		return installUnixBinaryWithPrivilegeFallback(ctx, stagedBin, targetExe)
+	}
+
 	if runtime.GOOS == "windows" {
 		oldPath := targetExe + ".old"
 		_ = os.Remove(oldPath)
@@ -845,16 +1321,21 @@ func DownloadAndSwapBinary(ctx context.Context, downloadURL, checksumURL, assetN
 			return fmt.Errorf(i18n.T("updater.err.backup_failed"), err)
 		}
 		if err := os.Rename(tmpPath, targetExe); err != nil {
-			_ = os.Rename(oldPath, targetExe)
+			if cErr := copyFileAtomic(tmpPath, targetExe, 0o755); cErr != nil {
+				_ = os.Rename(oldPath, targetExe)
+				_ = os.Remove(tmpPath)
+				return fmt.Errorf(i18n.T("updater.err.replace_failed"), err)
+			}
 			_ = os.Remove(tmpPath)
-			return fmt.Errorf(i18n.T("updater.err.replace_failed"), err)
 		}
-	} else {
-		_ = os.Chmod(tmpPath, 0o755)
-		if err := os.Rename(tmpPath, targetExe); err != nil {
-			_ = os.Remove(tmpPath)
-			return fmt.Errorf(i18n.T("updater.err.replace_failed"), err)
-		}
+		return nil
+	}
+
+	if err := installUnixBinaryWithPrivilegeFallback(ctx, tmpPath, targetExe); err != nil {
+		return err
+	}
+	if appBundlePath != "" {
+		repairMacAppBundleSignatureIfNeeded(ctx, appBundlePath)
 	}
 	return nil
 }
