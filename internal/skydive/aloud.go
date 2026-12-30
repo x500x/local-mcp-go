@@ -1,6 +1,7 @@
 package skydive
 
 import (
+	"errors"
 	"strings"
 	"time"
 	"unicode"
@@ -295,8 +296,97 @@ func (e *Engine) hush() {
 
 func (e *Engine) stopReading() {
 	e.reader.Lock()
-	defer e.reader.Unlock()
 	e.Host.Hush()
+	if sp, ok := e.Host.(StreamAudioPlayer); ok {
+		sp.FlushStreamPCM()
+	}
+	e.reader.Unlock()
+
+	e.mu.Lock()
+	l := e.link
+	wasOn := e.aloud.on()
+	if wasOn {
+		e.aloud.end(e.awake())
+	}
+	e.mu.Unlock()
+	if wasOn && e.OnSpeech != nil {
+		go e.OnSpeech(false, "")
+	}
+	if bi, ok := l.(BargeInNotifiable); ok {
+		go bi.OnUserBargeIn()
+	}
+}
+
+// PlayStreamPCM enqueues raw little-endian 16-bit PCM audio (e.g. 24 kHz mono from Gemini Live / OpenAI Realtime)
+// directly onto the Host's low-latency streaming ring player while arming anti-echo and HUD speaking state.
+func (e *Engine) PlayStreamPCM(pcm []byte, sampleRate, channels int) error {
+	if e == nil || e.Host == nil || len(pcm) == 0 {
+		return nil
+	}
+	sp, ok := e.Host.(StreamAudioPlayer)
+	if !ok {
+		// Fallback on platforms without native StreamAudioPlayer: no-op error so text/HUD still proceeds.
+		return errors.New("streaming PCM audio output unsupported on this host")
+	}
+	e.mu.Lock()
+	started := !e.aloud.on()
+	if started {
+		e.readings++
+		e.aloud.begin(e.awake())
+	}
+	e.mu.Unlock()
+	if started && e.OnSpeech != nil {
+		go e.OnSpeech(true, "")
+	}
+	return sp.PlayStreamPCM(pcm, sampleRate, channels)
+}
+
+// FlushStreamPCM immediately stops and flushes any streamed PCM audio on the Host (e.g. on server/user barge-in).
+func (e *Engine) FlushStreamPCM() {
+	if e == nil || e.Host == nil {
+		return
+	}
+	if sp, ok := e.Host.(StreamAudioPlayer); ok {
+		sp.FlushStreamPCM()
+	}
+	e.mu.Lock()
+	wasOn := e.aloud.on()
+	if wasOn {
+		e.aloud.end(e.awake())
+	}
+	e.mu.Unlock()
+	if wasOn && e.OnSpeech != nil {
+		go e.OnSpeech(false, "")
+	}
+}
+
+// StreamPlayed records playback RMS from StreamAudioPlayer into the engine's anti-echo tracker.
+func (e *Engine) StreamPlayed(rms float64) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	if !e.aloud.on() {
+		e.aloud.begin(e.awake())
+	}
+	e.aloud.plays(e.awake(), rms)
+	e.mu.Unlock()
+}
+
+// StreamDrained marks streaming PCM playback complete once the hardware ring buffer drains naturally.
+func (e *Engine) StreamDrained() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	wasOn := e.aloud.on()
+	if wasOn {
+		e.aloud.end(e.awake())
+	}
+	e.mu.Unlock()
+	if wasOn && e.OnSpeech != nil {
+		go e.OnSpeech(false, "")
+	}
 }
 
 // Played is a moment of what is read, by its root mean square.

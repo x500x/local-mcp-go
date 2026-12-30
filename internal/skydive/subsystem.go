@@ -489,6 +489,31 @@ func (m *Manager) CaptureStillFrame(ctx context.Context, opts CaptureFrameOption
 	}, nil
 }
 
+// PrewarmScreen starts or refreshes the idle-expiring 25 FPS warm desktop capture tap in the background
+// so an upcoming listen/compound frame capture completes in ~15ms with zero cold-start wait.
+func (m *Manager) PrewarmScreen(displayID uint32, includeStrip *bool) {
+	if m == nil {
+		return
+	}
+	m.directMu.Lock()
+	defer m.directMu.Unlock()
+
+	m.mu.Lock()
+	_ = m.ensureEngineLocked()
+	host := m.host
+	sessionLive := m.state != "" && m.state != Idle && m.state != Ended
+	m.mu.Unlock()
+	if host == nil || sessionLive {
+		return
+	}
+	ds := host.Displays()
+	sh, ok := shotWithStripOption(ds, displayID, includeStrip)
+	if !ok {
+		return
+	}
+	_ = m.ensureWarmScreenDirectLocked(host, sh, sh.thumbs(sh.frame))
+}
+
 // DrawInk renders 1..32 transparent click-through screen annotation commands onto the target display.
 func (m *Manager) DrawInk(ctx context.Context, rawCommands []json.RawMessage, displayID uint32) (InkResult, error) {
 	if m == nil {

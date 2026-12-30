@@ -107,7 +107,10 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			}
 			if body.Mode != nil {
 				m := strings.ToLower(strings.TrimSpace(*body.Mode))
-				if m == "auto" || m == "direct" || m == "webrtc" {
+				if m == "realtime" || m == "gemini-live" || m == "openai-realtime" {
+					m = "live"
+				}
+				if m == "auto" || m == "direct" || m == "live" || m == "webrtc" {
 					cs.SkydiveMode = m
 				}
 			}

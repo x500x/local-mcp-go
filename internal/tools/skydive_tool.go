@@ -68,7 +68,7 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				"prompt":         map[string]any{"type": "string", "description": "Task prompt for optional local VLM sub-loop (action=start/delegate) or spoken text fallback (action=speak)."},
 				"text":           map[string]any{"type": "string", "description": "Text to speak aloud on host speakers (action=speak), follow-up sub-loop instruction (action=say), or stop/reject reason."},
 				"model":          map[string]any{"type": "string", "description": "Optional local VLM model override (only used by action=start/delegate; not needed for MCP direct voice/listen/speak)."},
-				"mode":           map[string]any{"type": "string", "enum": []string{"auto", "direct", "webrtc"}},
+				"mode":           map[string]any{"type": "string", "enum": []string{"auto", "direct", "live", "webrtc"}},
 				"speed":          map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
 				"display":        map[string]any{"type": "integer", "minimum": 0},
 				"voice":          map[string]any{"type": "boolean", "description": "Enable or disable zero-config MCP direct live voice listening (or toggle voice on an active sub-loop)."},

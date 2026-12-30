@@ -303,6 +303,7 @@ func (c *EphemeralMediaCache) EnrichToolResultForHTTP(res ToolResult, baseMcpEnd
 		sep = "&"
 	}
 	var urls []string
+	var fileNames []string
 	primaryMime := ""
 	primaryFileName := ""
 	for _, item := range res.Content {
@@ -342,6 +343,7 @@ func (c *EphemeralMediaCache) EnrichToolResultForHTTP(res ToolResult, baseMcpEnd
 			primaryFileName = normName
 		}
 		urls = append(urls, base+sep+"media="+tok)
+		fileNames = append(fileNames, normName)
 	}
 	if len(urls) == 0 {
 		return res
@@ -367,6 +369,7 @@ func (c *EphemeralMediaCache) EnrichToolResultForHTTP(res ToolResult, baseMcpEnd
 			}
 			if len(urls) > 1 {
 				parsedMeta["mediaUrls"] = urls
+				parsedMeta["mediaFiles"] = fileNames
 			}
 			parsedMeta["mediaExpiresInSec"] = ttlSec
 			if _, exists := parsedMeta["viewHint"]; !exists {

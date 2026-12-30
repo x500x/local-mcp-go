@@ -1842,7 +1842,8 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
               <div>
                 <label class="field-label" for="skydiveModeSelect">子回路传输模式 (SKYDIVE_MODE)</label>
                 <select id="skydiveModeSelect" class="input">
-                  <option value="auto">自动 (auto · 视觉模型走 /v1 Direct，sd-* 走 WebRTC)</option>
+                  <option value="auto">自动 (auto · Live/Realtime 模型走全双工 WS，视觉模型走 Direct，sd-* 走 WebRTC)</option>
+                  <option value="live">全双工实时多模态流 (live · Gemini Live BidiGenerateContent / OpenAI Realtime WS)</option>
                   <option value="direct">静止帧回合驱动 (direct · OpenAI /v1/chat/completions)</option>
                   <option value="webrtc">实时音视频流 (webrtc · Magpie /realtime/sd)</option>
                 </select>

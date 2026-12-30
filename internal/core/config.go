@@ -1957,6 +1957,8 @@ func normalizeSkydiveMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "direct":
 		return "direct"
+	case "live", "realtime", "gemini-live", "openai-realtime":
+		return "live"
 	case "webrtc":
 		return "webrtc"
 	default:

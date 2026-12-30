@@ -129,7 +129,7 @@ type StartRequest struct {
 	BaseURL         string
 	APIKey          string
 	Account         string
-	Mode            string // "auto" | "direct" | "webrtc"
+	Mode            string // "auto" | "direct" | "live" | "webrtc"
 	Speed           Speed
 	Display         *uint32
 	Voice           *bool
@@ -168,6 +168,8 @@ type Manager struct {
 	activeTransModel string
 	activeMode       string
 	activeGW         string
+	activeAPIKey     string
+	activeAccount    string
 	activeHideWin    bool
 	shows            bool
 	reviewMs         float64
@@ -175,7 +177,7 @@ type Manager struct {
 	updatedAt        time.Time
 	waiters          map[chan struct{}]struct{}
 
-	pendingDirect *directLink
+	pendingBinder offerBinder
 
 	directMu       sync.Mutex
 	circuitBreaker bool
@@ -611,6 +613,8 @@ func ProbeLocalMagpie(ctx context.Context, baseURL, apiKey string) (reachable bo
 		mode := "direct"
 		if strings.HasPrefix(id, "sd-") {
 			mode = "webrtc"
+		} else if IsLiveRealtimeModel(id) {
+			mode = "live"
 		}
 		out = append(out, ModelOption{
 			ID:       id,
@@ -640,13 +644,22 @@ func looksLikeVisionModel(id string) bool {
 	return false
 }
 
+type offerBinder interface {
+	BindOffer(offerBody string) (statusCode int, answerBody string)
+}
+
 func resolveEffectiveMode(mode, model string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "live", "realtime", "gemini-live", "openai-realtime":
+		return "live"
 	case "webrtc":
 		return "webrtc"
 	case "direct":
 		return "direct"
 	default:
+		if IsLiveRealtimeModel(model) {
+			return "live"
+		}
 		if !turn.ByStills(model) && WebRTCSupported {
 			return "webrtc"
 		}
@@ -670,15 +683,50 @@ func (m *Manager) newSessionLink(on LinkEvents) (Link, error) {
 	model := m.activeModel
 	transModel := m.activeTransModel
 	gw := m.activeGW
+	sessKey := m.activeAPIKey
+	sessAcc := m.activeAccount
+	eng := m.eng
 	m.mu.Unlock()
 
 	cfg := m.currentSettings()
-	apiKey := cfg.APIKey
+	apiKey := cmp.Or(strings.TrimSpace(sessKey), cfg.APIKey)
+	account := cmp.Or(strings.TrimSpace(sessAcc), cfg.Account)
 	if mode == "webrtc" {
 		m.mu.Lock()
-		m.pendingDirect = nil
+		m.pendingBinder = nil
 		m.mu.Unlock()
 		return NewWebRTCLink(on)
+	}
+	if mode == "live" {
+		ll, sid := NewLiveLink(LiveLinkOptions{
+			BaseURL:      gw,
+			APIKey:       apiKey,
+			Account:      account,
+			Model:        model,
+			Instructions: cfg.Instructions,
+			Platform:     PlatformName(),
+			Privacy:      m.privacy,
+			AudioGuard:   m.audioGuard,
+			PlayAudio: func(pcm []byte, sr, ch int) error {
+				if eng == nil {
+					return nil
+				}
+				return eng.PlayStreamPCM(pcm, sr, ch)
+			},
+			FlushAudio: func() {
+				if eng != nil {
+					eng.FlushStreamPCM()
+				}
+			},
+			OnHeard:      m.onHeardTranscript,
+			OnReplyDelta: m.onLiveReplyDelta,
+			OnStep:       m.onDriverStep,
+		}, on)
+		m.mu.Lock()
+		m.pendingBinder = ll.(*liveLink)
+		m.sessionID = sid
+		m.mu.Unlock()
+		return ll, nil
 	}
 
 	var past *memory.Tasks
@@ -688,7 +736,7 @@ func (m *Manager) newSessionLink(on LinkEvents) (Link, error) {
 	dl, sid := NewDirectLink(DirectLinkOptions{
 		BaseURL:         gw,
 		APIKey:          apiKey,
-		Account:         cfg.Account,
+		Account:         account,
 		Model:           model,
 		TranscribeModel: cmp.Or(strings.TrimSpace(transModel), strings.TrimSpace(cfg.TranscribeModel)),
 		Platform:        PlatformName(),
@@ -700,10 +748,31 @@ func (m *Manager) newSessionLink(on LinkEvents) (Link, error) {
 		OnHeard:         m.onHeardTranscript,
 	}, on)
 	m.mu.Lock()
-	m.pendingDirect = dl.(*directLink)
+	m.pendingBinder = dl.(*directLink)
 	m.sessionID = sid
 	m.mu.Unlock()
 	return dl, nil
+}
+
+func (m *Manager) onLiveReplyDelta(fullText string, done bool) {
+	txt := strings.TrimSpace(fullText)
+	if txt == "" {
+		return
+	}
+	now := time.Now()
+	m.mu.Lock()
+	m.hudReply = txt
+	m.hudDismissed = false
+	m.hudVisible = true
+	shouldSync := done || now.Sub(m.hudUpdatedAt) >= 75*time.Millisecond
+	if shouldSync {
+		m.hudUpdatedAt = now
+	}
+	m.notifyLocked()
+	m.mu.Unlock()
+	if shouldSync {
+		m.syncHUD(false)
+	}
 }
 
 func (m *Manager) onHeardTranscript(text string) {
@@ -818,15 +887,15 @@ func (m *Manager) onEngineNote(n Note) {
 
 func (m *Manager) handleSessionOffer(offerBody string) {
 	m.mu.Lock()
-	dl := m.pendingDirect
+	binder := m.pendingBinder
 	eng := m.eng
 	gw := m.activeGW
 	m.mu.Unlock()
 	if eng == nil {
 		return
 	}
-	if dl != nil {
-		code, ans := dl.BindOffer(offerBody)
+	if binder != nil {
+		code, ans := binder.BindOffer(offerBody)
 		eng.Do(Order{Do: "answer", Status: code, Body: ans})
 		return
 	}
@@ -896,11 +965,13 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 	}
 	transModel := cmp.Or(strings.TrimSpace(req.TranscribeModel), strings.TrimSpace(cfg.TranscribeModel))
 
-	// Auto-select first vision+tool model from gateway when model is unspecified and mode != "webrtc".
-	if model == "" && strings.ToLower(reqMode) != "webrtc" {
+	// Auto-select default model for live / webrtc / direct when model is unspecified.
+	lowReqMode := strings.ToLower(reqMode)
+	isReqLive := lowReqMode == "live" || lowReqMode == "realtime" || lowReqMode == "gemini-live" || lowReqMode == "openai-realtime"
+	if model == "" && !isReqLive && lowReqMode != "webrtc" {
 		if ok, models, _ := ProbeLocalMagpie(ctx, baseURL, apiKey); ok {
 			for _, mo := range models {
-				if mo.Mode == "direct" {
+				if mo.Mode == "direct" || mo.Mode == "live" {
 					model = mo.ID
 					break
 				}
@@ -908,7 +979,13 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 		}
 	}
 	if model == "" {
-		if strings.ToLower(reqMode) == "webrtc" && WebRTCSupported {
+		if isReqLive {
+			if DetectLiveFlavor(baseURL, "", apiKey) == LiveFlavorGemini {
+				model = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+			} else {
+				model = "gpt-4o-realtime-preview"
+			}
+		} else if lowReqMode == "webrtc" && WebRTCSupported {
 			model = ModelDefault
 		} else {
 			return m.Status(ctx), errors.New("no vision model configured or discovered; set SKYDIVE_MODEL (or pass model) or start local Magpie gateway at http://127.0.0.1:3425")
@@ -916,8 +993,11 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 	}
 
 	effMode := resolveEffectiveMode(reqMode, model)
+	if effMode == "live" && req.Voice == nil {
+		voice = true
+	}
 	if effMode == "webrtc" && !WebRTCSupported {
-		return m.Status(ctx), errors.New("WebRTC /realtime/sd is unsupported on this platform; choose a vision model in direct mode")
+		return m.Status(ctx), errors.New("WebRTC /realtime/sd is unsupported on this platform; choose a vision model in direct or live mode")
 	}
 
 	m.mu.Lock()
@@ -951,6 +1031,8 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 		m.activeTransModel = transModel
 		m.activeMode = effMode
 		m.activeGW = baseURL
+		m.activeAPIKey = apiKey
+		m.activeAccount = cmp.Or(strings.TrimSpace(req.Account), cfg.Account)
 		m.activeHideWin = hideWin
 		m.voice = voice
 		m.muted = req.Muted

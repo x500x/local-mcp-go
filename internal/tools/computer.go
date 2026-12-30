@@ -28,6 +28,7 @@ var readonlyComputerActions = map[string]struct{}{
 	"list_apps":    {},
 	"window_state": {},
 	"ui_tree":      {},
+	"fast_ui":      {},
 	"cua_tools":    {},
 	"screenshot":   {},
 	"displays":     {},
@@ -50,10 +51,10 @@ var computerCoreFields = []string{
 	"x", "y", "x2", "y2", "dx", "dy", "w", "h", "radius", "button",
 	"text", "keys", "key", "holdMs",
 	"restoreClipboard", "tool", "wait_ms",
-	"includeImage", "includeAudio", "includeBase64", "includeUiTree", "maxWidth", "savePath",
-	"voice", "muted", "after_seq", "keep_listening", "transcribe", "silence_ms",
+	"includeImage", "includeAudio", "includeBase64", "includeUiTree", "include_ui_context", "maxWidth", "savePath",
+	"voice", "muted", "after_seq", "keep_listening", "transcribe", "silence_ms", "listen_next_ms", "speak_text",
 	"hud_text", "hud_visible", "hud_status",
-	"display", "include_strip", "wait_still", "still_quiet_ms", "still_timeout_ms", "capture", "capture_still",
+	"display", "include_strip", "wait_still", "still_quiet_ms", "still_timeout_ms", "capture", "capture_still", "capture_after",
 	"shape", "points", "color", "stroke", "fill", "line_width", "commands",
 	"speed", "yield_on_human",
 	"prompt", "model", "mode", "folder", "instructions", "new_session", "wait_turn_done",
@@ -104,10 +105,23 @@ func stepHasSavePath(m map[string]any) bool {
 	return false
 }
 
+func stepHasWriteModifier(m map[string]any) bool {
+	if stepHasSavePath(m) {
+		return true
+	}
+	if strings.TrimSpace(strArg(m, "speak_text")) != "" {
+		return true
+	}
+	if extra, ok := m["arguments"].(map[string]any); ok && strings.TrimSpace(strArg(extra, "speak_text")) != "" {
+		return true
+	}
+	return false
+}
+
 // IsReadOnlyComputerCall reports whether a computer tool invocation (single action or batch)
 // performs strictly read-only operations. Rejects write, unknown, empty, oversized, or nested batches.
 func IsReadOnlyComputerCall(args map[string]any) bool {
-	if args == nil || stepHasSavePath(args) {
+	if args == nil || stepHasWriteModifier(args) {
 		return false
 	}
 	action := strings.TrimSpace(strArg(args, "action"))
@@ -121,7 +135,7 @@ func IsReadOnlyComputerCall(args map[string]any) bool {
 		}
 		for _, item := range rawSteps {
 			stepMap, ok := item.(map[string]any)
-			if !ok || stepHasSavePath(stepMap) {
+			if !ok || stepHasWriteModifier(stepMap) {
 				return false
 			}
 			if _, nestedSteps := stepMap["steps"]; nestedSteps {
@@ -213,6 +227,21 @@ func validateComputerMergedArgs(merged map[string]any) error {
 			return fmt.Errorf("silence_ms must be between 120 and 3000")
 		}
 	}
+	if rawSpeak, exists := merged["speak_text"]; exists && rawSpeak != nil {
+		s, ok := rawSpeak.(string)
+		if !ok {
+			return fmt.Errorf("speak_text must be a string")
+		}
+		if len(s) > maxComputerTextBytes {
+			return fmt.Errorf("speak_text exceeds %d bytes", maxComputerTextBytes)
+		}
+	}
+	if _, exists := merged["listen_next_ms"]; exists {
+		ln := intArg(merged, "listen_next_ms", -1)
+		if ln < 0 || ln > maxComputerDelegateWaitMs {
+			return fmt.Errorf("listen_next_ms must be between 0 and %d", maxComputerDelegateWaitMs)
+		}
+	}
 	return nil
 }
 
@@ -269,9 +298,29 @@ func runDirectVoiceListenToolCall(
 		}
 		saveTarget = resolved
 	}
-	captureStill := boolArg(args, "capture_still", false)
-	if captureStill && !cfg.State().AllowScreenshot {
+	st := cfg.State()
+	// Auto-bundle warm desktop frame on listen when interactive desktop control (ALLOW_GUI=1 && ALLOW_SCREENSHOT=1) is enabled,
+	// unless caller explicitly overrides capture_still / capture_after.
+	defaultBundleStill := st.AllowGui && st.AllowScreenshot && androidBridgeURL() == ""
+	captureStill := defaultBundleStill
+	if _, hasCS := args["capture_still"]; hasCS {
+		captureStill = boolArg(args, "capture_still", false)
+	} else if _, hasCA := args["capture_after"]; hasCA {
+		captureStill = boolArg(args, "capture_after", false)
+	}
+	if captureStill && !st.AllowScreenshot {
 		return core.ErrorResult(fmt.Errorf("screenshots are disabled (ALLOW_SCREENSHOT=0)"))
+	}
+	includeUI := boolArg(args, "include_ui_context", st.AllowGui && androidBridgeURL() == "")
+
+	var stripPtr *bool
+	if _, hasStrip := args["include_strip"]; hasStrip {
+		v := boolArg(args, "include_strip", false)
+		stripPtr = &v
+	}
+	disp := uint32(max(0, intArg(args, "display", 0)))
+	if captureStill {
+		go mgr.PrewarmScreen(disp, stripPtr)
 	}
 
 	waitMs := intArg(args, "wait_ms", 12000)
@@ -364,19 +413,16 @@ func runDirectVoiceListenToolCall(
 
 	var extraMedia []core.ContentItem
 	if captureStill {
-		var stripPtr *bool
-		if _, hasStrip := args["include_strip"]; hasStrip {
-			v := boolArg(args, "include_strip", false)
-			stripPtr = &v
-		}
-		disp := uint32(max(0, intArg(args, "display", 0)))
-		fctx, fcancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+		// Use instant warm-tap frame by default (WaitStill=false, ~15ms) so listen returns with 0 stillness stall
+		// unless caller explicitly asked for wait_still=true.
+		wantWaitStill := boolArg(args, "wait_still", false)
+		fctx, fcancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 		frame, ferr := mgr.CaptureStillFrame(fctx, skydive.CaptureFrameOptions{
 			DisplayID:    disp,
 			IncludeStrip: stripPtr,
-			WaitStill:    true,
-			Quiet:        80 * time.Millisecond,
-			Timeout:      800 * time.Millisecond,
+			WaitStill:    wantWaitStill,
+			Quiet:        60 * time.Millisecond,
+			Timeout:      450 * time.Millisecond,
 		})
 		fcancel()
 		if ferr == nil && frame.ImageBase64 != "" {
@@ -388,6 +434,11 @@ func runDirectVoiceListenToolCall(
 					Data:     frame.ImageBase64,
 				})
 			}
+		}
+	}
+	if includeUI {
+		if uiCtx := captureFastDesktopUIContext(); uiCtx != nil {
+			meta["uiContext"] = uiCtx
 		}
 	}
 
@@ -602,6 +653,14 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 		}
 
 		switch action {
+		case "fast_ui":
+			uiCtx := captureFastDesktopUIContext()
+			return core.JSONResult(map[string]any{
+				"ok":        true,
+				"action":    "fast_ui",
+				"uiContext": uiCtx,
+			})
+
 		case "displays":
 			mgr, err := requireDesktopSubsystem()
 			if err != nil {
@@ -1176,7 +1235,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"action": map[string]any{
 					"type": "string",
 					"enum": []string{
-						"windows", "list_apps", "window_state", "ui_tree", "cua_tools", "cua_act",
+						"windows", "list_apps", "window_state", "ui_tree", "fast_ui", "cua_tools", "cua_act",
 						"displays", "screenshot", "wait_still", "cursor", "open",
 						"listen", "speak", "hush", "voice", "mute", "hud",
 						"click", "right_click", "double_click", "middle_click",
@@ -1209,15 +1268,19 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"includeImage":     map[string]any{"type": "boolean", "description": "Include native MCP image block in screenshot response (default true)."},
 				"includeAudio":     map[string]any{"type": "boolean", "description": "Include native MCP audio/wav block in action=listen response (default true)."},
 				"includeBase64":    map[string]any{"type": "boolean", "description": "Also include raw media dataBase64 in JSON metadata for text-only MCP channels (default false)."},
-				"includeUiTree":    map[string]any{"type": "boolean", "description": "On Android, include visible interactive UI elements with bounding boxes and tap coordinates (default true)."},
-				"maxWidth":         map[string]any{"type": "integer", "minimum": 320, "maximum": 4096, "description": "Optional max width in pixels to downscale the returned screenshot."},
-				"savePath":         map[string]any{"type": "string", "description": "Optional path inside allowed roots to save the captured screenshot or spoken WAV."},
-				"voice":            map[string]any{"type": "boolean", "description": "Enable or disable zero-config MCP direct voice listening (action=voice; no local VLM/API key required)."},
-				"muted":            map[string]any{"type": "boolean", "description": "Mute or unmute microphone during active voice listening (action=mute)."},
-				"after_seq":        map[string]any{"type": "integer", "minimum": 0, "description": "Return next spoken utterance after utteranceSeq (action=listen)."},
-				"keep_listening":   map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
-				"transcribe":       map[string]any{"type": "boolean", "description": "Run local/configured ASR speech transcription on action=listen (default false / SKYDIVE_VOICE_TRANSCRIBE=0 so multimodal models rely directly on native 16 kHz audio/wav with <1ms commit latency)."},
-				"silence_ms":       map[string]any{"type": "integer", "minimum": 120, "maximum": 3000, "description": "Optional trailing-silence threshold in ms before VAD commits a spoken utterance on action=listen (default adaptive 320-380ms)."},
+				"includeUiTree":      map[string]any{"type": "boolean", "description": "On Android, include visible interactive UI elements with bounding boxes and tap coordinates (default true)."},
+				"include_ui_context": map[string]any{"type": "boolean", "description": "Bundle <2ms pure-Go Win32 foreground window, caret, and interactive control coordinates snapshot (auto-enabled on listen when ALLOW_GUI=1 and on capture_after)."},
+				"maxWidth":           map[string]any{"type": "integer", "minimum": 320, "maximum": 4096, "description": "Optional max width in pixels to downscale the returned screenshot."},
+				"savePath":           map[string]any{"type": "string", "description": "Optional path inside allowed roots to save the captured screenshot or spoken WAV."},
+				"voice":              map[string]any{"type": "boolean", "description": "Enable or disable zero-config MCP direct voice listening (action=voice; no local VLM/API key required)."},
+				"muted":              map[string]any{"type": "boolean", "description": "Mute or unmute microphone during active voice listening (action=mute)."},
+				"after_seq":          map[string]any{"type": "integer", "minimum": 0, "description": "Return next spoken utterance after utteranceSeq (action=listen)."},
+				"keep_listening":     map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
+				"transcribe":         map[string]any{"type": "boolean", "description": "Run local/configured ASR speech transcription on action=listen (default false / SKYDIVE_VOICE_TRANSCRIBE=0 so multimodal models rely directly on native 16 kHz audio/wav with <1ms commit latency)."},
+				"silence_ms":         map[string]any{"type": "integer", "minimum": 120, "maximum": 3000, "description": "Optional trailing-silence threshold in ms before VAD commits a spoken utterance on action=listen (default adaptive 320-380ms)."},
+				"speak_text":         map[string]any{"type": "string", "description": "Compound single-roundtrip spoken reply: updates the Floating HUD immediately and speaks non-blockingly via pipelined clause TTS while executing click/type/key/steps[] in the same call."},
+				"capture_after":      map[string]any{"type": "boolean", "description": "Compound single-roundtrip post-action vision: capture settled desktop frame (and <2ms Win32 UI snapshot) immediately after executing action or batch steps[]."},
+				"listen_next_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": maxComputerDelegateWaitMs, "description": "Compound single-roundtrip follow-up listening: wait up to listen_next_ms after the action for the user's next spoken reply and return [audio/wav, image/jpeg, metadata] in the same call."},
 				"hud_text":         map[string]any{"type": "string", "description": "Optional model reply or live progress note to display in the desktop Skydive floating HUD window (usable on action=hud or piggybacked onto any computer action)."},
 				"hud_visible":      map[string]any{"type": "boolean", "description": "Show or hide the desktop Skydive floating HUD window on action=hud."},
 				"hud_status":       map[string]any{"type": "string", "description": "Optional short status subtitle for the desktop Skydive floating HUD header on action=hud."},
@@ -1238,7 +1301,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"commands":         map[string]any{"type": "array", "minItems": 1, "maxItems": 32, "items": map[string]any{"type": "object"}},
 				"prompt":           map[string]any{"type": "string", "description": "Task prompt for optional local VLM sub-loop (action=delegate)."},
 				"model":            map[string]any{"type": "string"},
-				"mode":             map[string]any{"type": "string", "enum": []string{"auto", "direct", "webrtc"}},
+				"mode":             map[string]any{"type": "string", "enum": []string{"auto", "direct", "live", "webrtc"}},
 				"folder":           map[string]any{"type": "string"},
 				"instructions":     map[string]any{"type": "string"},
 				"new_session":      map[string]any{"type": "boolean"},
@@ -1277,6 +1340,49 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			}
 			controlPin := strArg(args, "control_pin")
 
+			topMerged, err := mergeComputerArgs(args)
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			if err := validateComputerMergedArgs(topMerged); err != nil {
+				return core.ErrorResult(err)
+			}
+
+			speakText := strings.TrimSpace(strArg(topMerged, "speak_text"))
+			if speakText != "" && action != "speak" {
+				if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+					return core.ErrorResult(err)
+				}
+				if getSkydive == nil || getSkydive() == nil {
+					return core.ErrorResult(fmt.Errorf("skydive desktop subsystem is disabled or unavailable"))
+				}
+				if boolArg(topMerged, "capture_after", false) && !cfg.State().AllowScreenshot {
+					return core.ErrorResult(fmt.Errorf("screenshots are disabled (ALLOW_SCREENSHOT=0)"))
+				}
+				if err := getSkydive().SpeakDirectVoice(speakText); err != nil {
+					return core.ErrorResult(err)
+				}
+			} else if hudTxt := strings.TrimSpace(strArg(topMerged, "hud_text")); hudTxt != "" && action == "batch" && getSkydive != nil {
+				if auth.VerifyControlPin(authCtx, controlPin) == nil {
+					if mgr := getSkydive(); mgr != nil {
+						mgr.SetHUDModelReply(hudTxt, true)
+					}
+				}
+			}
+
+			var stripPtr *bool
+			if _, hasStrip := topMerged["include_strip"]; hasStrip {
+				v := boolArg(topMerged, "include_strip", false)
+				stripPtr = &v
+			}
+			topDisp := uint32(max(0, intArg(topMerged, "display", 0)))
+			if boolArg(topMerged, "capture_after", false) && cfg.State().AllowScreenshot && getSkydive != nil {
+				if mgr := getSkydive(); mgr != nil {
+					go mgr.PrewarmScreen(topDisp, stripPtr)
+				}
+			}
+
+			var baseRes core.ToolResult
 			if action == "batch" {
 				if !hasSteps || len(rawSteps) == 0 {
 					return core.ErrorResult(fmt.Errorf("steps or actions array (1-%d items) is required for action=batch", maxComputerBatchSteps))
@@ -1317,17 +1423,17 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					if stepAction == "screenshot" && i != len(rawSteps)-1 {
 						return core.ErrorResult(fmt.Errorf("steps[%d]: screenshot is only allowed as the final step", i))
 					}
-					merged, err := mergeComputerArgs(stepMap)
-					if err != nil {
-						return core.ErrorResult(fmt.Errorf("steps[%d]: %w", i, err))
+					merged, serr := mergeComputerArgs(stepMap)
+					if serr != nil {
+						return core.ErrorResult(fmt.Errorf("steps[%d]: %w", i, serr))
 					}
 					if topYieldSet {
 						if _, hasStepYield := merged["yield_on_human"]; !hasStepYield {
 							merged["yield_on_human"] = topYieldVal
 						}
 					}
-					if err := validateComputerMergedArgs(merged); err != nil {
-						return core.ErrorResult(fmt.Errorf("steps[%d]: %w", i, err))
+					if serr := validateComputerMergedArgs(merged); serr != nil {
+						return core.ErrorResult(fmt.Errorf("steps[%d]: %w", i, serr))
 					}
 					parsedSteps[i].action = stepAction
 					parsedSteps[i].merged = merged
@@ -1375,17 +1481,153 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				if len(finalMedia) > 0 {
 					summary.Content = append(finalMedia, summary.Content...)
 				}
-				return summary
+				baseRes = summary
+			} else {
+				baseRes = dispatch(action, topMerged, controlPin, authCtx)
 			}
 
-			merged, err := mergeComputerArgs(args)
-			if err != nil {
-				return core.ErrorResult(err)
+			if baseRes.IsError || action == "listen" || action == "fast_ui" {
+				return baseRes
 			}
-			if err := validateComputerMergedArgs(merged); err != nil {
-				return core.ErrorResult(err)
+
+			alreadyHasImage := false
+			for _, blk := range baseRes.Content {
+				if blk.Type == "image" && blk.Data != "" {
+					alreadyHasImage = true
+					break
+				}
 			}
-			return dispatch(action, merged, controlPin, authCtx)
+			wantCaptureAfter := boolArg(topMerged, "capture_after", false) ||
+				(!alreadyHasImage && action != "wait_still" && action != "screenshot" && boolArg(topMerged, "capture_still", false))
+			wantUI := false
+			if _, explicitUI := topMerged["include_ui_context"]; explicitUI {
+				wantUI = boolArg(topMerged, "include_ui_context", false)
+			} else if wantCaptureAfter && cfg.State().AllowGui && androidBridgeURL() == "" {
+				wantUI = true
+			}
+			listenNextMs := intArg(topMerged, "listen_next_ms", 0)
+
+			if speakText == "" && !wantCaptureAfter && !wantUI && listenNextMs <= 0 {
+				return baseRes
+			}
+			if wantCaptureAfter && !cfg.State().AllowScreenshot {
+				return core.ErrorResult(fmt.Errorf("screenshots are disabled (ALLOW_SCREENSHOT=0)"))
+			}
+
+			var mediaBlocks []core.ContentItem
+			metaMap := map[string]any{}
+			for _, blk := range baseRes.Content {
+				if blk.Type == "image" || blk.Type == "audio" || blk.Type == "resource" {
+					mediaBlocks = append(mediaBlocks, blk)
+				} else if blk.Type == "text" && strings.TrimSpace(blk.Text) != "" {
+					if json.Unmarshal([]byte(blk.Text), &metaMap) != nil {
+						metaMap["output"] = blk.Text
+					}
+				}
+			}
+			if speakText != "" && action != "speak" {
+				metaMap["spoken"] = speakText
+			}
+
+			var mgr *skydive.Manager
+			if getSkydive != nil {
+				mgr = getSkydive()
+			}
+			includeImage := boolArg(topMerged, "includeImage", true)
+			capturePostFrame := func(waitForStill bool) {
+				if mgr == nil {
+					return
+				}
+				quietMs := max(20, intArg(topMerged, "still_quiet_ms", 60))
+				timeoutMs := max(100, intArg(topMerged, "still_timeout_ms", 480))
+				fctx, fcancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs+2000)*time.Millisecond)
+				frame, ferr := mgr.CaptureStillFrame(fctx, skydive.CaptureFrameOptions{
+					DisplayID:    topDisp,
+					IncludeStrip: stripPtr,
+					WaitStill:    waitForStill,
+					Quiet:        time.Duration(quietMs) * time.Millisecond,
+					Timeout:      time.Duration(timeoutMs) * time.Millisecond,
+				})
+				fcancel()
+				if ferr == nil && frame.ImageBase64 != "" {
+					metaMap["frame"] = frame
+					if includeImage {
+						// Replace any earlier post-action image block if refreshed after listen_next_ms
+						filtered := mediaBlocks[:0]
+						for _, mb := range mediaBlocks {
+							if mb.Type != "image" || alreadyHasImage {
+								filtered = append(filtered, mb)
+							}
+						}
+						mediaBlocks = append(filtered, core.ContentItem{
+							Type:     "image",
+							MimeType: frame.MimeType,
+							Data:     frame.ImageBase64,
+						})
+					}
+				}
+			}
+
+			if wantCaptureAfter {
+				capturePostFrame(boolArg(topMerged, "wait_still", true))
+			}
+			if wantUI {
+				if uiCtx := captureFastDesktopUIContext(); uiCtx != nil {
+					metaMap["uiContext"] = uiCtx
+				}
+			}
+
+			if listenNextMs > 0 && mgr != nil {
+				var trPtr *bool
+				if _, hasTr := topMerged["transcribe"]; hasTr {
+					v := boolArg(topMerged, "transcribe", false)
+					trPtr = &v
+				}
+				dur := time.Duration(listenNextMs) * time.Millisecond
+				lctx, lcancel := context.WithTimeout(context.Background(), dur+3*time.Second)
+				lres, lerr := mgr.ListenDirectVoice(lctx, skydive.DirectListenOptions{
+					AfterSeq:      int64(max(0, intArg(topMerged, "after_seq", 0))),
+					Timeout:       dur,
+					KeepListening: boolArg(topMerged, "keep_listening", true),
+					Transcribe:    trPtr,
+					SilenceMs:     max(0, intArg(topMerged, "silence_ms", 0)),
+				})
+				lcancel()
+				if lerr == nil {
+					metaMap["listenNext"] = lres
+					if lres.Heard && lres.Utterance != nil {
+						wavB64 := base64.StdEncoding.EncodeToString(lres.Utterance.WAVBytes)
+						if boolArg(topMerged, "includeAudio", true) {
+							mediaBlocks = append([]core.ContentItem{{
+								Type:     "audio",
+								MimeType: "audio/wav",
+								Data:     wavB64,
+							}}, mediaBlocks...)
+						}
+						// Refresh instant warm frame & UI context right at utterance end so model sees current screen
+						if wantCaptureAfter {
+							capturePostFrame(false)
+						}
+						if wantUI {
+							if uiCtx := captureFastDesktopUIContext(); uiCtx != nil {
+								metaMap["uiContext"] = uiCtx
+							}
+						}
+					}
+				}
+			}
+
+			if len(mediaBlocks) == 0 {
+				return core.JSONResult(metaMap)
+			}
+			metaBytes, _ := json.Marshal(metaMap)
+			items := make([]core.ContentItem, 0, len(mediaBlocks)+1)
+			items = append(items, mediaBlocks...)
+			items = append(items, core.ContentItem{
+				Type: "text",
+				Text: string(metaBytes),
+			})
+			return core.ToolResult{Content: items}
 		},
 	}
 }

@@ -511,7 +511,9 @@ func (d *winTTSDaemon) synthesize(ctx context.Context, text string) ([]byte, err
 }
 
 // speakWin starts reading text asynchronously so Engine.reader is released immediately for <5ms barge-in,
-// feeding real-time 40ms playback RMS to Engine.Played(rms) and Engine.Spoken(n) upon natural completion.
+// feeding real-time playback RMS to Engine.Played(rms) and Engine.Spoken(n) upon natural completion.
+// Multi-clause replies synthesize clause #1 immediately (~45ms TTFA) while pipelining subsequent clauses
+// into a single open WinMM waveOut ring buffer with zero inter-sentence gap.
 func (h *winHost) speakWin(n int, text string) error {
 	h.hushWin()
 	text = strings.TrimSpace(text)
@@ -532,18 +534,50 @@ func (h *winHost) speakWin(n int, text string) error {
 	h.ttsCancel = cancel
 	h.ttsMu.Unlock()
 
-	go func() {
-		wav, err := sharedWinTTS.synthesize(ctx, text)
-		if ctx.Err() != nil {
-			return // hushed before playback started: report nothing per Host.Speak contract
-		}
-		if err != nil {
-			if h.eng != nil {
+	clauses := splitSpeechClauses(text)
+	if len(clauses) <= 1 {
+		go func() {
+			wav, err := sharedWinTTS.synthesize(ctx, text)
+			if ctx.Err() != nil {
+				return // hushed before playback started: report nothing per Host.Speak contract
+			}
+			if err != nil {
+				if h.eng != nil {
+					h.eng.Spoken(n)
+				}
+				return
+			}
+			completed := h.playWAVWithRMS(ctx, gen, wav)
+			if completed && ctx.Err() == nil && h.eng != nil {
 				h.eng.Spoken(n)
 			}
-			return
-		}
-		completed := h.playWAVWithRMS(ctx, gen, wav)
+		}()
+		return nil
+	}
+
+	go func() {
+		wavCh := make(chan []byte, 2)
+		go func() {
+			defer close(wavCh)
+			for _, cl := range clauses {
+				if ctx.Err() != nil {
+					return
+				}
+				wav, err := sharedWinTTS.synthesize(ctx, cl)
+				if ctx.Err() != nil {
+					return
+				}
+				if err != nil || len(wav) == 0 {
+					continue
+				}
+				select {
+				case wavCh <- wav:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		completed := h.playWAVStreamWithRMS(ctx, gen, wavCh)
 		if completed && ctx.Err() == nil && h.eng != nil {
 			h.eng.Spoken(n)
 		}
@@ -567,6 +601,557 @@ func (h *winHost) hushWin() {
 	}
 	if ev != 0 {
 		_, _, _ = pSetEvent.Call(ev)
+	}
+	h.flushStreamPCMWin()
+}
+
+func (h *winHost) playWAVStreamWithRMS(ctx context.Context, gen uint64, wavCh <-chan []byte) bool {
+	var firstWAV []byte
+	select {
+	case <-ctx.Done():
+		return false
+	case w, ok := <-wavCh:
+		if !ok || len(w) == 0 {
+			return ctx.Err() == nil
+		}
+		firstWAV = w
+	}
+
+	firstPCM, sampleRate, channels, bitsPerSample, err := parseWAVPCM16(firstWAV)
+	if err != nil || len(firstPCM) == 0 || sampleRate <= 0 || channels <= 0 || bitsPerSample != 16 {
+		return true
+	}
+
+	ev, _, _ := pCreateEventW.Call(0, 0, 0, 0)
+	if ev == 0 {
+		return true
+	}
+	defer pCloseHandle.Call(ev)
+
+	blockAlign := uint16(channels * 2)
+	wfx := wWaveFormatEx{
+		WFormatTag:      winWaveFormatPCM,
+		NChannels:       uint16(channels),
+		NSamplesPerSec:  uint32(sampleRate),
+		NAvgBytesPerSec: uint32(sampleRate) * uint32(blockAlign),
+		NBlockAlign:     blockAlign,
+		WBitsPerSample:  16,
+	}
+
+	var hwo uintptr
+	mmr, _, _ := pWaveOutOpen.Call(
+		uintptr(unsafe.Pointer(&hwo)),
+		winWaveMapper,
+		uintptr(unsafe.Pointer(&wfx)),
+		ev,
+		0,
+		winCallbackEvent,
+	)
+	if mmr != 0 || hwo == 0 {
+		return true
+	}
+
+	h.ttsMu.Lock()
+	if h.ttsGen != gen || ctx.Err() != nil {
+		h.ttsMu.Unlock()
+		_, _, _ = pWaveOutClose.Call(hwo)
+		return false
+	}
+	h.ttsHWO = hwo
+	h.ttsEvent = ev
+	h.ttsMu.Unlock()
+
+	chunkBytes := (sampleRate * int(blockAlign) * 30) / 1000
+	if rem := chunkBytes % int(blockAlign); rem != 0 {
+		chunkBytes += int(blockAlign) - rem
+	}
+	if chunkBytes < int(blockAlign)*64 {
+		chunkBytes = int(blockAlign) * 64
+	}
+
+	const outSlots = 8
+	slotBufs := make([][]byte, outSlots)
+	slotHdrs := make([]wWaveHdr, outSlots)
+	slotBusy := make([]bool, outSlots)
+	hdrSize := uintptr(unsafe.Sizeof(slotHdrs[0]))
+	for i := 0; i < outSlots; i++ {
+		slotBufs[i] = make([]byte, chunkBytes)
+	}
+
+	defer func() {
+		h.ttsMu.Lock()
+		if h.ttsHWO == hwo {
+			h.ttsHWO = 0
+			h.ttsEvent = 0
+		}
+		h.ttsMu.Unlock()
+		_, _, _ = pWaveOutReset.Call(hwo)
+		for i := range slotHdrs {
+			if slotHdrs[i].DwFlags&winWhdrPrepared != 0 {
+				_, _, _ = pWaveOutUnprepareHeader.Call(hwo, uintptr(unsafe.Pointer(&slotHdrs[i])), hdrSize)
+			}
+		}
+		_, _, _ = pWaveOutClose.Call(hwo)
+		runtime.KeepAlive(slotBufs)
+		runtime.KeepAlive(slotHdrs)
+	}()
+
+	var fifo bytes.Buffer
+	_, _ = fifo.Write(firstPCM)
+	chClosed := false
+	inFlight := 0
+
+	pullPendingWAVs := func(block bool) {
+		for !chClosed && ctx.Err() == nil {
+			if block {
+				select {
+				case <-ctx.Done():
+					return
+				case w, ok := <-wavCh:
+					block = false
+					if !ok {
+						chClosed = true
+						return
+					}
+					if pcm, sr, ch, bps, perr := parseWAVPCM16(w); perr == nil && len(pcm) > 0 && bps == 16 {
+						if ch != channels && ch == 1 && channels == 2 {
+							// Keep simple channel match; SAPI worker reuses identical voice format.
+						} else if sr != sampleRate && ch == 1 && channels == 1 {
+							pcm = resamplePCM16Mono(pcm, sr, sampleRate)
+						}
+						_, _ = fifo.Write(pcm)
+					}
+				}
+			} else {
+				select {
+				case w, ok := <-wavCh:
+					if !ok {
+						chClosed = true
+						return
+					}
+					if pcm, sr, ch, bps, perr := parseWAVPCM16(w); perr == nil && len(pcm) > 0 && bps == 16 {
+						if sr != sampleRate && ch == 1 && channels == 1 {
+							pcm = resamplePCM16Mono(pcm, sr, sampleRate)
+						}
+						_, _ = fifo.Write(pcm)
+					}
+				default:
+					return
+				}
+			}
+		}
+	}
+
+	for ctx.Err() == nil {
+		pullPendingWAVs(false)
+		for i := 0; i < outSlots; i++ {
+			if slotBusy[i] && (slotHdrs[i].DwFlags&winWhdrDone != 0) {
+				_, _, _ = pWaveOutUnprepareHeader.Call(hwo, uintptr(unsafe.Pointer(&slotHdrs[i])), hdrSize)
+				slotHdrs[i] = wWaveHdr{}
+				slotBusy[i] = false
+				inFlight--
+			}
+		}
+		progressed := false
+		for i := 0; i < outSlots && fifo.Len() >= int(blockAlign) && ctx.Err() == nil; i++ {
+			if slotBusy[i] {
+				continue
+			}
+			take := min(chunkBytes, (fifo.Len()/int(blockAlign))*int(blockAlign))
+			if take <= 0 {
+				break
+			}
+			nRead, _ := fifo.Read(slotBufs[i][:take])
+			if nRead <= 0 {
+				break
+			}
+			slice := slotBufs[i][:nRead]
+			slotHdrs[i] = wWaveHdr{
+				LpData:         uintptr(unsafe.Pointer(&slotBufs[i][0])),
+				DwBufferLength: uint32(nRead),
+			}
+			if mmr, _, _ := pWaveOutPrepareHeader.Call(hwo, uintptr(unsafe.Pointer(&slotHdrs[i])), hdrSize); mmr != 0 {
+				return false
+			}
+			if mmr, _, _ := pWaveOutWrite.Call(hwo, uintptr(unsafe.Pointer(&slotHdrs[i])), hdrSize); mmr != 0 {
+				_, _, _ = pWaveOutUnprepareHeader.Call(hwo, uintptr(unsafe.Pointer(&slotHdrs[i])), hdrSize)
+				slotHdrs[i] = wWaveHdr{}
+				return false
+			}
+			slotBusy[i] = true
+			inFlight++
+			progressed = true
+			if h.eng != nil {
+				h.eng.Played(pcm16RMS(slice))
+			}
+		}
+		if fifo.Len() < int(blockAlign) && inFlight == 0 {
+			if chClosed {
+				break
+			}
+			pullPendingWAVs(true)
+			continue
+		}
+		if !progressed || inFlight == outSlots || fifo.Len() < int(blockAlign) {
+			_, _, _ = pWaitForSingleObject.Call(ev, 30)
+		}
+	}
+	return ctx.Err() == nil
+}
+
+// winStreamPlayer maintains an open low-latency 16-slot WinMM waveOut streaming ring buffer
+// for full-duplex Gemini Live / OpenAI Realtime 24 kHz s16le PCM audio deltas (<20ms TTFA, <3ms barge-in reset).
+type winStreamPlayer struct {
+	eng        *Engine
+	sampleRate int
+	channels   int
+	blockAlign int
+
+	mu       sync.Mutex
+	fifo     bytes.Buffer
+	wakeCh   chan struct{}
+	flushGen uint64
+	hwo      uintptr
+	ev       uintptr
+	closed   bool
+	doneCh   chan struct{}
+}
+
+func waveOutDeviceCount() int {
+	if pWaveOutGetNumDevs.Find() != nil {
+		return 0
+	}
+	r, _, _ := pWaveOutGetNumDevs.Call()
+	return int(uint32(r))
+}
+
+func (h *winHost) playStreamPCMWin(pcm []byte, sampleRate, channels int) error {
+	if len(pcm) == 0 {
+		return nil
+	}
+	if sampleRate <= 0 {
+		sampleRate = 24000
+	}
+	if channels <= 0 {
+		channels = 1
+	}
+
+	h.streamMu.Lock()
+	sp := h.streamOut
+	if sp != nil {
+		sp.mu.Lock()
+		dead := sp.closed || sp.sampleRate != sampleRate || sp.channels != channels
+		sp.mu.Unlock()
+		if dead {
+			sp.close()
+			sp = nil
+			h.streamOut = nil
+		}
+	}
+	if sp == nil {
+		var err error
+		sp, err = newWinStreamPlayer(h.eng, sampleRate, channels)
+		if err != nil {
+			h.streamMu.Unlock()
+			return err
+		}
+		h.streamOut = sp
+	}
+	h.streamMu.Unlock()
+
+	sp.enqueue(pcm)
+	return nil
+}
+
+func (h *winHost) flushStreamPCMWin() {
+	h.streamMu.Lock()
+	sp := h.streamOut
+	h.streamMu.Unlock()
+	if sp != nil {
+		sp.flush()
+	}
+}
+
+func newWinStreamPlayer(eng *Engine, sampleRate, channels int) (*winStreamPlayer, error) {
+	if waveOutDeviceCount() <= 0 {
+		return nil, errors.New("no audio output device detected on Windows")
+	}
+	ev, _, _ := pCreateEventW.Call(0, 0, 0, 0)
+	if ev == 0 {
+		return nil, errors.New("CreateEventW failed for streaming waveOut")
+	}
+	blockAlign := uint16(channels * 2)
+	wfx := wWaveFormatEx{
+		WFormatTag:      winWaveFormatPCM,
+		NChannels:       uint16(channels),
+		NSamplesPerSec:  uint32(sampleRate),
+		NAvgBytesPerSec: uint32(sampleRate) * uint32(blockAlign),
+		NBlockAlign:     blockAlign,
+		WBitsPerSample:  16,
+	}
+	var hwo uintptr
+	mmr, _, _ := pWaveOutOpen.Call(
+		uintptr(unsafe.Pointer(&hwo)),
+		winWaveMapper,
+		uintptr(unsafe.Pointer(&wfx)),
+		ev,
+		0,
+		winCallbackEvent,
+	)
+	if mmr != 0 || hwo == 0 {
+		_, _, _ = pCloseHandle.Call(ev)
+		return nil, fmt.Errorf("waveOutOpen failed (%d Hz, %d ch): mmr=%d", sampleRate, channels, mmr)
+	}
+	sp := &winStreamPlayer{
+		eng:        eng,
+		sampleRate: sampleRate,
+		channels:   channels,
+		blockAlign: int(blockAlign),
+		wakeCh:     make(chan struct{}, 1),
+		hwo:        hwo,
+		ev:         ev,
+		doneCh:     make(chan struct{}),
+	}
+	go sp.loop()
+	return sp, nil
+}
+
+func (sp *winStreamPlayer) enqueue(pcm []byte) {
+	sp.mu.Lock()
+	if sp.closed {
+		sp.mu.Unlock()
+		return
+	}
+	_, _ = sp.fifo.Write(pcm)
+	ev := sp.ev
+	sp.mu.Unlock()
+
+	select {
+	case sp.wakeCh <- struct{}{}:
+	default:
+	}
+	if ev != 0 {
+		_, _, _ = pSetEvent.Call(ev)
+	}
+}
+
+func (sp *winStreamPlayer) flush() {
+	sp.mu.Lock()
+	if sp.closed {
+		sp.mu.Unlock()
+		return
+	}
+	sp.flushGen++
+	sp.fifo.Reset()
+	hwo := sp.hwo
+	ev := sp.ev
+	sp.mu.Unlock()
+
+	if hwo != 0 {
+		_, _, _ = pWaveOutReset.Call(hwo)
+	}
+	select {
+	case sp.wakeCh <- struct{}{}:
+	default:
+	}
+	if ev != 0 {
+		_, _, _ = pSetEvent.Call(ev)
+	}
+}
+
+func (sp *winStreamPlayer) close() {
+	sp.mu.Lock()
+	if sp.closed {
+		done := sp.doneCh
+		sp.mu.Unlock()
+		<-done
+		return
+	}
+	sp.closed = true
+	sp.fifo.Reset()
+	hwo := sp.hwo
+	ev := sp.ev
+	done := sp.doneCh
+	sp.mu.Unlock()
+
+	if hwo != 0 {
+		_, _, _ = pWaveOutReset.Call(hwo)
+	}
+	select {
+	case sp.wakeCh <- struct{}{}:
+	default:
+	}
+	if ev != 0 {
+		_, _, _ = pSetEvent.Call(ev)
+	}
+	<-done
+}
+
+func (sp *winStreamPlayer) loop() {
+	defer close(sp.doneCh)
+
+	// 20ms low-latency ring slot granularity (960 bytes @ 24 kHz mono s16le).
+	chunkBytes := (sp.sampleRate * sp.blockAlign * 20) / 1000
+	if rem := chunkBytes % sp.blockAlign; rem != 0 {
+		chunkBytes += sp.blockAlign - rem
+	}
+	if chunkBytes < sp.blockAlign*64 {
+		chunkBytes = sp.blockAlign * 64
+	}
+
+	const streamSlots = 16
+	slotBufs := make([][]byte, streamSlots)
+	slotHdrs := make([]wWaveHdr, streamSlots)
+	slotBusy := make([]bool, streamSlots)
+	hdrSize := uintptr(unsafe.Sizeof(slotHdrs[0]))
+	for i := 0; i < streamSlots; i++ {
+		slotBufs[i] = make([]byte, chunkBytes)
+	}
+
+	defer func() {
+		sp.mu.Lock()
+		sp.closed = true
+		hwo := sp.hwo
+		ev := sp.ev
+		sp.hwo = 0
+		sp.ev = 0
+		sp.mu.Unlock()
+
+		if hwo != 0 {
+			_, _, _ = pWaveOutReset.Call(hwo)
+			for i := range slotHdrs {
+				if slotHdrs[i].DwFlags&winWhdrPrepared != 0 {
+					_, _, _ = pWaveOutUnprepareHeader.Call(hwo, uintptr(unsafe.Pointer(&slotHdrs[i])), hdrSize)
+				}
+			}
+			_, _, _ = pWaveOutClose.Call(hwo)
+		}
+		if ev != 0 {
+			_, _, _ = pCloseHandle.Call(ev)
+		}
+		runtime.KeepAlive(slotBufs)
+		runtime.KeepAlive(slotHdrs)
+	}()
+
+	var seenGen uint64
+	inFlight := 0
+	wasPlaying := false
+
+	for {
+		sp.mu.Lock()
+		if sp.closed {
+			sp.mu.Unlock()
+			return
+		}
+		curGen := sp.flushGen
+		hwo := sp.hwo
+		ev := sp.ev
+		sp.mu.Unlock()
+
+		if curGen != seenGen {
+			seenGen = curGen
+			_, _, _ = pWaveOutReset.Call(hwo)
+			for i := 0; i < streamSlots; i++ {
+				if slotBusy[i] {
+					if slotHdrs[i].DwFlags&winWhdrPrepared != 0 {
+						_, _, _ = pWaveOutUnprepareHeader.Call(hwo, uintptr(unsafe.Pointer(&slotHdrs[i])), hdrSize)
+					}
+					slotHdrs[i] = wWaveHdr{}
+					slotBusy[i] = false
+				}
+			}
+			inFlight = 0
+			wasPlaying = false
+		}
+
+		for i := 0; i < streamSlots; i++ {
+			if slotBusy[i] && (slotHdrs[i].DwFlags&winWhdrDone != 0) {
+				_, _, _ = pWaveOutUnprepareHeader.Call(hwo, uintptr(unsafe.Pointer(&slotHdrs[i])), hdrSize)
+				slotHdrs[i] = wWaveHdr{}
+				slotBusy[i] = false
+				inFlight--
+			}
+		}
+
+		progressed := false
+		for i := 0; i < streamSlots; i++ {
+			if slotBusy[i] {
+				continue
+			}
+			sp.mu.Lock()
+			if sp.closed || sp.flushGen != seenGen || sp.fifo.Len() < sp.blockAlign {
+				sp.mu.Unlock()
+				break
+			}
+			take := min(chunkBytes, (sp.fifo.Len()/sp.blockAlign)*sp.blockAlign)
+			nRead, _ := sp.fifo.Read(slotBufs[i][:take])
+			sp.mu.Unlock()
+			if nRead <= 0 {
+				break
+			}
+
+			slice := slotBufs[i][:nRead]
+			slotHdrs[i] = wWaveHdr{
+				LpData:         uintptr(unsafe.Pointer(&slotBufs[i][0])),
+				DwBufferLength: uint32(nRead),
+			}
+			if mmr, _, _ := pWaveOutPrepareHeader.Call(hwo, uintptr(unsafe.Pointer(&slotHdrs[i])), hdrSize); mmr != 0 {
+				slotHdrs[i] = wWaveHdr{}
+				break
+			}
+			if mmr, _, _ := pWaveOutWrite.Call(hwo, uintptr(unsafe.Pointer(&slotHdrs[i])), hdrSize); mmr != 0 {
+				_, _, _ = pWaveOutUnprepareHeader.Call(hwo, uintptr(unsafe.Pointer(&slotHdrs[i])), hdrSize)
+				slotHdrs[i] = wWaveHdr{}
+				break
+			}
+			slotBusy[i] = true
+			inFlight++
+			wasPlaying = true
+			progressed = true
+			if sp.eng != nil {
+				sp.eng.StreamPlayed(pcm16RMS(slice))
+			}
+		}
+
+		sp.mu.Lock()
+		remBytes := sp.fifo.Len()
+		closedNow := sp.closed
+		genChanged := sp.flushGen != seenGen
+		sp.mu.Unlock()
+		if closedNow {
+			return
+		}
+		if genChanged {
+			continue
+		}
+
+		if inFlight == 0 && remBytes < sp.blockAlign {
+			if wasPlaying {
+				wasPlaying = false
+				if sp.eng != nil {
+					go sp.eng.StreamDrained()
+				}
+			}
+			// Release hardware audio endpoint automatically after 15s of inactivity.
+			idleTimer := time.NewTimer(15 * time.Second)
+			select {
+			case <-sp.wakeCh:
+				idleTimer.Stop()
+			case <-idleTimer.C:
+				sp.mu.Lock()
+				if sp.fifo.Len() < sp.blockAlign {
+					sp.closed = true
+					sp.mu.Unlock()
+					return
+				}
+				sp.mu.Unlock()
+			}
+			continue
+		}
+
+		if !progressed || inFlight == streamSlots || remBytes < sp.blockAlign {
+			_, _, _ = pWaitForSingleObject.Call(ev, 20)
+		}
 	}
 }
 

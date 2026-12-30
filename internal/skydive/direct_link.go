@@ -44,7 +44,10 @@ type DirectLinkOptions struct {
 	Client          *http.Client
 }
 
-const inactiveAudioSDP = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n"
+const (
+	inactiveAudioSDP = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n"
+	activeAudioSDP   = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n"
+)
 
 type directLink struct {
 	opts      DirectLinkOptions
@@ -81,7 +84,7 @@ func NewDirectLink(opts DirectLinkOptions, on LinkEvents) (Link, string) {
 
 // Offer returns a minimal synthetic SDP and initializes the driver context from the Engine's Offer later.
 func (l *directLink) Offer(_ context.Context) (string, error) {
-	return inactiveAudioSDP, nil
+	return activeAudioSDP, nil
 }
 
 // BindOffer parses the Engine's JSON Offer body to configure driver.Driver before Answer is called.
@@ -121,7 +124,7 @@ func (l *directLink) BindOffer(offerBody string) (statusCode int, answerBody str
 
 	ans, _ := json.Marshal(map[string]any{
 		"session":   map[string]any{"id": l.sessionID, "model": model},
-		"transport": map[string]any{"type": "webrtc", "sdp": inactiveAudioSDP},
+		"transport": map[string]any{"type": "webrtc", "sdp": activeAudioSDP},
 	})
 	return http.StatusCreated, string(ans)
 }

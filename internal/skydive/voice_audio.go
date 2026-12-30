@@ -307,3 +307,137 @@ func containsCJK(s string) bool {
 	}
 	return false
 }
+
+// StreamAudioPlayer is an optional low-latency streaming PCM16 audio output capability implemented by Host
+// (e.g. Windows WinMM 16-slot waveOut ring player). It starts playing within <25ms of the first PCM chunk
+// and flushes hardware buffers in <5ms on barge-in.
+type StreamAudioPlayer interface {
+	PlayStreamPCM(pcm []byte, sampleRate, channels int) error
+	FlushStreamPCM()
+}
+
+// BargeInNotifiable is an optional Link hook invoked when local acoustic barge-in halts active model audio output.
+type BargeInNotifiable interface {
+	OnUserBargeIn()
+}
+
+// NativeAudioLink is an optional Link marker indicating the session streams native neural voice audio
+// directly to StreamAudioPlayer so Engine.finished should not trigger redundant local SAPI TTS.
+type NativeAudioLink interface {
+	NativeAudioOutput() bool
+}
+
+// upsample16kTo24kS16LE converts mono 16 kHz s16le PCM to mono 24 kHz s16le PCM (exact 2:3 polyphase linear interpolation)
+// for OpenAI Realtime /v1/realtime input_audio_buffer.append.
+func upsample16kTo24kS16LE(pcm16k []byte) []byte {
+	nIn := len(pcm16k) / 2
+	if nIn <= 0 {
+		return nil
+	}
+	// Every 2 input samples produce 3 output samples; handle odd tail sample cleanly.
+	nOut := (nIn * 3) / 2
+	if nOut <= 0 {
+		nOut = 1
+	}
+	out := make([]byte, nOut*2)
+	readSample := func(idx int) int32 {
+		if idx >= nIn {
+			idx = nIn - 1
+		}
+		return int32(int16(binary.LittleEndian.Uint16(pcm16k[idx*2 : idx*2+2])))
+	}
+	outIdx := 0
+	for inIdx := 0; inIdx < nIn && outIdx < nOut; inIdx += 2 {
+		s0 := readSample(inIdx)
+		s1 := readSample(inIdx + 1)
+		s2 := readSample(inIdx + 2)
+
+		// y[0] = s0 (t = 0.0)
+		binary.LittleEndian.PutUint16(out[outIdx*2:outIdx*2+2], uint16(int16(s0)))
+		outIdx++
+		if outIdx >= nOut {
+			break
+		}
+		// y[1] = 1/3 s0 + 2/3 s1 (t = 2/3)
+		y1 := (s0 + 2*s1) / 3
+		binary.LittleEndian.PutUint16(out[outIdx*2:outIdx*2+2], uint16(int16(y1)))
+		outIdx++
+		if outIdx >= nOut {
+			break
+		}
+		// y[2] = 2/3 s1 + 1/3 s2 (t = 4/3)
+		y2 := (2*s1 + s2) / 3
+		binary.LittleEndian.PutUint16(out[outIdx*2:outIdx*2+2], uint16(int16(y2)))
+		outIdx++
+	}
+	return out[:outIdx*2]
+}
+
+// resamplePCM16Mono linearly resamples mono s16le PCM from srcRate to dstRate.
+func resamplePCM16Mono(pcm []byte, srcRate, dstRate int) []byte {
+	if len(pcm) < 2 || srcRate <= 0 || dstRate <= 0 {
+		return nil
+	}
+	if srcRate == dstRate {
+		return bytes.Clone(pcm[:(len(pcm)/2)*2])
+	}
+	if srcRate == 16000 && dstRate == 24000 {
+		return upsample16kTo24kS16LE(pcm)
+	}
+	if srcRate == 48000 && dstRate == 16000 {
+		return downsample48kTo16kS16LE(pcm)
+	}
+	nIn := len(pcm) / 2
+	ratio := float64(srcRate) / float64(dstRate)
+	nOut := max(1, int(math.Round(float64(nIn)/ratio)))
+	out := make([]byte, nOut*2)
+	for i := 0; i < nOut; i++ {
+		pos := float64(i) * ratio
+		idx := int(pos)
+		frac := pos - float64(idx)
+		i0 := min(idx, nIn-1)
+		i1 := min(idx+1, nIn-1)
+		s0 := float64(int16(binary.LittleEndian.Uint16(pcm[i0*2 : i0*2+2])))
+		s1 := float64(int16(binary.LittleEndian.Uint16(pcm[i1*2 : i1*2+2])))
+		v := int16(max(-32768.0, min(32767.0, math.Round(s0+frac*(s1-s0)))))
+		binary.LittleEndian.PutUint16(out[i*2:i*2+2], uint16(v))
+	}
+	return out
+}
+
+// splitSpeechClauses splits spoken reply text on natural sentence/clause boundaries so clause #1
+// synthesizes and begins playing in ~45ms while remaining clauses synthesize in pipeline without gaps.
+func splitSpeechClauses(text string) []string {
+	var clauses []string
+	var cur []rune
+	flush := func() {
+		s := bytes.TrimSpace([]byte(string(cur)))
+		if len(s) > 0 {
+			clauses = append(clauses, string(s))
+		}
+		cur = cur[:0]
+	}
+	runes := []rune(text)
+	for i, r := range runes {
+		cur = append(cur, r)
+		isHardBreak := r == '。' || r == '！' || r == '？' || r == '；' || r == '\n' || r == '!' || r == '?' || r == ';'
+		if !isHardBreak && r == '.' {
+			// Avoid splitting decimal numbers like "2.5" or abbreviations without trailing space/end.
+			prevDigit := i > 0 && unicode.IsDigit(runes[i-1])
+			nextDigit := i+1 < len(runes) && unicode.IsDigit(runes[i+1])
+			if !prevDigit || !nextDigit {
+				if i+1 == len(runes) || unicode.IsSpace(runes[i+1]) {
+					isHardBreak = true
+				}
+			}
+		}
+		// Allow splitting the VERY FIRST clause early on a comma once >= 10 runes exist for ultra-fast TTFA.
+		isFirstEarlyComma := len(clauses) == 0 && len(cur) >= 10 && (r == '，' || r == ',')
+		if (isHardBreak && len(cur) >= 4) || isFirstEarlyComma {
+			flush()
+		}
+	}
+	flush()
+	return clauses
+}
+

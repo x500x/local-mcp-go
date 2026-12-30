@@ -367,6 +367,12 @@ type AudioGuard struct {
 	rtcVoiced16K bytes.Buffer
 	rtcFrames    int
 	rtcHoldUntil time.Time
+
+	// Full-duplex Live/Realtime 16 kHz continuous rolling verification state
+	livePreRoll   [][]byte
+	liveVoiced16K bytes.Buffer
+	liveFrames    int
+	liveHoldUntil time.Time
 }
 
 // NewAudioGuard creates an AudioGuard backed by store and cfgFn.
@@ -663,6 +669,106 @@ func (g *AudioGuard) filterWebRTCFrame48K(pcm48k, pcm16k []byte, rms, threshold 
 	}
 
 	return [][]byte{make([]byte, len(pcm48k))}
+}
+
+// FilterLiveStream16K gates continuous 20ms 16 kHz mono s16le microphone chunks for full-duplex
+// Gemini Live / OpenAI Realtime WebSocket sessions. When Speaker Lock is disabled or unenrolled,
+// chunks pass through with 0ms delay. When Speaker Lock is active & enrolled, it buffers a 400ms
+// pre-roll, checks 68-dim speaker timbre every 200ms once >=0.5s of voiced speech arrives, flushes
+// the pre-roll on match (holding open for 1.2s), and emits zeroed silence for unauthorized speakers.
+func (g *AudioGuard) FilterLiveStream16K(pcm16k []byte, now time.Time) [][]byte {
+	if len(pcm16k) == 0 {
+		return nil
+	}
+	if g == nil || g.store == nil {
+		return [][]byte{pcm16k}
+	}
+	cfg := g.currentConfig()
+	if !cfg.VoiceLock || !g.store.Status().Enrolled {
+		return [][]byte{pcm16k}
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	rms := pcm16RMS(pcm16k)
+	effThreshold := cfg.VoiceThreshold
+
+	g.mu.Lock()
+	if cfg.SystemAudioGuard && !g.recentExtBleed.IsZero() && now.Sub(g.recentExtBleed) < 1500*time.Millisecond {
+		effThreshold = min(0.92, effThreshold+0.03)
+	}
+	if now.Before(g.liveHoldUntil) {
+		var out [][]byte
+		if len(g.livePreRoll) > 0 {
+			out = append(out, g.livePreRoll...)
+			g.livePreRoll = nil
+		}
+		out = append(out, pcm16k)
+		if rms >= 0.009 {
+			// Extend hold slightly during active verified speech so long sentences never re-gate mid-clause.
+			if hold := now.Add(900 * time.Millisecond); hold.After(g.liveHoldUntil) {
+				g.liveHoldUntil = hold
+			}
+		}
+		g.mu.Unlock()
+		return out
+	}
+
+	g.livePreRoll = append(g.livePreRoll, bytes.Clone(pcm16k))
+	if len(g.livePreRoll) > 20 { // 400ms pre-roll @ 20ms chunks
+		g.livePreRoll = g.livePreRoll[len(g.livePreRoll)-20:]
+	}
+	if rms >= 0.009 {
+		_, _ = g.liveVoiced16K.Write(pcm16k)
+		if g.liveVoiced16K.Len() > 38400 {
+			b := g.liveVoiced16K.Bytes()
+			tail := bytes.Clone(b[len(b)-38400:])
+			g.liveVoiced16K.Reset()
+			_, _ = g.liveVoiced16K.Write(tail)
+		}
+		g.liveFrames++
+	} else if rms < 0.005 {
+		if g.liveVoiced16K.Len() > 0 && g.liveFrames == 0 {
+			g.liveVoiced16K.Reset()
+		}
+	}
+
+	var probeBuf []byte
+	if g.liveFrames >= 10 && g.liveVoiced16K.Len() >= voiceprintSampleRate {
+		g.liveFrames = 0
+		probeBuf = bytes.Clone(g.liveVoiced16K.Bytes())
+	}
+	g.mu.Unlock()
+
+	if len(probeBuf) > 0 {
+		sim, ok := g.store.MatchPCM16K(probeBuf)
+		if ok {
+			passed := sim >= effThreshold
+			g.mu.Lock()
+			g.lastSim = sim
+			g.lastPassed = &passed
+			if passed {
+				g.acceptedCount++
+				g.lastReason = fmt.Sprintf("Live 流式音色匹配通过 (%.0f%% >= %.0f%%)", sim*100, effThreshold*100)
+				g.liveHoldUntil = now.Add(1400 * time.Millisecond)
+				flushed := slices.Clone(g.livePreRoll)
+				g.livePreRoll = nil
+				g.mu.Unlock()
+				return flushed
+			}
+			g.rejectedCount++
+			reason := fmt.Sprintf("Live 已拦截非本人音色 (匹配度 %.0f%% < 阈值 %.0f%%)", sim*100, effThreshold*100)
+			g.lastReason = reason
+			g.liveVoiced16K.Reset()
+			g.livePreRoll = nil
+			g.mu.Unlock()
+			if g.onEvent != nil {
+				g.onEvent(reason)
+			}
+		}
+	}
+
+	return [][]byte{make([]byte, len(pcm16k))}
 }
 
 // VerifyUtterancePCM16K checks a VAD-segmented 16 kHz mono s16le utterance before ASR transcription.

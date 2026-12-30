@@ -1514,7 +1514,9 @@ func (e *Engine) finished(say string) {
 		e.state, e.reason = Ready, ""
 	}
 	e.tellState()
-	e.readAloud(say)
+	if nl, ok := e.link.(NativeAudioLink); !ok || !nl.NativeAudioOutput() {
+		e.readAloud(say)
+	}
 }
 
 // heard is what the user said, as it was understood: the window shows them,

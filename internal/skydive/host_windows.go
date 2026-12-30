@@ -298,6 +298,9 @@ type winHost struct {
 	ttsHWO    uintptr
 	ttsEvent  uintptr
 	ttsGen    uint64
+
+	streamMu  sync.Mutex
+	streamOut *winStreamPlayer
 }
 
 // NewHost creates the native pure-Go Windows Skydive Host bound to eng.
@@ -938,6 +941,14 @@ func (h *winHost) Speak(n int, text string) error {
 
 func (h *winHost) Hush() {
 	h.hushWin()
+}
+
+func (h *winHost) PlayStreamPCM(pcm []byte, sampleRate, channels int) error {
+	return h.playStreamPCMWin(pcm, sampleRate, channels)
+}
+
+func (h *winHost) FlushStreamPCM() {
+	h.flushStreamPCMWin()
 }
 
 func (h *winHost) Cursor() (float64, float64) {
