@@ -23,8 +23,8 @@ import (
 	"github.com/x500x/local-mcp-go/internal/steady"
 )
 
-// Version is the Go LocalMCP version (synced with upstream local-mcp v0.3.1-beta.36 @ 5539169).
-const Version = "0.2.52-go"
+// Version is the Go LocalMCP version (synced with upstream local-mcp v0.3.3-beta.5 @ 57b6c1f).
+const Version = "0.2.53-go"
 
 var (
 	privatePathSegmentRe = regexp.MustCompile(`(?i)^(?:\.env(?:\..*)?|\.mcp-(?:audit|artifacts|logs))$`)
