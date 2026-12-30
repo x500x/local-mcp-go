@@ -745,6 +745,15 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
         <span>技能与规则</span>
         <span class="nav-badge tnum" id="navSkillCount">0</span>
       </button>
+      <button class="nav-btn" data-sec="plugins">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="M18 6l-2.8 2.8"/><path d="M22 12h-4"/><path d="M6 6l2.8 2.8"/><path d="M2 12h4"/><rect x="7" y="12" width="10" height="9" rx="2"/></svg>
+        <span>插件系统</span>
+        <span class="nav-badge tnum" id="navPluginCount">0</span>
+      </button>
+      <div id="pluginPagesNavWrap" style="display:none">
+        <div class="nav-group">扩展页面</div>
+        <div id="pluginPagesNavList"></div>
+      </div>
       <button class="nav-btn" data-sec="settings">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         <span>服务与安全</span>
@@ -808,6 +817,7 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
       <button class="nav-btn" data-sec="skydive">桌面智控</button>
       <button class="nav-btn" data-sec="mcp">外部 MCP</button>
       <button class="nav-btn" data-sec="skills">技能</button>
+      <button class="nav-btn" data-sec="plugins">插件</button>
       <button class="nav-btn" data-sec="settings">安全</button>
       <button class="nav-btn" data-sec="logs">日志</button>
     </div>
@@ -1785,6 +1795,87 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
           </div>
         </div>
       </section>
+      <!-- 4.45 Magpie-inspired Plugin System (pluginrt + external JS/ESM/Page plugins) -->
+      <section class="section" id="sec-plugins">
+        <div class="sec-head">
+          <div>
+            <h2>插件系统 (Plugin Runtime &amp; Extensions)</h2>
+            <p>汲取 yetone/magpie 双层插件架构：上层为带依赖拓扑与 JSON Schema 表单的内置模块化运行时 (pluginrt)，下层为兼容 OpenCode / Magpie v1 的外部 JS/ESM 工具、调用拦截中间件与沙箱页面宿主。</p>
+          </div>
+          <div class="btn-group">
+            <span class="tag" id="pluginJsRuntimeTag">JS 宿主检测中...</span>
+            <button type="button" class="btn sm" onclick="copyPluginMcpEndpoint(this)">复制插件工具 MCP 地址</button>
+            <button type="button" class="btn sm" onclick="reloadPluginHost()">重载插件宿主</button>
+            <button type="button" class="btn sm" onclick="loadPluginsState()">刷新</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <h3>内置模块化功能运行时 (Built-in Runtime · pluginrt)</h3>
+            <div class="btn-group">
+              <button type="button" class="btn sm" id="presetAllBtn" onclick="setBuiltinPreset('all')">全功能预设 (all)</button>
+              <button type="button" class="btn sm" id="presetEssBtn" onclick="setBuiltinPreset('essentials')">精简核心预设 (essentials)</button>
+            </div>
+          </div>
+          <div class="card-b">
+            <div id="builtinPluginsList">加载内置模块状态中...</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <h3>安装扩展插件与一键示例模板 (Discover &amp; Starter Templates)</h3>
+            <span class="sub">支持本地目录 / .mjs 脚本、github:owner/repo 或 npm 包名</span>
+          </div>
+          <div class="card-b">
+            <div class="input-row" style="margin-bottom:14px">
+              <input id="pluginInstallSpecInput" class="input mono" type="text" placeholder="输入本地目录路径 (如 E:\my-plugin)、github:owner/repo 或 npm 包名 (@scope/pkg)..." autocomplete="off" />
+              <button type="button" class="btn primary" onclick="installExternalPlugin()">安装 / 挂载插件</button>
+            </div>
+            <div class="field-label" style="margin-bottom:8px">离线一键创建示例插件（写入 .mcp-artifacts/plugins/local/ 并立即激活）</div>
+            <div class="grid-2" id="pluginTemplatesGrid" style="gap:10px"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <h3>已安装外部插件 (Installed Plugins)</h3>
+            <span class="sub">卸载插件后会自动记忆 Options 与顺序（Magpie Left 机制），重新安装自动恢复</span>
+          </div>
+          <div class="card-b">
+            <div id="installedPluginsList">暂无已安装的外部扩展插件。</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <h3>插件宿主日志 (Plugin Host Logs)</h3>
+            <span class="sub mono">stdin/stdout JSON-RPC 隔离进程输出</span>
+          </div>
+          <div class="card-b">
+            <pre class="code-block" id="pluginHostLogsBox" style="max-height:180px;overflow:auto">暂无插件宿主日志。</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Dynamic Sandboxed Plugin Page Section -->
+      <section class="section" id="sec-plugin-page">
+        <div class="sec-head">
+          <div>
+            <h2 id="pluginPageHeading">扩展页面</h2>
+            <p class="mono" id="pluginPageSub">sandbox allow-scripts · connect-src 'none'</p>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="btn sm" onclick="reloadActivePluginPage()">重新加载页面</button>
+            <button type="button" class="btn sm" onclick="switchSection('plugins')">返回插件管理</button>
+          </div>
+        </div>
+        <div class="card" style="padding:0;overflow:hidden">
+          <iframe id="pluginPageFrame" sandbox="allow-scripts" style="width:100%;min-height:560px;border:0;display:block;background:transparent"></iframe>
+        </div>
+      </section>
+
       <!-- 4.5 Privacy Masking (Magpie port) -->
       <section class="section" id="sec-masking">
         <div class="sec-head">
@@ -2411,6 +2502,8 @@ const sectionTitles = {
   roots: '授权目录',
   mcp: '外部 MCP 聚合',
   skills: '技能与规则',
+  plugins: '插件系统',
+  'plugin-page': '扩展页面',
   settings: '服务与安全',
   logs: '审计日志'
 };
@@ -5951,6 +6044,7 @@ function buildCmdkCatalog() {
     { label: t('服务与安全 · 鉴权与 OAuth 会话'), sub: t('设置 · Secret Key、Control PIN 与已授权客户端'), kw: 'settings security oauth grants pin secret key', run: () => openSettingsSecurity() },
     { label: t('服务与安全 · 行为与在线更新'), sub: t('设置 · Debug 日志、注解放宽与热更新'), kw: 'settings runtime debug update restart annotations', run: () => { switchSection('settings'); switchSettingsPane('runtime'); } },
     { label: t('服务与安全 · 引擎与协作节点'), sub: t('设置 · 本地 CLI 引擎与多机节点'), kw: 'settings engines collab claude codex gemini', run: () => { switchSection('settings'); switchSettingsPane('engines'); } },
+    { label: t('插件系统'), sub: t('页面 · 内置模块运行时与外部 JS/ESM/沙箱页面插件'), kw: 'plugins runtime magpie opencode tools middleware page', run: () => switchSection('plugins') },
     { label: t('审计日志'), sub: t('页面 · 运行诊断与工具调用记录'), kw: 'logs audit runtime diagnostic debug', run: () => switchSection('logs') },
     { label: t('复制完整 MCP 接入地址'), sub: t('快捷操作 · 含 Secret Key'), kw: 'copy url endpoint mcp', run: () => copyMcpUrl() },
     { label: t('热重载 .env 配置文件'), sub: t('快捷操作 · 从磁盘重新读取'), kw: 'reload env config', run: () => reloadCfg() },
@@ -6040,6 +6134,9 @@ function switchSection(sec, skipHash) {
   document.getElementById('topTitle').textContent = t(sectionTitles[sec] || '控制台');
   if (sec === 'skydive') {
     loadSkydiveState(true);
+  }
+  if (sec === 'plugins') {
+    loadPluginsState();
   }
   if (sec === 'files' && !fileState.loaded) {
     loadFileDir('');
@@ -6421,6 +6518,480 @@ async function copySkydiveReport(btn) {
     toast(e.message || '获取诊断报告失败', true);
   }
 }
+
+var pluginsUiState = {
+  preset: 'all',
+  builtins: [],
+  plugins: [],
+  templates: [],
+  activePageToken: '',
+  activePageUrl: '',
+  activePageTitle: ''
+};
+
+async function loadPluginsState() {
+  try {
+    var r = await api('/api/ui/plugins/state');
+    if (!r || !r.ok) return;
+    pluginsUiState.preset = r.preset || 'all';
+    pluginsUiState.builtins = r.builtins || [];
+    pluginsUiState.plugins = r.plugins || [];
+    pluginsUiState.templates = r.templates || [];
+    renderPluginsAll(r);
+  } catch (e) {
+    toast(e.message || '加载插件状态失败', true);
+  }
+}
+
+function renderPluginsAll(r) {
+  var rtTag = document.getElementById('pluginJsRuntimeTag');
+  if (rtTag) {
+    if (r.jsRuntime) {
+      rtTag.textContent = 'JS 宿主: ' + r.jsRuntime;
+      rtTag.className = 'tag ok';
+    } else {
+      rtTag.textContent = '未检测到 Node/Bun';
+      rtTag.className = 'tag warn';
+      rtTag.title = r.jsRuntimeNote || '';
+    }
+  }
+  var pAll = document.getElementById('presetAllBtn');
+  var pEss = document.getElementById('presetEssBtn');
+  if (pAll) pAll.className = 'btn sm' + (pluginsUiState.preset === 'all' ? ' primary' : '');
+  if (pEss) pEss.className = 'btn sm' + (pluginsUiState.preset === 'essentials' ? ' primary' : '');
+
+  var cntBadge = document.getElementById('navPluginCount');
+  if (cntBadge) {
+    var activeExt = (pluginsUiState.plugins || []).filter(function(p) { return p.enabled; }).length;
+    cntBadge.textContent = String(activeExt);
+  }
+
+  // Sync built-in feature nav visibility (skydive, masking, mcp, files)
+  var secGate = {};
+  for (var i = 0; i < pluginsUiState.builtins.length; i++) {
+    var b = pluginsUiState.builtins[i];
+    if (b.id === 'skydive') secGate['skydive'] = b.state === 'active';
+    if (b.id === 'masking') secGate['masking'] = b.state === 'active';
+    if (b.id === 'upstreams') secGate['mcp'] = b.state === 'active';
+    if (b.id === 'shares') secGate['files'] = b.state === 'active';
+  }
+  Object.keys(secGate).forEach(function(secKey) {
+    document.querySelectorAll('.nav-btn[data-sec="' + secKey + '"]').forEach(function(btn) {
+      btn.style.display = secGate[secKey] ? '' : 'none';
+    });
+  });
+
+  renderBuiltinPluginsList();
+  renderPluginTemplatesGrid();
+  renderInstalledPluginsList();
+  renderSidebarPluginPages();
+
+  var logBox = document.getElementById('pluginHostLogsBox');
+  if (logBox) {
+    var logs = (r && r.logs) || [];
+    logBox.textContent = logs.length ? logs.join('\n') : '暂无插件宿主日志。';
+  }
+}
+
+function renderBuiltinPluginsList() {
+  var wrap = document.getElementById('builtinPluginsList');
+  if (!wrap) return;
+  var list = pluginsUiState.builtins || [];
+  if (!list.length) {
+    wrap.innerHTML = '<div class="empty">无内置模块</div>';
+    return;
+  }
+  var html = '';
+  for (var i = 0; i < list.length; i++) {
+    var b = list[i];
+    var stCls = b.state === 'active' ? 'tag ok' : (b.state === 'failed' || b.state === 'pending' ? 'tag warn' : 'tag');
+    var title = b.nameZh || b.name || b.id;
+    var desc = b.subZh || b.sub || '';
+    html += '<div class="row" style="align-items:flex-start;padding:12px 0">';
+    html += '<div style="flex:1;min-width:0">';
+    html += '<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px">';
+    html += '<span class="row-title">' + esc(title) + '</span>';
+    html += '<span class="tag mono">' + esc(b.id) + '</span>';
+    html += '<span class="' + stCls + '">' + esc(b.state) + '</span>';
+    if (b.essential) html += '<span class="tag">核心 (Essential)</span>';
+    if (b.inUseCount > 0) html += '<span class="tag ok">使用中 (' + b.inUseCount + ')</span>';
+    if (b.setAt && b.state === 'active') {
+      html += '<button type="button" class="btn sm" style="padding:2px 8px;font-size:11px" onclick="switchSection(\'' + esc(b.setAt) + '\')">前往面板</button>';
+    }
+    html += '</div>';
+    html += '<div class="row-desc" style="margin-top:4px">' + esc(desc) + '</div>';
+    if (b.why) {
+      html += '<div class="row-desc" style="color:var(--err);margin-top:4px">' + esc(b.why) + '</div>';
+    }
+    if (b.schema && b.schema.properties && b.state === 'active') {
+      var order = b.schema['x-order'] || Object.keys(b.schema.properties);
+      for (var k = 0; k < order.length; k++) {
+        var fk = order[k];
+        var prop = b.schema.properties[fk];
+        if (!prop) continue;
+        var curVal = (b.config && b.config[fk] !== undefined) ? b.config[fk] : prop.default;
+        html += '<div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">';
+        html += '<span class="sub" style="font-size:12px">' + esc(prop.title || fk) + ':</span>';
+        if (prop.type === 'boolean') {
+          html += '<input type="checkbox" ' + (curVal ? 'checked ' : '') + 'onchange="saveBuiltinSetting(\'' + esc(b.id) + '\',\'' + esc(fk) + '\',this.checked,\'boolean\')" />';
+        } else {
+          var inpType = (prop.type === 'integer' || prop.type === 'number') ? 'number' : 'text';
+          html += '<input class="input mono" style="width:120px;padding:4px 8px;height:28px" type="' + inpType + '" value="' + esc(String(curVal)) + '" onchange="saveBuiltinSetting(\'' + esc(b.id) + '\',\'' + esc(fk) + '\',this.value,\'' + esc(prop.type) + '\')" />';
+        }
+        html += '</div>';
+      }
+    }
+    html += '</div>';
+    html += '<button type="button" class="switch' + (b.enabled ? ' on' : '') + '" role="switch" aria-checked="' + (b.enabled ? 'true' : 'false') + '" onclick="toggleBuiltinPlugin(\'' + esc(b.id) + '\',' + (!b.enabled) + ')"></button>';
+    html += '</div>';
+  }
+  wrap.innerHTML = html;
+}
+
+function renderPluginTemplatesGrid() {
+  var grid = document.getElementById('pluginTemplatesGrid');
+  if (!grid) return;
+  var tpls = pluginsUiState.templates || [];
+  var html = '';
+  for (var i = 0; i < tpls.length; i++) {
+    var tp = tpls[i];
+    var sum = (tp.summary && (tp.summary.zh || tp.summary.en)) || '';
+    html += '<div style="padding:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);display:flex;flex-direction:column;justify-content:space-between;gap:10px">';
+    html += '<div>';
+    html += '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong style="font-size:13px">' + esc(tp.nameZh || tp.name) + '</strong><span class="tag mono">' + esc(tp.kind) + '</span></div>';
+    html += '<div class="row-desc" style="margin-top:6px">' + esc(sum) + '</div>';
+    html += '</div>';
+    html += '<div><button type="button" class="btn sm primary" onclick="initPluginTemplate(\'' + esc(tp.id) + '\')">一键创建并启用</button></div>';
+    html += '</div>';
+  }
+  grid.innerHTML = html;
+}
+
+function renderInstalledPluginsList() {
+  var wrap = document.getElementById('installedPluginsList');
+  if (!wrap) return;
+  var list = pluginsUiState.plugins || [];
+  if (!list.length) {
+    wrap.innerHTML = '<div class="empty">暂无已安装外部插件，可在上方输入路径 / GitHub / npm 包安装，或点击「一键创建并启用」体验示例插件。</div>';
+    return;
+  }
+  var html = '';
+  for (var i = 0; i < list.length; i++) {
+    var p = list[i];
+    var optsJson = JSON.stringify(p.options || {}, null, 2);
+    html += '<div style="padding:12px 0;border-bottom:1px solid var(--border)">';
+    html += '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">';
+    html += '<div style="flex:1;min-width:0">';
+    html += '<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px">';
+    html += '<span class="row-title">' + esc(p.name || p.shortName) + '</span>';
+    if (p.version) html += '<span class="tag mono">v' + esc(p.version) + '</span>';
+    html += '<span class="tag">' + esc(p.kind) + '</span>';
+    html += '<span class="tag mono">' + esc(p.sourceKind) + '</span>';
+    if (p.hasMiddleware) html += '<span class="tag ok">Middleware</span>';
+    if (p.readsSkills) html += '<span class="tag">skills:read</span>';
+    if (p.page) {
+      html += '<button type="button" class="btn sm primary" style="padding:2px 8px;font-size:11px" onclick="openSandboxedPluginPage(\'' + esc(p.page.token) + '\')">打开扩展页面</button>';
+    }
+    html += '</div>';
+    html += '<div class="row-desc mono" style="margin-top:4px;word-break:break-all">' + esc(p.spec) + '</div>';
+    if (p.description) html += '<div class="row-desc" style="margin-top:4px">' + esc(p.description) + '</div>';
+    if (p.error) html += '<div class="row-desc" style="color:var(--err);margin-top:4px">加载错误: ' + esc(p.error) + '</div>';
+    if (Array.isArray(p.mcpTools) && p.mcpTools.length > 0) {
+      html += '<div style="margin-top:6px;display:flex;align-items:center;flex-wrap:wrap;gap:6px">';
+      html += '<span class="sub" style="font-size:12px">MCP 工具:</span>';
+      for (var tIdx = 0; tIdx < p.mcpTools.length; tIdx++) {
+        html += '<span class="tag mono">' + esc(p.mcpTools[tIdx]) + '</span>';
+      }
+      html += '<label style="margin-left:8px;font-size:12px;display:inline-flex;align-items:center;gap:4px;cursor:pointer">';
+      html += '<input type="checkbox" ' + (p.toolsHidden ? 'checked ' : '') + 'onchange="setExternalPluginToolsHidden(\'' + escJsStr(p.spec) + '\',this.checked)" /> 对 Agent 隐藏工具';
+      html += '</label>';
+      html += '</div>';
+    }
+    html += '<details style="margin-top:8px"><summary class="sub" style="cursor:pointer;font-size:12px">配置插件 Options (JSON)</summary>';
+    html += '<div style="margin-top:6px"><textarea id="plugOpt_' + i + '" class="textarea mono" style="min-height:74px;font-size:12px">' + esc(optsJson) + '</textarea>';
+    html += '<div class="btn-group" style="margin-top:6px"><button type="button" class="btn sm primary" onclick="saveExternalPluginOptions(\'' + escJsStr(p.spec) + '\',\'plugOpt_' + i + '\')">保存 Options</button></div></div></details>';
+    html += '</div>';
+    html += '<div style="display:flex;align-items:center;gap:8px">';
+    html += '<button type="button" class="switch' + (p.enabled ? ' on' : '') + '" role="switch" aria-checked="' + (p.enabled ? 'true' : 'false') + '" onclick="toggleExternalPlugin(\'' + escJsStr(p.spec) + '\',' + (!p.enabled) + ')"></button>';
+    html += '<button type="button" class="btn sm danger" onclick="removeExternalPlugin(\'' + escJsStr(p.spec) + '\')">移除</button>';
+    html += '</div>';
+    html += '</div></div>';
+  }
+  wrap.innerHTML = html;
+}
+
+function escJsStr(s) {
+  return String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
+}
+
+function renderSidebarPluginPages() {
+  var wrap = document.getElementById('pluginPagesNavWrap');
+  var listEl = document.getElementById('pluginPagesNavList');
+  if (!wrap || !listEl) return;
+  var pages = [];
+  var list = pluginsUiState.plugins || [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].enabled && list[i].page) {
+      pages.push(list[i].page);
+    }
+  }
+  if (!pages.length) {
+    wrap.style.display = 'none';
+    listEl.innerHTML = '';
+    return;
+  }
+  wrap.style.display = '';
+  var langKey = (I18N && I18N.lang) || 'zh';
+  var html = '';
+  for (var j = 0; j < pages.length; j++) {
+    var pg = pages[j];
+    var title = (pg.titles && (pg.titles[langKey] || pg.titles.zh || pg.titles.en)) || pg.title || 'Plugin Page';
+    html += '<button type="button" class="nav-btn" onclick="openSandboxedPluginPage(\'' + esc(pg.token) + '\')">';
+    html += '<span>' + esc(title) + '</span><span class="nav-badge">Page</span></button>';
+  }
+  listEl.innerHTML = html;
+}
+
+function openSandboxedPluginPage(token) {
+  var list = pluginsUiState.plugins || [];
+  var found = null;
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].page && list[i].page.token === token) {
+      found = list[i].page;
+      break;
+    }
+  }
+  if (!found) return;
+  var langKey = (I18N && I18N.lang) || 'zh';
+  var title = (found.titles && (found.titles[langKey] || found.titles.zh || found.titles.en)) || found.title || '扩展页面';
+  pluginsUiState.activePageToken = found.token;
+  pluginsUiState.activePageUrl = found.url;
+  pluginsUiState.activePageTitle = title;
+  var hd = document.getElementById('pluginPageHeading');
+  if (hd) hd.textContent = title;
+  var sub = document.getElementById('pluginPageSub');
+  if (sub) sub.textContent = 'sandbox allow-scripts · permissions: ' + ((found.reads || []).join(', ') || 'none');
+  switchSection('plugin-page');
+  var topT = document.getElementById('topTitle');
+  if (topT) topT.textContent = title;
+  var frame = document.getElementById('pluginPageFrame');
+  if (frame && frame.getAttribute('data-token') !== found.token) {
+    frame.setAttribute('data-token', found.token);
+    frame.src = found.url;
+  }
+}
+
+function reloadActivePluginPage() {
+  var frame = document.getElementById('pluginPageFrame');
+  if (frame && pluginsUiState.activePageUrl) {
+    frame.src = pluginsUiState.activePageUrl + '?t=' + Date.now();
+  }
+}
+
+function sendThemeToPluginFrame(frame) {
+  if (!frame || !frame.contentWindow) return;
+  var cs = getComputedStyle(document.documentElement);
+  frame.contentWindow.postMessage({
+    event: 'theme',
+    data: {
+      bg: cs.getPropertyValue('--bg').trim() || '#0f172a',
+      card: cs.getPropertyValue('--surface').trim() || '#1e293b',
+      fg: cs.getPropertyValue('--text').trim() || '#e2e8f0',
+      border: cs.getPropertyValue('--border').trim() || '#334155'
+    }
+  }, '*');
+}
+
+window.addEventListener('message', async function(ev) {
+  var frame = document.getElementById('pluginPageFrame');
+  if (!frame || ev.source !== frame.contentWindow) return;
+  var d = ev.data;
+  if (!d || typeof d !== 'object' || (!d.localmcpPlugin && !d.magpie)) return;
+  var tok = pluginsUiState.activePageToken;
+  var reply = function(result, errMsg) {
+    if (!d.id || !frame.contentWindow) return;
+    if (errMsg) frame.contentWindow.postMessage({ id: d.id, error: { message: String(errMsg) } }, '*');
+    else frame.contentWindow.postMessage({ id: d.id, result: result }, '*');
+  };
+  try {
+    switch (d.method) {
+      case 'hello':
+        sendThemeToPluginFrame(frame);
+        if (d.params && d.params.height > 200) {
+          frame.style.minHeight = Math.min(2400, Math.max(480, Number(d.params.height) + 24)) + 'px';
+        }
+        break;
+      case 'options.get': {
+        var r = await api('/api/ui/plugins/page-options?token=' + encodeURIComponent(tok));
+        reply((r && r.options) || {}, null);
+        break;
+      }
+      case 'options.set': {
+        var opts = (d.params && d.params.options) || {};
+        await api('/api/ui/plugins/page-options', { method: 'POST', body: JSON.stringify({ token: tok, options: opts }) });
+        reply({ ok: true }, null);
+        break;
+      }
+      case 'read': {
+        var scope = (d.params && d.params.scope) || '';
+        var rr = await api('/api/ui/plugins/page-read', { method: 'POST', body: JSON.stringify({ token: tok, scope: scope, params: (d.params && d.params.params) || {} }) });
+        reply(rr ? rr.data : null, null);
+        break;
+      }
+      case 'text.copy': {
+        var txt = String((d.params && d.params.text) || '');
+        if (txt.length > 0 && txt.length <= 65536) {
+          copyText(txt, '已从插件页面复制文本');
+          reply({ ok: true }, null);
+        } else {
+          reply(null, 'invalid text length');
+        }
+        break;
+      }
+      case 'url.open': {
+        var u = String((d.params && d.params.url) || '');
+        if (/^https?:\/\//i.test(u)) {
+          window.open(u, '_blank', 'noopener,noreferrer');
+          reply({ ok: true }, null);
+        } else {
+          reply(null, 'only http/https URLs are allowed');
+        }
+        break;
+      }
+    }
+  } catch (err) {
+    reply(null, err.message || 'bridge call failed');
+  }
+});
+
+async function setBuiltinPreset(preset) {
+  try {
+    await api('/api/ui/plugins/builtin', { method: 'POST', body: JSON.stringify({ preset: preset }) });
+    await loadPluginsState();
+    toast('已切换内置模块预设: ' + preset);
+  } catch (e) {
+    toast(e.message || '切换预设失败', true);
+  }
+}
+
+async function toggleBuiltinPlugin(id, enabled) {
+  try {
+    await api('/api/ui/plugins/builtin', { method: 'POST', body: JSON.stringify({ id: id, enabled: !!enabled }) });
+    await loadPluginsState();
+    toast((enabled ? '已启用模块: ' : '已关闭模块: ') + id);
+  } catch (e) {
+    toast(e.message || '操作失败', true);
+  }
+}
+
+async function saveBuiltinSetting(id, key, rawVal, typ) {
+  try {
+    var v = rawVal;
+    if (typ === 'integer') v = parseInt(rawVal, 10);
+    else if (typ === 'number') v = parseFloat(rawVal);
+    var cfg = {};
+    cfg[key] = v;
+    await api('/api/ui/plugins/builtin', { method: 'POST', body: JSON.stringify({ id: id, config: cfg }) });
+    await loadPluginsState();
+    toast('已更新模块配置');
+  } catch (e) {
+    toast(e.message || '配置校验失败', true);
+  }
+}
+
+async function installExternalPlugin() {
+  var inp = document.getElementById('pluginInstallSpecInput');
+  var spec = (inp ? inp.value : '').trim();
+  if (!spec) {
+    toast('请输入本地插件目录、github:owner/repo 或 npm 包名', true);
+    return;
+  }
+  try {
+    toast('正在安装并加载插件...');
+    await api('/api/ui/plugins/install', { method: 'POST', body: JSON.stringify({ spec: spec }) });
+    if (inp) inp.value = '';
+    await loadPluginsState();
+    toast('插件已安装并激活');
+  } catch (e) {
+    toast(e.message || '安装插件失败', true);
+  }
+}
+
+async function initPluginTemplate(tplId) {
+  try {
+    await api('/api/ui/plugins/install', { method: 'POST', body: JSON.stringify({ templateId: tplId }) });
+    await loadPluginsState();
+    toast('示例插件已创建并启用: ' + tplId);
+  } catch (e) {
+    toast(e.message || '创建示例插件失败', true);
+  }
+}
+
+async function toggleExternalPlugin(spec, enabled) {
+  try {
+    await api('/api/ui/plugins/update', { method: 'POST', body: JSON.stringify({ spec: spec, enabled: !!enabled }) });
+    await loadPluginsState();
+    toast(enabled ? '已启用插件' : '已停用插件');
+  } catch (e) {
+    toast(e.message || '切换插件状态失败', true);
+  }
+}
+
+async function setExternalPluginToolsHidden(spec, hidden) {
+  try {
+    await api('/api/ui/plugins/update', { method: 'POST', body: JSON.stringify({ spec: spec, toolsHidden: !!hidden }) });
+    await loadPluginsState();
+    toast(hidden ? '已对 Agent 隐藏该插件工具' : '已向 Agent 暴露该插件工具');
+  } catch (e) {
+    toast(e.message || '更新失败', true);
+  }
+}
+
+async function saveExternalPluginOptions(spec, textareaId) {
+  var el = document.getElementById(textareaId);
+  if (!el) return;
+  var parsed = {};
+  try {
+    parsed = JSON.parse(el.value || '{}');
+  } catch (err) {
+    toast('Options JSON 语法错误: ' + err.message, true);
+    return;
+  }
+  try {
+    await api('/api/ui/plugins/update', { method: 'POST', body: JSON.stringify({ spec: spec, options: parsed }) });
+    await loadPluginsState();
+    toast('已保存插件 Options');
+  } catch (e) {
+    toast(e.message || '保存 Options 失败', true);
+  }
+}
+
+async function removeExternalPlugin(spec) {
+  try {
+    await api('/api/ui/plugins/remove', { method: 'POST', body: JSON.stringify({ spec: spec }) });
+    await loadPluginsState();
+    toast('已移除插件（重新安装同包名将自动恢复原 Options）');
+  } catch (e) {
+    toast(e.message || '移除失败', true);
+  }
+}
+
+async function reloadPluginHost() {
+  try {
+    await api('/api/ui/plugins/reload', { method: 'POST', body: '{}' });
+    await loadPluginsState();
+    toast('插件宿主已重载');
+  } catch (e) {
+    toast(e.message || '重载失败', true);
+  }
+}
+
+function copyPluginMcpEndpoint(btn) {
+  var origin = window.location.origin;
+  copyText(origin + '/mcp/plugins/tools', '已复制插件工具专用 MCP 端点地址', btn);
+}
+
+setTimeout(function() { loadPluginsState(); }, 350);
 </script>
 </body>
 </html>`

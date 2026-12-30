@@ -18,7 +18,8 @@ Third-Party Open-Source Components
 ------------------------------------------------------------------------
 
 Skydive Desktop Computer-Use Engine & Protocol (internal/skydive)
-Derived from yetone/magpie (https://github.com/yetone/magpie)
+Modular Plugin Runtime & External Plugin Host (internal/pluginrt, internal/plugin)
+Derived from and inspired by yetone/magpie (https://github.com/yetone/magpie)
 Copyright (c) 2026 yetone
 Licensed under the MIT License:
 

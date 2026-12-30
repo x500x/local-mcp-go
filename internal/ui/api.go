@@ -23,6 +23,8 @@ import (
 	"github.com/x500x/local-mcp-go/internal/i18n"
 	"github.com/x500x/local-mcp-go/internal/masking"
 	"github.com/x500x/local-mcp-go/internal/mcpclient"
+	"github.com/x500x/local-mcp-go/internal/plugin"
+	"github.com/x500x/local-mcp-go/internal/pluginrt"
 	"github.com/x500x/local-mcp-go/internal/skydive"
 	"github.com/x500x/local-mcp-go/internal/tools"
 )
@@ -47,6 +49,8 @@ type Router struct {
 	upstreams      *mcpclient.Manager
 	masking        *masking.Manager
 	skydive        *skydive.Manager
+	pluginRT       *pluginrt.Controller
+	plugins        *plugin.Manager
 	localTLS       *core.LocalTLSManager
 	onToolsChanged func()
 
@@ -233,6 +237,11 @@ func (u *Router) Handle(w http.ResponseWriter, r *http.Request) bool {
 		return ServeEmbeddedAsset(w, r, strings.TrimPrefix(p, "/assets/"))
 	}
 
+	// Sandboxed plugin pages & panels under /_plugin/<hmac-token>/*
+	if u.plugins != nil && u.plugins.HandleSandboxedAsset(w, r) {
+		return true
+	}
+
 	// Browser Management Console (/admin)
 	if p == "/admin" || p == "/admin/" {
 		s := u.config.State()
@@ -332,6 +341,9 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if u.handleSkydiveAPI(w, r) {
+		return
+	}
+	if u.handlePluginsAPI(w, r) {
 		return
 	}
 	switch {

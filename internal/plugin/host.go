@@ -1,0 +1,347 @@
+package plugin
+
+import (
+	"bufio"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/x500x/local-mcp-go/internal/core"
+)
+
+//go:embed host.mjs
+var embeddedHostScript []byte
+
+const maxWireLineBytes = 16 << 20 // 16 MiB
+
+// ToolMeta describes one MCP tool exported by a loaded JS/ESM plugin.
+type ToolMeta struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	ReadOnly    bool           `json:"readOnly,omitempty"`
+	Destructive bool           `json:"destructive,omitempty"`
+	Schema      map[string]any `json:"schema,omitempty"`
+}
+
+// LoadedPlugin summarizes one plugin loaded by the JS host subprocess.
+type LoadedPlugin struct {
+	Spec          string     `json:"spec"`
+	Name          string     `json:"name,omitempty"`
+	Version       string     `json:"version,omitempty"`
+	Description   string     `json:"description,omitempty"`
+	ReadsSkills   bool       `json:"readsSkills,omitempty"`
+	HasMiddleware bool       `json:"hasMiddleware,omitempty"`
+	Tools         []ToolMeta `json:"tools,omitempty"`
+	Error         string     `json:"error,omitempty"`
+}
+
+// ToolSkill represents a host SKILL.md entry passed to a plugin that declared `"skills:read"`.
+type ToolSkill struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Source      string `json:"source"`
+	Manual      bool   `json:"manual,omitempty"`
+	File        string `json:"file"`
+}
+
+// ToolAnswer is the raw result returned by a plugin tool execution.
+type ToolAnswer struct {
+	Text    string           `json:"text"`
+	Content []map[string]any `json:"content,omitempty"`
+}
+
+type hostLoadItem struct {
+	Spec      string         `json:"spec"`
+	Dir       string         `json:"dir"`
+	EntryFile string         `json:"entryFile"`
+	Options   map[string]any `json:"options,omitempty"`
+}
+
+type rpcError struct {
+	Message string `json:"message"`
+}
+
+type rpcEnvelope struct {
+	ID      *int64          `json:"id,omitempty"`
+	Event   string          `json:"event,omitempty"`
+	Level   string          `json:"level,omitempty"`
+	Message string          `json:"message,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type pendingCall struct {
+	res json.RawMessage
+	err error
+}
+
+// Host manages the single out-of-process Node.js/Bun plugin runner over stdin/stdout JSON-RPC.
+type Host struct {
+	runtimeDir  string
+	workDir     string
+	hideWindows func() bool
+	onLog       func(level, msg string)
+
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	runtimeBin string
+	nextID     atomic.Int64
+	pendingMu  sync.Mutex
+	pending    map[int64]chan pendingCall
+	writeMu    sync.Mutex
+}
+
+// NewHost constructs a plugin Host writing its embedded host.mjs helper into runtimeDir.
+func NewHost(runtimeDir, workDir string, hideWindows func() bool, onLog func(level, msg string)) *Host {
+	return &Host{
+		runtimeDir:  runtimeDir,
+		workDir:     workDir,
+		hideWindows: hideWindows,
+		onLog:       onLog,
+		pending:     make(map[int64]chan pendingCall),
+	}
+}
+
+// DetectJSRuntime locates `bun` or `node` on PATH.
+func DetectJSRuntime() (name string, binPath string, err error) {
+	if p, berr := exec.LookPath("bun"); berr == nil {
+		return "bun", p, nil
+	}
+	if p, nerr := exec.LookPath("node"); nerr == nil {
+		return "node", p, nil
+	}
+	return "", "", errors.New("neither node nor bun was found on PATH (install Node.js >= 18 or Bun to run JS/ESM plugins)")
+}
+
+func (h *Host) ensureStartedLocked() error {
+	if h.cmd != nil && h.stdin != nil {
+		return nil
+	}
+	rtName, binPath, err := DetectJSRuntime()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(h.runtimeDir, 0o755); err != nil {
+		return err
+	}
+	scriptPath := filepath.Join(h.runtimeDir, "localmcp-plugin-host.mjs")
+	if err := os.WriteFile(scriptPath, embeddedHostScript, 0o600); err != nil {
+		return err
+	}
+
+	var cmd *exec.Cmd
+	if rtName == "bun" {
+		cmd = exec.Command(binPath, "run", scriptPath)
+	} else {
+		cmd = exec.Command(binPath, "--no-warnings", scriptPath)
+	}
+	if h.workDir != "" {
+		cmd.Dir = h.workDir
+	}
+	hide := true
+	if h.hideWindows != nil {
+		hide = h.hideWindows()
+	}
+	if hide {
+		core.HideWindow(cmd)
+	}
+
+	inPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	outPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	errPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	h.cmd = cmd
+	h.stdin = inPipe
+	h.runtimeBin = rtName
+
+	go h.readStdout(cmd, outPipe)
+	go h.drainStderr(errPipe)
+	return nil
+}
+
+func (h *Host) drainStderr(r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		if h.onLog != nil && line != "" {
+			h.onLog("stderr", line)
+		}
+	}
+}
+
+func (h *Host) readStdout(cmd *exec.Cmd, r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), maxWireLineBytes+1024)
+	for sc.Scan() {
+		raw := sc.Bytes()
+		if len(raw) == 0 {
+			continue
+		}
+		var env rpcEnvelope
+		if json.Unmarshal(raw, &env) != nil {
+			continue
+		}
+		if env.ID == nil {
+			if env.Event == "log" && h.onLog != nil && env.Message != "" {
+				h.onLog(env.Level, env.Message)
+			}
+			continue
+		}
+		id := *env.ID
+		h.pendingMu.Lock()
+		ch, ok := h.pending[id]
+		if ok {
+			delete(h.pending, id)
+		}
+		h.pendingMu.Unlock()
+		if ok {
+			var callErr error
+			if env.Error != nil {
+				callErr = errors.New(env.Error.Message)
+			}
+			ch <- pendingCall{res: env.Result, err: callErr}
+		}
+	}
+	_ = cmd.Wait()
+
+	h.mu.Lock()
+	if h.cmd == cmd {
+		h.cmd = nil
+		h.stdin = nil
+	}
+	h.mu.Unlock()
+
+	h.pendingMu.Lock()
+	for id, ch := range h.pending {
+		delete(h.pending, id)
+		ch <- pendingCall{err: errors.New("plugin host process exited")}
+	}
+	h.pendingMu.Unlock()
+}
+
+// Stop terminates the running JS plugin host subprocess if active.
+func (h *Host) Stop() {
+	h.mu.Lock()
+	cmd := h.cmd
+	in := h.stdin
+	h.cmd = nil
+	h.stdin = nil
+	h.mu.Unlock()
+
+	if in != nil {
+		_ = in.Close()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+// Call executes a JSON-RPC call on the JS plugin host, starting it on demand and sending `abort` if ctx cancels.
+func (h *Host) Call(ctx context.Context, method string, params any, dst any) error {
+	h.mu.Lock()
+	err := h.ensureStartedLocked()
+	in := h.stdin
+	h.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	id := h.nextID.Add(1)
+	ch := make(chan pendingCall, 1)
+	h.pendingMu.Lock()
+	h.pending[id] = ch
+	h.pendingMu.Unlock()
+
+	reqBytes, err := json.Marshal(map[string]any{
+		"id":     id,
+		"method": method,
+		"params": params,
+	})
+	if err != nil {
+		h.pendingMu.Lock()
+		delete(h.pending, id)
+		h.pendingMu.Unlock()
+		return err
+	}
+
+	h.writeMu.Lock()
+	_, werr := in.Write(append(reqBytes, '\n'))
+	h.writeMu.Unlock()
+	if werr != nil {
+		h.pendingMu.Lock()
+		delete(h.pending, id)
+		h.pendingMu.Unlock()
+		h.Stop()
+		return werr
+	}
+
+	select {
+	case out := <-ch:
+		if out.err != nil {
+			return out.err
+		}
+		if dst != nil && len(out.res) > 0 {
+			return json.Unmarshal(out.res, dst)
+		}
+		return nil
+	case <-ctx.Done():
+		h.pendingMu.Lock()
+		delete(h.pending, id)
+		h.pendingMu.Unlock()
+		// Best-effort abort notification to cancel in-flight AbortController in host.mjs
+		if abortBytes, merr := json.Marshal(map[string]any{
+			"method": "abort",
+			"params": map[string]any{"id": id},
+		}); merr == nil {
+			h.writeMu.Lock()
+			_, _ = in.Write(append(abortBytes, '\n'))
+			h.writeMu.Unlock()
+		}
+		return ctx.Err()
+	}
+}
+
+// Load instructs the JS host to load the given active plugin entries and returns their discovered tools & hooks.
+func (h *Host) Load(ctx context.Context, items []hostLoadItem, globalCfg map[string]any) ([]LoadedPlugin, error) {
+	if len(items) == 0 {
+		h.Stop()
+		return nil, nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	var resp struct {
+		Loaded []LoadedPlugin `json:"loaded"`
+	}
+	err := h.Call(cctx, "load", map[string]any{
+		"lineMax":   maxWireLineBytes,
+		"directory": h.workDir,
+		"config":    globalCfg,
+		"plugins":   items,
+	}, &resp)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Loaded, nil
+}

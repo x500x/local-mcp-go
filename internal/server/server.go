@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/x500x/local-mcp-go/internal/agents"
@@ -18,6 +19,8 @@ import (
 	"github.com/x500x/local-mcp-go/internal/i18n"
 	"github.com/x500x/local-mcp-go/internal/masking"
 	"github.com/x500x/local-mcp-go/internal/mcpclient"
+	"github.com/x500x/local-mcp-go/internal/plugin"
+	"github.com/x500x/local-mcp-go/internal/pluginrt"
 	"github.com/x500x/local-mcp-go/internal/sessions"
 	"github.com/x500x/local-mcp-go/internal/skydive"
 	"github.com/x500x/local-mcp-go/internal/skydive/turn"
@@ -42,13 +45,16 @@ type Server struct {
 	LocalTLS  *core.LocalTLSManager
 	Masking   *masking.Manager
 	Skydive   *skydive.Manager
+	PluginRT  *pluginrt.Controller
+	Plugins   *plugin.Manager
 	Upstreams *mcpclient.Manager
 	Registry  *tools.Registry
 	UIRouter  *ui.Router
 
-	httpServer *http.Server
-	sseMu      sync.Mutex
-	sseClients map[*sseClient]struct{}
+	httpServer     *http.Server
+	pluginHostGate atomic.Bool
+	sseMu          sync.Mutex
+	sseClients     map[*sseClient]struct{}
 }
 
 // New constructs a fully wired LocalMCP Server from cfg.
@@ -143,11 +149,28 @@ func New(cfg *core.RuntimeConfig) *Server {
 	})
 	s.Registry.SetMasking(s.Masking)
 	s.Registry.SetSkydive(s.Skydive)
+	s.pluginHostGate.Store(true)
+	s.Plugins = plugin.NewManager(
+		cfg.State().ArtifactDir,
+		cfg.State().Cwd,
+		func() bool { return cfg.State().HideTaskWindows },
+		func() { s.BroadcastToolsListChanged() },
+	)
+	s.Plugins.SetFeatureGate(func() bool {
+		return s.pluginHostGate.Load()
+	})
+	s.Plugins.SetSkillsProvider(s.discoverPluginSkills)
+	s.Plugins.SetPageReader(s.readPluginPageScope)
+	s.PluginRT = pluginrt.NewController(cfg.State().ArtifactDir, s.buildBuiltinManifests(), func() {
+		s.BroadcastToolsListChanged()
+	})
+	s.Registry.SetPlugins(s.PluginRT, s.Plugins)
 	s.UIRouter = ui.NewRouter(cfg, s.Auth, s.Audit, s.Hub, s.Tunnel, s.Shares, s.Upstreams, func() {
 		s.BroadcastToolsListChanged()
 	})
 	s.UIRouter.SetMasking(s.Masking)
 	s.UIRouter.SetSkydive(s.Skydive)
+	s.UIRouter.SetPlugins(s.PluginRT, s.Plugins)
 	s.UIRouter.SetLocalTLS(s.LocalTLS)
 	s.Upstreams.StartAll()
 	time.AfterFunc(2500*time.Millisecond, core.ReclaimOSMemory)
@@ -156,6 +179,12 @@ func New(cfg *core.RuntimeConfig) *Server {
 
 // Close releases background upstream MCP child processes and resources.
 func (s *Server) Close() {
+	if s.Plugins != nil {
+		s.Plugins.Close()
+	}
+	if s.PluginRT != nil {
+		s.PluginRT.Close()
+	}
 	if s.Skydive != nil {
 		s.Skydive.Close()
 	}
@@ -351,6 +380,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 
 	// Temporary shared file download links (/f/<token>/<filename>)
 	if strings.HasPrefix(p, "/f/") {
+		if s.PluginRT != nil && !s.PluginRT.Active("shares") {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "Temporary file shares plugin is disabled"}, nil)
+			return
+		}
 		if s.Shares.HandleHTTP(w, r) {
 			return
 		}
@@ -440,6 +473,21 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	// Streamable HTTP MCP endpoint (/mcp)
 	if p == st.McpPath && (r.Method == http.MethodGet || r.Method == http.MethodPost || r.Method == http.MethodDelete) {
 		s.handleMCP(w, r)
+		return
+	}
+
+	// Dedicated Magpie-style Plugin Tools MCP endpoint (/mcp/plugins/tools and /mcp/plugins/tools/<short>)
+	if (p == "/mcp/plugins/tools" || strings.HasPrefix(p, "/mcp/plugins/tools/")) && s.Plugins != nil {
+		authCtx := s.Auth.AuthenticateRequest(r)
+		if authCtx.Kind == "anonymous" {
+			core.SendJSON(w, http.StatusUnauthorized, map[string]any{"error": "Authorization required"}, core.CORSHeaders())
+			return
+		}
+		if authCtx.Kind == "oauth" && !strings.Contains(" "+authCtx.Scope+" ", " "+core.OAuthScopeControl+" ") {
+			core.SendJSON(w, http.StatusForbidden, map[string]any{"error": "OAuth scope local.control is required for plugin tools server"}, core.CORSHeaders())
+			return
+		}
+		s.Plugins.ServeToolsMCP(w, r)
 		return
 	}
 

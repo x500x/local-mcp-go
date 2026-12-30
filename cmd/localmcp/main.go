@@ -33,6 +33,7 @@ Commands:
   stdio                       Run LocalMCP as a local stdio MCP server (stdin/stdout JSON-RPC)
   tray                        Start LocalMCP with lightweight system tray & open browser console
   skydive "<task>"            Run autonomous Skydive visual desktop computer-use task
+  plugin <subcommand>         Manage built-in runtime modules & external JS/ESM/Page plugins
   p2p connect | probe         Connect to a remote Host via P2P UDP hole punching or probe NAT
   signal                      Run lightweight P2P signaling + RFC 5389 UDP STUN rendezvous server
   status | url | stop         Inspect status, print MCP URL, or stop running instance
@@ -125,6 +126,9 @@ func main() {
 			return
 		case "skydive-engine":
 			runSkydiveEngineCmd()
+			return
+		case "plugin", "plugins":
+			runPluginCmd(args[1:])
 			return
 		case "signal":
 			runSignalCmd(args[1:])

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,8 @@ import (
 	"github.com/x500x/local-mcp-go/internal/core"
 	"github.com/x500x/local-mcp-go/internal/masking"
 	"github.com/x500x/local-mcp-go/internal/mcpclient"
+	"github.com/x500x/local-mcp-go/internal/plugin"
+	"github.com/x500x/local-mcp-go/internal/pluginrt"
 	"github.com/x500x/local-mcp-go/internal/skydive"
 )
 
@@ -71,6 +74,7 @@ var (
 		"transfer_file",
 		"search_files",
 		"local_skills",
+		"plugins",
 		"run_shell",
 		"run_command",
 		"computer",
@@ -92,6 +96,8 @@ type Registry struct {
 	upstreams *mcpclient.Manager
 	masking   *masking.Manager
 	skydive   *skydive.Manager
+	pluginRT  *pluginrt.Controller
+	plugins   *plugin.Manager
 	byName    map[string]ToolDef
 	ordered   []ToolDef
 }
@@ -104,6 +110,12 @@ func (r *Registry) SetMasking(m *masking.Manager) {
 // SetSkydive attaches the in-process Skydive desktop computer-use manager to the tool registry.
 func (r *Registry) SetSkydive(m *skydive.Manager) {
 	r.skydive = m
+}
+
+// SetPlugins attaches the built-in modular plugin runtime controller and external plugin manager.
+func (r *Registry) SetPlugins(rt *pluginrt.Controller, pm *plugin.Manager) {
+	r.pluginRT = rt
+	r.plugins = pm
 }
 
 // NewRegistry constructs the MCP Registry.
@@ -134,6 +146,20 @@ func NewRegistry(
 		}
 		return reg.skydive
 	}))
+	all = append(all, buildPluginsTool(cfg, auth,
+		func() *pluginrt.Controller {
+			if reg == nil {
+				return nil
+			}
+			return reg.pluginRT
+		},
+		func() *plugin.Manager {
+			if reg == nil {
+				return nil
+			}
+			return reg.plugins
+		},
+	))
 
 	byName := make(map[string]ToolDef, len(all)+1)
 	for _, t := range all {
@@ -218,6 +244,19 @@ func isToolVisible(name, platform string, allowAgents bool) bool {
 	return true
 }
 
+func (r *Registry) isFeatureToolEnabled(name string) bool {
+	if r.pluginRT == nil {
+		return true
+	}
+	if name == "skydive" && !r.pluginRT.Active("skydive") {
+		return false
+	}
+	if _, isAgent := agentTools[name]; isAgent && !r.pluginRT.Active("agents") {
+		return false
+	}
+	return true
+}
+
 // DescriptorsFor returns platform-pruned MCP tool schemas for the caller.
 func (r *Registry) DescriptorsFor(authCtx core.AuthContext) []map[string]any {
 	s := r.config.State()
@@ -225,7 +264,7 @@ func (r *Registry) DescriptorsFor(authCtx core.AuthContext) []map[string]any {
 	relaxAnnotations := s.RelaxToolAnnotations && (authCtx.Kind == "local" || authCtx.Kind == "secret-key" || authCtx.Kind == "oauth" || authCtx.Kind == "stdio")
 	out := make([]map[string]any, 0, len(r.ordered))
 	for _, t := range r.ordered {
-		if !isToolVisible(t.Name, s.Platform, s.AllowAgents) {
+		if !isToolVisible(t.Name, s.Platform, s.AllowAgents) || !r.isFeatureToolEnabled(t.Name) {
 			continue
 		}
 		schema := cloneSchema(t.InputSchema, showPin)
@@ -253,8 +292,11 @@ func (r *Registry) DescriptorsFor(authCtx core.AuthContext) []map[string]any {
 		}
 		out = append(out, desc)
 	}
-	if r.upstreams != nil {
+	if r.upstreams != nil && (r.pluginRT == nil || r.pluginRT.Active("upstreams")) {
 		out = append(out, r.upstreams.Descriptors()...)
+	}
+	if r.plugins != nil {
+		out = append(out, r.plugins.Descriptors(relaxAnnotations)...)
 	}
 	return out
 }
@@ -297,6 +339,8 @@ func IsReadOnlyToolCall(t ToolDef, args map[string]any) bool {
 		return IsReadOnlyComputerCall(args)
 	case "skydive":
 		return IsReadOnlySkydiveCall(args)
+	case "plugins":
+		return IsReadOnlyPluginsCall(args)
 	case "transfer_file":
 		action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
 		return action == "stat" || action == "read" || action == "read_chunk"
@@ -320,79 +364,91 @@ func oauthHasControlScope(scope string) bool {
 	return false
 }
 
-// CallTool executes an MCP tool by name and logs an audit event.
-func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthContext) core.ToolResult {
-	started := time.Now()
-	if r.masking != nil {
-		args = r.masking.RestoreArgs(args)
-	}
-	t, ok := r.byName[name]
-	if !ok {
-		if r.upstreams != nil {
-			if authCtx.Kind == "oauth" && !oauthHasControlScope(authCtx.Scope) {
-				r.audit.Record(core.AuditEvent{
-					Tool:       name,
-					OK:         false,
-					AuthKind:   authCtx.Kind,
-					DurationMs: time.Since(started).Milliseconds(),
-					Caller:     authCtx.CallerID,
-				})
-				return core.ErrorResult(fmt.Errorf("OAuth scope %q is required to call upstream tool %q", core.OAuthScopeControl, name))
-			}
-			if res, handled := r.upstreams.CallTool(name, args); handled {
-				if r.masking != nil {
-					res, _, _ = r.masking.MaskToolResult(name, res)
-				}
-				r.audit.Record(core.AuditEvent{
-					Tool:       name,
-					OK:         !res.IsError,
-					AuthKind:   authCtx.Kind,
-					DurationMs: time.Since(started).Milliseconds(),
-					Caller:     authCtx.CallerID,
-				})
-				return res
-			}
-		}
-		r.audit.Record(core.AuditEvent{
-			Tool:       name,
-			OK:         false,
-			AuthKind:   authCtx.Kind,
-			DurationMs: time.Since(started).Milliseconds(),
-			Caller:     authCtx.CallerID,
-		})
-		return core.ErrorResult(fmt.Errorf("unknown tool: %s", name))
-	}
-	s := r.config.State()
-	if !isToolVisible(t.Name, s.Platform, s.AllowAgents) {
-		r.audit.Record(core.AuditEvent{
-			Tool:       name,
-			OK:         false,
-			AuthKind:   authCtx.Kind,
-			DurationMs: time.Since(started).Milliseconds(),
-			Caller:     authCtx.CallerID,
-		})
-		return core.ErrorResult(fmt.Errorf("tool %q is disabled or unavailable on this platform", name))
-	}
-	if authCtx.Kind == "oauth" && !oauthHasControlScope(authCtx.Scope) && !IsReadOnlyToolCall(t, args) {
-		r.audit.Record(core.AuditEvent{
-			Tool:       name,
-			OK:         false,
-			AuthKind:   authCtx.Kind,
-			DurationMs: time.Since(started).Milliseconds(),
-			Caller:     authCtx.CallerID,
-		})
-		return core.ErrorResult(fmt.Errorf("OAuth scope %q is required for write/control tool %q", core.OAuthScopeControl, name))
-	}
-	res := t.Handler(args, authCtx)
-	if r.masking != nil {
-		res, _, _ = r.masking.MaskToolResult(name, res)
-	}
-	r.audit.Record(core.AuditEvent{
+func (r *Registry) recordToolAudit(name string, ok bool, authCtx core.AuthContext, started time.Time) {
+	ev := core.AuditEvent{
 		Tool:       name,
-		OK:         !res.IsError,
+		OK:         ok,
 		AuthKind:   authCtx.Kind,
 		DurationMs: time.Since(started).Milliseconds(),
 		Caller:     authCtx.CallerID,
-	})
+	}
+	r.audit.Record(ev)
+	if r.plugins != nil {
+		r.plugins.NotifyAudit(ev)
+	}
+}
+
+// CallTool executes an MCP tool by name and logs an audit event.
+func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthContext) core.ToolResult {
+	started := time.Now()
+	maskActive := r.masking != nil && (r.pluginRT == nil || r.pluginRT.Active("masking"))
+	if maskActive {
+		args = r.masking.RestoreArgs(args)
+	}
+	if r.plugins != nil && name != "plugins" {
+		var rejected string
+		args, rejected = r.plugins.BeforeToolCall(context.Background(), name, args, authCtx.CallerID)
+		if rejected != "" {
+			r.recordToolAudit(name, false, authCtx, started)
+			return core.ErrorResult(fmt.Errorf("blocked by plugin middleware: %s", rejected))
+		}
+	}
+
+	t, ok := r.byName[name]
+	if !ok {
+		// 1. Check active external/community plugin tools (`<short>_<tool>`)
+		if r.plugins != nil {
+			if ro, found := r.plugins.LookupTool(name); found {
+				if authCtx.Kind == "oauth" && !ro && !oauthHasControlScope(authCtx.Scope) {
+					r.recordToolAudit(name, false, authCtx, started)
+					return core.ErrorResult(fmt.Errorf("OAuth scope %q is required to call plugin tool %q", core.OAuthScopeControl, name))
+				}
+				if res, handled := r.plugins.CallTool(context.Background(), name, args, authCtx.CallerID); handled {
+					res = r.plugins.AfterToolCall(context.Background(), name, res, time.Since(started).Milliseconds())
+					if maskActive {
+						res, _, _ = r.masking.MaskToolResult(name, res)
+					}
+					r.recordToolAudit(name, !res.IsError, authCtx, started)
+					return res
+				}
+			}
+		}
+		// 2. Check aggregated upstream MCP servers
+		if r.upstreams != nil && (r.pluginRT == nil || r.pluginRT.Active("upstreams")) {
+			if authCtx.Kind == "oauth" && !oauthHasControlScope(authCtx.Scope) {
+				r.recordToolAudit(name, false, authCtx, started)
+				return core.ErrorResult(fmt.Errorf("OAuth scope %q is required to call upstream tool %q", core.OAuthScopeControl, name))
+			}
+			if res, handled := r.upstreams.CallTool(name, args); handled {
+				if r.plugins != nil {
+					res = r.plugins.AfterToolCall(context.Background(), name, res, time.Since(started).Milliseconds())
+				}
+				if maskActive {
+					res, _, _ = r.masking.MaskToolResult(name, res)
+				}
+				r.recordToolAudit(name, !res.IsError, authCtx, started)
+				return res
+			}
+		}
+		r.recordToolAudit(name, false, authCtx, started)
+		return core.ErrorResult(fmt.Errorf("unknown tool: %s", name))
+	}
+	s := r.config.State()
+	if !isToolVisible(t.Name, s.Platform, s.AllowAgents) || !r.isFeatureToolEnabled(t.Name) {
+		r.recordToolAudit(name, false, authCtx, started)
+		return core.ErrorResult(fmt.Errorf("tool %q is disabled or unavailable on this platform", name))
+	}
+	if authCtx.Kind == "oauth" && !oauthHasControlScope(authCtx.Scope) && !IsReadOnlyToolCall(t, args) {
+		r.recordToolAudit(name, false, authCtx, started)
+		return core.ErrorResult(fmt.Errorf("OAuth scope %q is required for write/control tool %q", core.OAuthScopeControl, name))
+	}
+	res := t.Handler(args, authCtx)
+	if r.plugins != nil && name != "plugins" {
+		res = r.plugins.AfterToolCall(context.Background(), name, res, time.Since(started).Milliseconds())
+	}
+	if maskActive {
+		res, _, _ = r.masking.MaskToolResult(name, res)
+	}
+	r.recordToolAudit(name, !res.IsError, authCtx, started)
 	return res
 }

@@ -209,7 +209,30 @@ localmcp start --full-control --root "${HOME}"
 localmcp start --full-control --root /sdcard
 ```
 
-### 5. Pure-Go P2P Direct & UDP Hole Punching
+### 6. Dual-Layer Plugin System (Magpie-Inspired & OpenCode/Magpie Compatible)
+
+Inspired by `yetone/magpie`'s modular architecture, LocalMCP Go features a **built-in modular runtime (`internal/pluginrt`) + out-of-process JS/ESM/sandboxed-UI plugin host (`internal/plugin`)**:
+
+- **Layer 1 — Built-in Modular Runtime (`internal/pluginrt`)**:
+  - Manages `masking`, `agents`, `upstreams`, `plugin-tools`, `skydive`, and `shares` (`/f/*` temporary file links) with `^1.0` semver compatibility checks, topological dependency reconciliation (`Requires`/`Provides`), panic-isolated LIFO `OnDispose` teardown, and `InUse` live-session protection.
+  - Supports one-click **`all` (default)** vs **`essentials` (minimal core)** presets and reflection-backed JSON Schema module config validation.
+- **Layer 2 — External Tool, Middleware & Sandboxed UI Plugins (`internal/plugin`)**:
+  - **OpenCode & Magpie Community Plugin Compatibility**: Runs external plugins via an isolated `bun`/`node` JSON-RPC host from local directories/files (`.mjs`/`.js`), `github:owner/repo[#ref]`, or npm packages (`--ignore-scripts`). Supports Zod v3/v4 & JSON Schema parameters, text/JSON/multimodal MCP `content` + `data:` attachments, collision-free `<short>_<tool>` bindings on `/mcp`, and dedicated Streamable HTTP endpoints at `/mcp/plugins/tools` (plus `/mcp/plugins/tools/<short>`).
+  - **Tool Middleware & Audit Hooks**: Plugins can register `beforeToolCall` (argument rewriting or blocking, with the `plugins` management tool exempted to prevent self-lockout), `afterToolCall` (result post-processing), `onToolAudit` observers, and `permissions: ["skills:read"]` access to local `SKILL.md` files.
+  - **CSP-Sandboxed Custom Pages**: Plugins declaring `localmcp.page` or `magpie.page` in `package.json` are served at `/_plugin/<hmac-token>/*` under `CSP: sandbox allow-scripts; connect-src 'none'` (`X-Frame-Options: SAMEORIGIN`), dynamically added to the `/admin` **Extension Pages** sidebar, and bridged via `window.localmcp` / `window.magpie` `postMessage` RPCs for options, MCP tool calls, and scoped file reads.
+  - **Offline Starter Templates & Left-Plugin Memory**: Ships with `starter-tools`, `starter-guard`, and `starter-dashboard` scaffolds and retains option/order memory for the 20 most recently removed plugins on reinstall.
+- **Three Ways to Manage**: `/admin` **Plugin System** console, the `plugins` MCP tool (`list`, `templates`, `init`, `add`, `enable`, `disable`, `set_tools_hidden`, `set_options`, `remove`, `reload`, `set_preset`, `set_builtin`), and the CLI:
+  ```powershell
+  localmcp plugin list
+  localmcp plugin builtin --preset essentials
+  localmcp plugin builtin --preset all
+  localmcp plugin init starter-tools
+  localmcp plugin init starter-guard
+  localmcp plugin add github:owner/repo
+  localmcp plugin options guard '{"blockDangerousShell":true}'
+  ```
+
+### 7. Pure-Go P2P Direct & UDP Hole Punching
 
 Connect directly to a remote host over end-to-end encrypted UDP (X25519 + `SECRET_KEY` + ChaCha20-Poly1305) with no third-party relay:
 
@@ -234,13 +257,15 @@ localmcp p2p connect --target "localmcp-p2p://..." --secret-key <KEY> --stdio
 localmcp p2p probe --upnp
 ```
 
-### 6. Management Commands
+### 8. Management Commands
 
 ```bash
 localmcp status               # Inspect running status
 localmcp url                  # Print current MCP endpoint URL
 localmcp stop                 # Stop background running instance
 localmcp update               # Check and apply online self-update from GitHub Releases
+localmcp plugin list          # Inspect built-in runtime modules and external plugins
+localmcp skydive --models     # Discover vision models or launch Skydive desktop control
 localmcp mesh install         # Install localmcp-mesh skill across 28 AI coding tools
 localmcp mesh uninstall       # Uninstall installed mesh skills
 localmcp service install             # Register OS login autostart service
@@ -296,9 +321,9 @@ localmcp service uninstall           # Remove OS login autostart service
 
 ---
 
-## Built-in MCP Tools (24 Visible + 9 Legacy Aliases)
+## Built-in MCP Tools (24 Visible + 11 Legacy Aliases)
 
-Tools are automatically filtered by OS (Windows / macOS / Linux / Android) and active permission switches, and seamlessly combine with enabled upstream aggregated MCP tools:
+Tools are automatically filtered by OS (Windows / macOS / Linux / Android), built-in runtime module presets, and active permission switches, and seamlessly combine with external plugin tools (`<short>_<tool>`) and enabled upstream aggregated MCP tools:
 
 <details open>
 <summary><strong>View all 24 visible built-in MCP tools</strong></summary>
@@ -306,8 +331,8 @@ Tools are automatically filtered by OS (Windows / macOS / Linux / Android) and a
 | Category | Tools |
 | :--- | :--- |
 | **Files & Search** | `list_directory`, `read_file` *(single file & `files[]` batch mode)*, `write_file`, `edit_file`, `apply_patch`, `transfer_file`, `search_files`, `local_skills` |
-| **System & Commands** | `computer_status`, `gemini_bootstrap`, `localmcp_info`, `code_diagnostics`, `run_shell`, `run_command`, `run_powershell` *(Win)*, `run_applescript` *(macOS)*, `capture_audio` *(Android)* |
-| **Desktop / Mobile Automation** | `computer` *(unified screenshot, accessibility inspect/act, background open, and mouse/keyboard control; 9 legacy tool names preserved as hidden aliases)* |
+| **System, Plugins & Commands** | `computer_status`, `gemini_bootstrap`, `localmcp_info`, `plugins` *(dual-layer plugin manager)*, `code_diagnostics`, `run_shell`, `run_command`, `capture_audio` *(Android)* |
+| **Desktop / Mobile & Vision Control** | `computer` *(unified screenshot, accessibility inspect/act, background open, and mouse/keyboard control)*, `skydive` *(visual desktop control & live two-way voice)* |
 | **Multi-Agent Orchestration** | `agent_list`, `agent_project`, `agent_register`, `agent_dispatch`, `agent_result`, `agent_notify` |
 
 </details>

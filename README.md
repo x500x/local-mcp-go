@@ -209,7 +209,30 @@ localmcp start --full-control --root "${HOME}"
 localmcp start --full-control --root /sdcard
 ```
 
-### 5. 纯 Go P2P 直连打洞（UDP Hole Punching）
+### 6. 双层插件系统（源自 `yetone/magpie` 架构并兼容社区插件）
+
+LocalMCP Go 深入借鉴 `yetone/magpie` 的模块化插件设计，提供 **内置模块运行时（`internal/pluginrt`）+ 外部 JS/ESM/沙箱页面插件宿主（`internal/plugin`）** 双层扩展体系：
+
+- **第一层：内置模块运行时（`internal/pluginrt`）**：
+  - 将 `masking`（隐私脱敏）、`agents`（多引擎编排）、`upstreams`（上游 MCP 聚合）、`plugin-tools`（外部插件宿主）、`skydive`（视觉桌面操控）与 `shares`（`/f/*` 临时文件分享）纳入统一的 `^1.0` API 版本校验、拓扑依赖协调（`Requires`/`Provides`）、LIFO `OnDispose` 异常隔离释放与 `InUse` 在用保护。
+  - 支持 **`all`（全功能，默认）** 与 **`essentials`（极简核心，仅保留核心文件/命令/桌面工具）** 一键预设切换，以及基于反射 Schema 的模块级热配置校验。
+- **第二层：外部工具、中间件与沙箱 UI 插件（`internal/plugin`）**：
+  - **兼容 OpenCode / Magpie 社区插件**：通过隔离的进程外 `bun`/`node` JSON-RPC 宿主加载本地目录/单文件（`.mjs`/`.js`）、`github:owner/repo[#ref]` 或 npm 包（强制 `--ignore-scripts`），支持 Zod v3/v4 与 JSON Schema 参数定义、文本/JSON/MCP 多模态 `content` 与 `data:` 附件返回，自动挂载为无冲突的 `<short>_<tool>` MCP 工具，并同步暴露独立 Streamable HTTP 端点 `/mcp/plugins/tools`（及单插件 `/mcp/plugins/tools/<short>`）。
+  - **工具调用中间件与审计钩子**：外部插件可声明 `beforeToolCall`（参数改写或拦截阻断，`plugins` 管理工具自身豁免以防锁死）、`afterToolCall`（结果后处理）与 `onToolAudit`（实时审计订阅），以及受 `permissions: ["skills:read"]` 门控的本地 `SKILL.md` 读取能力。
+  - **CSP 沙箱扩展页面**：插件在 `package.json` 的 `localmcp.page` / `magpie.page` 声明前端目录后，自动以 HMAC 令牌挂载至 `/_plugin/<token>/*`（强制 `CSP: sandbox allow-scripts; connect-src 'none'` 零外联隔离），动态注入 `/admin` 左侧 **「扩展页面」** 导航并通过 `window.localmcp` / `window.magpie` `postMessage` 桥接安全调用配置、MCP 工具与受控文件读取。
+  - **离线脚手架与配置记忆**：内置 `starter-tools`、`starter-guard`、`starter-dashboard` 三套开箱即用模板，卸载插件后自动保留最近 20 条配置与顺序记忆（重装自动恢复）。
+- **3 种管理入口**：`/admin` 控制台 **「插件系统」** 面板、MCP 工具 `plugins`（`list` / `templates` / `init` / `add` / `enable` / `disable` / `set_tools_hidden` / `set_options` / `remove` / `reload` / `set_preset` / `set_builtin`）以及命令行：
+  ```powershell
+  localmcp plugin list
+  localmcp plugin builtin --preset essentials
+  localmcp plugin builtin --preset all
+  localmcp plugin init starter-tools
+  localmcp plugin init starter-guard
+  localmcp plugin add github:owner/repo
+  localmcp plugin options guard '{"blockDangerousShell":true}'
+  ```
+
+### 7. 纯 Go P2P 直连打洞（UDP Hole Punching）
 
 无需第三方云端中转，通过端到端加密 UDP（X25519 + `SECRET_KEY` + ChaCha20-Poly1305）直接连接远程 Host：
 
@@ -234,13 +257,15 @@ localmcp p2p connect --target "localmcp-p2p://..." --secret-key <KEY> --stdio
 localmcp p2p probe --upnp
 ```
 
-### 6. 常用管理命令
+### 8. 常用管理命令
 
 ```bash
 localmcp status               # 查看运行状态
 localmcp url                  # 输出当前 MCP 接入地址
 localmcp stop                 # 停止后台运行实例
 localmcp update               # 检查并应用 GitHub Releases 在线自更新
+localmcp plugin list          # 查看内置运行时模块与外部已安装插件
+localmcp skydive --models     # 探测可用视觉模型或启动 Skydive 桌面操控
 localmcp mesh install         # 向 28 款 AI 编程工具安装 localmcp-mesh 技能
 localmcp mesh uninstall       # 卸载已安装的 mesh 技能
 localmcp service install             # 注册系统登录开机自启服务
@@ -298,16 +323,16 @@ localmcp service uninstall           # 移除开机自启服务
 
 ## 内置 MCP 工具一览
 
-内置 **24 个**可见 MCP 工具（同时保留 9 个历史桌面/GUI/截屏旧工具名作为隐藏向后兼容别名），会依据当前操作系统（Windows / macOS / Linux / Android）与权限开关自动裁剪，并可无缝叠加已启用的上游聚合 MCP 工具：
+内置 **24 个**可见 MCP 工具（同时保留 11 个历史桌面/GUI/截屏/脚本旧工具名作为隐藏向后兼容别名），会依据当前操作系统（Windows / macOS / Linux / Android）、内置模块开关与权限策略自动裁剪，并可无缝叠加外部插件工具（`<short>_<tool>`）与上游聚合 MCP 工具：
 
 <details open>
-<summary><strong>查看全部 24 项内置 MCP 工具</strong></summary>
+<summary><strong>查看全部 24 项可见内置 MCP 工具</strong></summary>
 
 | 分类 | 工具列表 |
 | :--- | :--- |
 | **文件与检索** | `list_directory`、`read_file` *(支持单文件与 `files[]` 批量读取)*、`write_file`、`edit_file`、`apply_patch`、`transfer_file`、`search_files`、`local_skills` |
-| **系统与命令** | `computer_status`、`gemini_bootstrap`、`localmcp_info`、`code_diagnostics`、`run_shell`、`run_command`、`run_powershell` *(Win)*、`run_applescript` *(macOS)*、`capture_audio` *(Android)* |
-| **桌面 / 移动自动化** | `computer` *(统一整合截屏、无障碍树检查/操控、后台启动与键鼠输入；兼容旧工具名别名)* |
+| **系统、插件与命令** | `computer_status`、`gemini_bootstrap`、`localmcp_info`、`plugins` *(双层插件系统管理)*、`code_diagnostics`、`run_shell`、`run_command`、`capture_audio` *(Android)* |
+| **桌面 / 移动与视觉操控** | `computer` *(统一截屏、无障碍树检查/操控、后台启动与键鼠输入)*、`skydive` *(视觉桌面操控与实时双向语音对话)* |
 | **多智能体编排** | `agent_list`、`agent_project`、`agent_register`、`agent_dispatch`、`agent_result`、`agent_notify` |
 
 </details>
