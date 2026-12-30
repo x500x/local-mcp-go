@@ -278,23 +278,71 @@ func newDropItemID() string {
 	return "item_" + hex.EncodeToString(b)
 }
 
+func isFilesystemRootPath(p string) bool {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if clean == "" || clean == "." || clean == "/" || clean == `\` {
+		return true
+	}
+	return filepath.Dir(clean) == clean
+}
+
+func (m *FileShareManager) resolveDefaultDropUploadDir(st ConfigState, mode string) string {
+	// 1. Prefer an explicit non-root workspace directory in AllowedRoots.
+	for _, root := range st.AllowedRoots {
+		if !isFilesystemRootPath(root) {
+			cand := filepath.Join(root, "localmcp-drop")
+			if _, err := m.cfg.ResolveAllowedPath(cand, false, mode); err == nil {
+				return cand
+			}
+		}
+	}
+	// 2. Prefer st.Cwd/localmcp-drop when Cwd is not `/` or a bare drive root (`C:\`).
+	if !isFilesystemRootPath(st.Cwd) {
+		cand := filepath.Join(st.Cwd, "localmcp-drop")
+		if _, err := m.cfg.ResolveAllowedPath(cand, false, mode); err == nil {
+			return cand
+		}
+	}
+	// 3. When launched from `/` (macOS .app / Linux daemon) with broad AllowedRoots, use ~/Downloads/localmcp-drop or ~/localmcp-drop.
+	if home, err := os.UserHomeDir(); err == nil && !isFilesystemRootPath(home) {
+		dl := filepath.Join(home, "Downloads")
+		if info, derr := os.Stat(dl); derr == nil && info.IsDir() {
+			cand := filepath.Join(dl, "localmcp-drop")
+			if _, aerr := m.cfg.ResolveAllowedPath(cand, false, mode); aerr == nil {
+				return cand
+			}
+		}
+		cand := filepath.Join(home, "localmcp-drop")
+		if _, aerr := m.cfg.ResolveAllowedPath(cand, false, mode); aerr == nil {
+			return cand
+		}
+	}
+	// 4. Fallback to temp dir if authorized, before falling back to root.
+	if tmp := os.TempDir(); !isFilesystemRootPath(tmp) {
+		cand := filepath.Join(tmp, "localmcp-drop")
+		if _, aerr := m.cfg.ResolveAllowedPath(cand, false, mode); aerr == nil {
+			return cand
+		}
+	}
+	if len(st.AllowedRoots) > 0 {
+		return filepath.Join(st.AllowedRoots[0], "localmcp-drop")
+	}
+	return filepath.Join(st.Cwd, "localmcp-drop")
+}
+
 // CreateDropRoom creates a new >=256-bit token QR/Web file-drop room with optional initial shared files.
 func (m *FileShareManager) CreateDropRoom(label, rawUploadDir string, initialPaths []string, allowUpload bool, ttlMinutes int) (DropRoom, error) {
 	st := m.cfg.State()
-	uploadDir := strings.TrimSpace(rawUploadDir)
-	if uploadDir == "" {
-		if len(st.AllowedRoots) > 0 {
-			uploadDir = filepath.Join(st.AllowedRoots[0], "localmcp-drop")
-		} else {
-			uploadDir = filepath.Join(st.Cwd, "localmcp-drop")
-		}
-	}
 	mode := "read"
 	if allowUpload {
 		if !st.AllowWrites {
 			return DropRoom{}, fmt.Errorf("writes are disabled (ALLOW_WRITES=0); disable allowUpload or enable ALLOW_WRITES=1")
 		}
 		mode = "write"
+	}
+	uploadDir := strings.TrimSpace(rawUploadDir)
+	if uploadDir == "" {
+		uploadDir = m.resolveDefaultDropUploadDir(st, mode)
 	}
 	resolvedDir, err := m.cfg.ResolveAllowedPath(uploadDir, false, mode)
 	if err != nil {

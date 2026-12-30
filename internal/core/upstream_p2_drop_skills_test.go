@@ -58,10 +58,20 @@ func TestCloudContinuityOptInSkillPack(t *testing.T) {
 
 func TestBidirectionalFileDropSecurityAndRange206(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("ALLOWED_ROOTS", root)
+	t.Setenv("LOCAL_CONTROL_ROOTS", root)
 	t.Setenv("ALLOW_WRITES", "1")
 	cfg := NewRuntimeConfig(root)
 	mgr := NewFileShareManager(cfg)
+
+	// Regression check: even when AllowedRoots contains `/` (default on Linux/macOS), default uploadDir
+	// must resolve inside a writable user/workspace directory rather than `/localmcp-drop`.
+	defDir := mgr.resolveDefaultDropUploadDir(ConfigState{
+		AllowedRoots: []string{"/"},
+		Cwd:          root,
+	}, "write")
+	if defDir == "/localmcp-drop" || defDir == `\localmcp-drop` {
+		t.Fatalf("resolveDefaultDropUploadDir must never pick filesystem root /localmcp-drop, got %q", defDir)
+	}
 
 	// Host seed file + sensitive .env file
 	seedPath := filepath.Join(root, "hello.txt")

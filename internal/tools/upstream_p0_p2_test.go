@@ -44,7 +44,7 @@ func buildTestZipBytes(t *testing.T, entries map[string][]byte, encryptFirst boo
 
 func newTestToolsRegistry(t *testing.T, root string) *Registry {
 	t.Helper()
-	t.Setenv("ALLOWED_ROOTS", root)
+	t.Setenv("LOCAL_CONTROL_ROOTS", root)
 	t.Setenv("ALLOW_GUI", "1")
 	t.Setenv("ALLOW_SCREENSHOT", "1")
 	t.Setenv("ALLOW_WRITES", "1")

@@ -162,7 +162,7 @@ func TestTaskDeliveryEnvelopeAndSelfNotifyGuard(t *testing.T) {
 
 	// 2. Self-notification loop block in Hub.NotifySendWithOptions
 	root := t.TempDir()
-	t.Setenv("ALLOWED_ROOTS", root)
+	t.Setenv("LOCAL_CONTROL_ROOTS", root)
 	cfg := core.NewRuntimeConfig(root)
 	hub := NewHub(cfg, nil)
 
