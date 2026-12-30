@@ -4,7 +4,7 @@ package skydive
 
 /*
 #cgo CFLAGS: -fobjc-arc -Wno-deprecated-declarations
-#cgo LDFLAGS: -framework Accelerate -framework Cocoa -framework ApplicationServices -framework Carbon -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework CoreVideo -framework NaturalLanguage -framework QuartzCore -weak_framework ScreenCaptureKit -framework VideoToolbox
+#cgo LDFLAGS: -framework Accelerate -framework Cocoa -framework ApplicationServices -framework Carbon -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework CoreVideo -framework NaturalLanguage -framework QuartzCore -framework ScreenCaptureKit -framework VideoToolbox
 #include <stdlib.h>
 #include "native_darwin.h"
 */

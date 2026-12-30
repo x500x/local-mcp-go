@@ -121,7 +121,7 @@ for arch in arm64 amd64; do
   BIN="dist/localmcp-darwin-${arch}"
   if [ "${SKIP_GO_BUILD:-0}" != "1" ] && command -v go >/dev/null 2>&1; then
     echo "Building darwin/${arch} (CGO_ENABLED=1) -> ${BIN}"
-    CGO_ENABLED=1 GOOS=darwin GOARCH="${arch}" MACOSX_DEPLOYMENT_TARGET=12.0 \
+    CGO_ENABLED=1 GOOS=darwin GOARCH="${arch}" MACOSX_DEPLOYMENT_TARGET=12.3 \
       go build -trimpath -ldflags="-s -w" -o "${BIN}" ./cmd/localmcp
   elif [ ! -f "${BIN}" ]; then
     echo "Skipping ${arch}: ${BIN} not found and 'go' is unavailable."
@@ -159,7 +159,7 @@ for arch in arm64 amd64; do
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
+  <string>12.3</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
