@@ -258,10 +258,11 @@ const (
 
 // Engine runs one session at a time.
 type Engine struct {
-	Host       Host
-	NewLink    func(LinkEvents) (Link, error)
-	Tell       func(Note)
-	AudioGuard *AudioGuard
+	Host        Host
+	NewLink     func(LinkEvents) (Link, error)
+	Tell        func(Note)
+	AudioGuard  *AudioGuard
+	OnUserInput func(UserInput)
 
 	now  func() time.Time     // for tests
 	up   func() time.Duration // likewise
@@ -1730,6 +1731,9 @@ func (e *Engine) yield(h Hands) {
 
 // Input is the user's own mouse or keyboard.
 func (e *Engine) Input(u UserInput) {
+	if e.OnUserInput != nil {
+		e.OnUserInput(u)
+	}
 	e.mu.Lock()
 	if e.gone == nil {
 		e.mu.Unlock()

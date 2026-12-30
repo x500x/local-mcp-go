@@ -12,7 +12,7 @@ import (
 	"github.com/x500x/local-mcp-go/internal/skydive"
 )
 
-// SetSkydive attaches the Skydive visual desktop computer-use manager to the UI router.
+// SetSkydive attaches the Skydive desktop subsystem manager to the UI router.
 func (u *Router) SetSkydive(m *skydive.Manager) {
 	u.skydive = m
 }
@@ -23,7 +23,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if u.skydive == nil {
-		core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "skydive manager not initialized"}, nil)
+		core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "skydive subsystem not initialized"}, nil)
 		return true
 	}
 	st := u.config.State()
@@ -35,6 +35,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 		core.SendJSON(w, http.StatusOK, map[string]any{
 			"ok":              true,
 			"skydive":         u.skydive.Status(ctx),
+			"topology":        u.skydive.SubsystemTopology(ctx),
 			"allowGui":        st.AllowGui,
 			"allowScreenshot": st.AllowScreenshot,
 		}, nil)
@@ -154,73 +155,38 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
 		core.SendJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"savedAt": time.Now().Format(time.RFC3339),
-			"skydive": u.skydive.Status(ctx),
+			"ok":       true,
+			"savedAt":  time.Now().Format(time.RFC3339),
+			"skydive":  u.skydive.Status(ctx),
+			"topology": u.skydive.SubsystemTopology(ctx),
 		}, nil)
 		return true
 
-	case r.Method == http.MethodPost && p == "/api/ui/skydive/start":
-		if !st.AllowGui {
-			core.SendJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "GUI automation is disabled (ALLOW_GUI=0)"}, nil)
-			return true
-		}
-		if !st.AllowScreenshot {
-			core.SendJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "Screenshots are disabled (ALLOW_SCREENSHOT=0)"}, nil)
-			return true
-		}
+	case r.Method == http.MethodPost && p == "/api/ui/skydive/circuit":
 		var body struct {
-			Prompt          string  `json:"prompt"`
-			Model           string  `json:"model"`
-			TranscribeModel string  `json:"transcribeModel"`
-			BaseURL         string  `json:"baseUrl"`
-			Account         string  `json:"account"`
-			Mode            string  `json:"mode"`
-			Speed           string  `json:"speed"`
-			Display         *uint32 `json:"display"`
-			Voice           *bool   `json:"voice"`
-			Muted           bool    `json:"muted"`
-			Instructions    string  `json:"instructions"`
-			Folder          string  `json:"folder"`
-			HideWindows     *bool   `json:"hideWindows"`
-			NewSession      bool    `json:"newSession"`
+			Tripped bool   `json:"tripped"`
+			Reason  string `json:"reason"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
 			return true
 		}
-		folder := ""
-		if strings.TrimSpace(body.Folder) != "" {
-			resolved, err := u.config.ResolveAllowedPath(body.Folder, true, "read")
-			if err != nil {
-				core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
-				return true
-			}
-			folder = resolved
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		snap := u.skydive.SetCircuitBreaker(body.Tripped, body.Reason)
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
-		snap, err := u.skydive.Start(ctx, skydive.StartRequest{
-			Prompt:          body.Prompt,
-			Model:           body.Model,
-			TranscribeModel: body.TranscribeModel,
-			BaseURL:         body.BaseURL,
-			Account:         body.Account,
-			Mode:            body.Mode,
-			Speed:           skydive.Speed(strings.ToLower(strings.TrimSpace(body.Speed))),
-			Display:         body.Display,
-			Voice:           body.Voice,
-			Muted:           body.Muted,
-			Instructions:    body.Instructions,
-			Folder:          folder,
-			HideWindows:     body.HideWindows,
-			NewSession:      body.NewSession,
-		})
-		if err != nil {
-			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "skydive": snap}, nil)
-			return true
-		}
-		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "skydive": snap}, nil)
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"circuitBreaker": snap.CircuitBreaker,
+			"skydive":        snap,
+			"topology":       u.skydive.SubsystemTopology(ctx),
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/skydive/start":
+		core.SendJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": "web chat task launcher has been removed: Skydive is an MCP desktop subsystem driven via MCP tool 'computer'",
+		}, nil)
 		return true
 
 	case r.Method == http.MethodPost && p == "/api/ui/skydive/order":
@@ -231,7 +197,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 		}
 		do := strings.ToLower(strings.TrimSpace(body.Do))
 		switch do {
-		case "text", "resume", "approve":
+		case "resume", "approve":
 			if !st.AllowGui || !st.AllowScreenshot {
 				core.SendJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "ALLOW_GUI=1 and ALLOW_SCREENSHOT=1 are required"}, nil)
 				return true
@@ -243,14 +209,18 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			}
 		case "mute", "pause", "stop", "end", "reject", "clear", "speed", "display", "letgo":
 		default:
-			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "unsupported order"}, nil)
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "unsupported subsystem ops order (chat text injection is disabled in /admin)"}, nil)
 			return true
 		}
 		body.Do = do
 		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 		defer cancel()
 		snap := u.skydive.Order(ctx, body)
-		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "skydive": snap}, nil)
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"skydive":  snap,
+			"topology": u.skydive.SubsystemTopology(ctx),
+		}, nil)
 		return true
 
 	case r.Method == http.MethodPost && p == "/api/ui/skydive/voiceprint/enroll":
@@ -310,6 +280,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			"ok":         true,
 			"voiceprint": vp,
 			"skydive":    u.skydive.Status(ctx),
+			"topology":   u.skydive.SubsystemTopology(ctx),
 		}, nil)
 		return true
 

@@ -1,17 +1,23 @@
 package tools
 
 import (
+	"cmp"
+	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/x500x/local-mcp-go/internal/core"
+	"github.com/x500x/local-mcp-go/internal/skydive"
 )
 
 const (
-	maxComputerBatchSteps = 20
-	maxComputerWaitMs     = 10000
-	maxComputerTextBytes  = 16000
+	maxComputerBatchSteps     = 20
+	maxComputerWaitMs         = 10000
+	maxComputerStillTimeoutMs = 15000
+	maxComputerDelegateWaitMs = 25000
+	maxComputerTextBytes      = 16000
 )
 
 var readonlyComputerActions = map[string]struct{}{
@@ -21,6 +27,8 @@ var readonlyComputerActions = map[string]struct{}{
 	"ui_tree":      {},
 	"cua_tools":    {},
 	"screenshot":   {},
+	"displays":     {},
+	"wait_still":   {},
 	"cursor":       {},
 	"wait":         {},
 }
@@ -35,13 +43,31 @@ var computerInspectActionMap = map[string]string{
 
 var computerCoreFields = []string{
 	"pid", "window_id", "app", "target", "background",
-	"x", "y", "text", "keys", "key", "holdMs",
+	"x", "y", "x2", "y2", "dx", "dy", "w", "h", "radius", "button",
+	"text", "keys", "key", "holdMs",
 	"restoreClipboard", "tool", "wait_ms",
+	"display", "include_strip", "wait_still", "still_quiet_ms", "still_timeout_ms", "capture", "capture_still",
+	"shape", "points", "color", "stroke", "fill", "line_width", "commands",
+	"speed", "yield_on_human",
+	"prompt", "model", "mode", "folder", "instructions", "new_session", "wait_turn_done",
 }
 
 func isReadOnlyComputerAction(action string) bool {
 	_, ok := readonlyComputerActions[action]
 	return ok
+}
+
+func computerHandsForAction(action string) skydive.Hands {
+	switch action {
+	case "move", "click", "right_click", "double_click", "middle_click", "drag", "scroll":
+		return skydive.OnMouse
+	case "type", "key":
+		return skydive.OnKeys
+	case "cua_act", "exec":
+		return skydive.OnMouse | skydive.OnKeys
+	default:
+		return 0
+	}
 }
 
 // ResolveComputerBatchSteps extracts the step list from args["steps"] or args["actions"].
@@ -114,7 +140,7 @@ func mergeComputerArgs(args map[string]any) (map[string]any, error) {
 }
 
 func validateComputerMergedArgs(merged map[string]any) error {
-	for _, coord := range []string{"x", "y"} {
+	for _, coord := range []string{"x", "y", "x2", "y2", "dx", "dy"} {
 		if _, exists := merged[coord]; exists {
 			v := intArg(merged, coord, 0)
 			if v < -32768 || v > 32767 {
@@ -144,14 +170,155 @@ func validateComputerMergedArgs(merged map[string]any) error {
 	}
 	if _, exists := merged["wait_ms"]; exists {
 		w := intArg(merged, "wait_ms", -1)
-		if w < 0 || w > maxComputerWaitMs {
-			return fmt.Errorf("wait_ms must be between 0 and %d", maxComputerWaitMs)
+		// Allow up to maxComputerDelegateWaitMs when action=delegate uses wait_ms; individual wait action enforces maxComputerWaitMs.
+		if w < 0 || w > maxComputerDelegateWaitMs {
+			return fmt.Errorf("wait_ms must be between 0 and %d", maxComputerDelegateWaitMs)
+		}
+	}
+	if _, exists := merged["still_timeout_ms"]; exists {
+		st := intArg(merged, "still_timeout_ms", -1)
+		if st < 0 || st > maxComputerStillTimeoutMs {
+			return fmt.Errorf("still_timeout_ms must be between 0 and %d", maxComputerStillTimeoutMs)
 		}
 	}
 	return nil
 }
 
-func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName map[string]ToolDef) ToolDef {
+func shouldUseSkydiveCapture(merged map[string]any) bool {
+	if androidBridgeURL() != "" {
+		return false
+	}
+	if _, hasPID := merged["pid"]; hasPID {
+		return false
+	}
+	if _, hasWin := merged["window_id"]; hasWin {
+		return false
+	}
+	if boolArg(merged, "wait_still", false) {
+		return true
+	}
+	for _, k := range []string{"include_strip", "display", "still_quiet_ms", "still_timeout_ms"} {
+		if _, ok := merged[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func buildErgonomicInkCommands(merged map[string]any) ([]json.RawMessage, error) {
+	if rawArr, ok := merged["commands"].([]any); ok && len(rawArr) > 0 {
+		if len(rawArr) > 32 {
+			return nil, fmt.Errorf("commands supports at most 32 drawing objects")
+		}
+		out := make([]json.RawMessage, 0, len(rawArr))
+		for i, item := range rawArr {
+			b, err := json.Marshal(item)
+			if err != nil {
+				return nil, fmt.Errorf("commands[%d]: %w", i, err)
+			}
+			out = append(out, b)
+		}
+		return out, nil
+	}
+
+	shape := strings.ToLower(strings.TrimSpace(strArg(merged, "shape")))
+	txt := strings.TrimSpace(strArg(merged, "text"))
+	_, hasX2 := merged["x2"]
+	_, hasY2 := merged["y2"]
+	_, hasW := merged["w"]
+	_, hasH := merged["h"]
+	_, hasPts := merged["points"]
+
+	if shape == "" {
+		switch {
+		case hasPts:
+			shape = "polyline"
+		case txt != "":
+			shape = "platter"
+		case hasW || hasH:
+			shape = "rect"
+		case hasX2 && hasY2:
+			shape = "line"
+		default:
+			shape = "circle"
+		}
+	}
+	if shape == "ink" && hasPts {
+		shape = "polyline"
+	}
+
+	cmdObj := map[string]any{
+		"type": "computer." + strings.TrimPrefix(shape, "computer."),
+	}
+	color := cmp.Or(strings.TrimSpace(strArg(merged, "stroke")), strings.TrimSpace(strArg(merged, "color")), "red")
+	cmdObj["stroke"] = color
+	if fill := strings.TrimSpace(strArg(merged, "fill")); fill != "" {
+		cmdObj["fill"] = fill
+	}
+	if lw := intArg(merged, "line_width", 0); lw > 0 {
+		cmdObj["line_width"] = lw
+	} else {
+		cmdObj["line_width"] = 3
+	}
+	if txt != "" {
+		cmdObj["text"] = txt
+	}
+	if hasPts {
+		cmdObj["points"] = merged["points"]
+	}
+	_, hasX := merged["x"]
+	_, hasY := merged["y"]
+	if hasX && hasY {
+		x := intArg(merged, "x", 0)
+		y := intArg(merged, "y", 0)
+		if (shape == "rect" || shape == "box" || shape == "rectangle") && (hasW || hasH) {
+			w := max(4, intArg(merged, "w", 80))
+			h := max(4, intArg(merged, "h", 40))
+			cmdObj["x1"] = x
+			cmdObj["y1"] = y
+			cmdObj["x2"] = x + w
+			cmdObj["y2"] = y + h
+		} else if hasX2 && hasY2 {
+			cmdObj["x1"] = x
+			cmdObj["y1"] = y
+			cmdObj["x2"] = intArg(merged, "x2", x)
+			cmdObj["y2"] = intArg(merged, "y2", y)
+		} else {
+			cmdObj["x"] = x
+			cmdObj["y"] = y
+		}
+	}
+	if shape == "circle" {
+		r := intArg(merged, "radius", 28)
+		if r <= 0 {
+			r = 28
+		}
+		cmdObj["radius"] = r
+	}
+	b, err := json.Marshal(cmdObj)
+	if err != nil {
+		return nil, err
+	}
+	return []json.RawMessage{b}, nil
+}
+
+func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName map[string]ToolDef, getSkydive func() *skydive.Manager) ToolDef {
+	checkSubsystemGuard := func(action string, merged map[string]any) error {
+		if getSkydive == nil || androidBridgeURL() != "" {
+			return nil
+		}
+		mgr := getSkydive()
+		if mgr == nil {
+			return nil
+		}
+		hands := computerHandsForAction(action)
+		if hands == 0 && action != "ink" && action != "delegate" {
+			return nil
+		}
+		yieldOnHuman := boolArg(merged, "yield_on_human", true)
+		return mgr.CheckDirectGuard(hands, yieldOnHuman && hands != 0)
+	}
+
 	dispatch := func(action string, merged map[string]any, controlPin string, authCtx core.AuthContext) core.ToolResult {
 		withPin := func(m map[string]any) map[string]any {
 			if controlPin != "" {
@@ -165,6 +332,21 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				return core.ErrorResult(fmt.Errorf("computer action %q is unavailable on platform %s", action, cfg.State().Platform))
 			}
 			return t.Handler(payload, authCtx)
+		}
+		requireDesktopSubsystem := func() (*skydive.Manager, error) {
+			if getSkydive == nil {
+				return nil, fmt.Errorf("skydive desktop subsystem is disabled or unavailable")
+			}
+			mgr := getSkydive()
+			if mgr == nil {
+				return nil, fmt.Errorf("skydive desktop subsystem is disabled (enable built-in plugin 'skydive')")
+			}
+			if macDesktopReaderOverride != nil && androidBridgeURL() == "" {
+				if err := RequireMacDesktop(); err != nil {
+					return nil, err
+				}
+			}
+			return mgr, nil
 		}
 
 		if mode, ok := computerInspectActionMap[action]; ok {
@@ -181,7 +363,288 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			return callLegacy("desktop_inspect", payload)
 		}
 
+		if err := checkSubsystemGuard(action, merged); err != nil {
+			return core.ErrorResult(err)
+		}
+
 		switch action {
+		case "displays":
+			mgr, err := requireDesktopSubsystem()
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			topo := mgr.SubsystemTopology(ctx)
+			return core.JSONResult(map[string]any{
+				"ok":        true,
+				"action":    "displays",
+				"subsystem": "skydive",
+				"topology":  topo,
+			})
+
+		case "wait_still":
+			mgr, err := requireDesktopSubsystem()
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			wantCapture := boolArg(merged, "capture", false)
+			if wantCapture && !cfg.State().AllowScreenshot {
+				return core.ErrorResult(fmt.Errorf("screenshots are disabled (ALLOW_SCREENSHOT=0)"))
+			}
+			var stripPtr *bool
+			if _, hasStrip := merged["include_strip"]; hasStrip {
+				v := boolArg(merged, "include_strip", false)
+				stripPtr = &v
+			}
+			disp := uint32(max(0, intArg(merged, "display", 0)))
+			quietMs := intArg(merged, "still_quiet_ms", 160)
+			timeoutMs := intArg(merged, "still_timeout_ms", 1800)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(max(timeoutMs, 500)+2000)*time.Millisecond)
+			defer cancel()
+			frame, err := mgr.CaptureStillFrame(ctx, skydive.CaptureFrameOptions{
+				DisplayID:    disp,
+				IncludeStrip: stripPtr,
+				WaitStill:    true,
+				Quiet:        time.Duration(max(quietMs, 20)) * time.Millisecond,
+				Timeout:      time.Duration(max(timeoutMs, 100)) * time.Millisecond,
+			})
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			if wantCapture {
+				metaBytes, _ := json.Marshal(frame)
+				return core.ImageResult(frame.MimeType, frame.ImageBase64, string(metaBytes))
+			}
+			return core.JSONResult(map[string]any{
+				"ok":            true,
+				"action":        "wait_still",
+				"display":       frame.Display,
+				"frameWidth":    frame.FrameWidth,
+				"frameHeight":   frame.FrameHeight,
+				"contentWidth":  frame.ContentWidth,
+				"stripWidth":    frame.StripWidth,
+				"waitedStillMs": frame.WaitedStillMs,
+			})
+
+		case "screenshot":
+			if shouldUseSkydiveCapture(merged) {
+				if mgr, err := requireDesktopSubsystem(); err == nil {
+					if !cfg.State().AllowScreenshot {
+						return core.ErrorResult(fmt.Errorf("screenshots are disabled (ALLOW_SCREENSHOT=0)"))
+					}
+					var stripPtr *bool
+					if _, hasStrip := merged["include_strip"]; hasStrip {
+						v := boolArg(merged, "include_strip", false)
+						stripPtr = &v
+					}
+					disp := uint32(max(0, intArg(merged, "display", 0)))
+					waitStill := boolArg(merged, "wait_still", true)
+					quietMs := intArg(merged, "still_quiet_ms", 160)
+					timeoutMs := intArg(merged, "still_timeout_ms", 1800)
+					ctx, cancel := context.WithTimeout(context.Background(), time.Duration(max(timeoutMs, 500)+2000)*time.Millisecond)
+					defer cancel()
+					frame, cerr := mgr.CaptureStillFrame(ctx, skydive.CaptureFrameOptions{
+						DisplayID:    disp,
+						IncludeStrip: stripPtr,
+						WaitStill:    waitStill,
+						Quiet:        time.Duration(max(quietMs, 20)) * time.Millisecond,
+						Timeout:      time.Duration(max(timeoutMs, 100)) * time.Millisecond,
+					})
+					if cerr != nil {
+						return core.ErrorResult(cerr)
+					}
+					metaBytes, _ := json.Marshal(frame)
+					return core.ImageResult(frame.MimeType, frame.ImageBase64, string(metaBytes))
+				}
+			}
+			payload := make(map[string]any, len(merged))
+			for k, v := range merged {
+				payload[k] = v
+			}
+			return callLegacy("take_screenshot", payload)
+
+		case "ink":
+			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+				return core.ErrorResult(err)
+			}
+			if !cfg.State().AllowGui {
+				return core.ErrorResult(fmt.Errorf("GUI automation is disabled (ALLOW_GUI=0)"))
+			}
+			mgr, err := requireDesktopSubsystem()
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			rawCmds, err := buildErgonomicInkCommands(merged)
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			disp := uint32(max(0, intArg(merged, "display", 0)))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			res, err := mgr.DrawInk(ctx, rawCmds, disp)
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			return core.JSONResult(res)
+
+		case "clear_ink":
+			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+				return core.ErrorResult(err)
+			}
+			mgr, err := requireDesktopSubsystem()
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			snap := mgr.ClearInk()
+			return core.JSONResult(map[string]any{
+				"ok":            true,
+				"action":        "clear_ink",
+				"showsDrawings": snap.ShowsDrawings,
+			})
+
+		case "drag", "scroll", "exec":
+			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+				return core.ErrorResult(err)
+			}
+			st := cfg.State()
+			if !st.AllowGui {
+				return core.ErrorResult(fmt.Errorf("GUI automation is disabled (ALLOW_GUI=0)"))
+			}
+			captureStill := boolArg(merged, "capture_still", false)
+			if captureStill && !st.AllowScreenshot {
+				return core.ErrorResult(fmt.Errorf("screenshots are disabled (ALLOW_SCREENSHOT=0)"))
+			}
+			mgr, err := requireDesktopSubsystem()
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			var rawCmds []json.RawMessage
+			switch action {
+			case "drag":
+				_, hasX := merged["x"]
+				_, hasY := merged["y"]
+				_, hasX2 := merged["x2"]
+				_, hasY2 := merged["y2"]
+				if !hasX || !hasY || !hasX2 || !hasY2 {
+					return core.ErrorResult(fmt.Errorf("x, y, x2, and y2 are required for action=drag"))
+				}
+				btn := cmp.Or(strings.TrimSpace(strArg(merged, "button")), "left")
+				c1, _ := json.Marshal(map[string]any{"type": "computer.move", "x": intArg(merged, "x", 0), "y": intArg(merged, "y", 0)})
+				c2, _ := json.Marshal(map[string]any{"type": "computer.drag", "x": intArg(merged, "x2", 0), "y": intArg(merged, "y2", 0), "button": btn})
+				rawCmds = []json.RawMessage{c1, c2}
+			case "scroll":
+				dx := intArg(merged, "dx", 0)
+				dy := intArg(merged, "dy", 0)
+				if dx == 0 && dy == 0 {
+					return core.ErrorResult(fmt.Errorf("dx or dy (non-zero) is required for action=scroll"))
+				}
+				cmdMap := map[string]any{"type": "computer.scroll", "dx": dx, "dy": dy}
+				if _, hasX := merged["x"]; hasX {
+					cmdMap["x"] = intArg(merged, "x", 0)
+				}
+				if _, hasY := merged["y"]; hasY {
+					cmdMap["y"] = intArg(merged, "y", 0)
+				}
+				c1, _ := json.Marshal(cmdMap)
+				rawCmds = []json.RawMessage{c1}
+			case "exec":
+				rawArr, ok := merged["commands"].([]any)
+				if !ok || len(rawArr) == 0 || len(rawArr) > 32 {
+					return core.ErrorResult(fmt.Errorf("commands must be an array of 1-32 Skydive computer.* command objects"))
+				}
+				rawCmds = make([]json.RawMessage, 0, len(rawArr))
+				for i, item := range rawArr {
+					b, merr := json.Marshal(item)
+					if merr != nil {
+						return core.ErrorResult(fmt.Errorf("commands[%d]: %w", i, merr))
+					}
+					rawCmds = append(rawCmds, b)
+				}
+			}
+			speed, serr := parseSkydiveSpeed(strArg(merged, "speed"))
+			if serr != nil {
+				return core.ErrorResult(serr)
+			}
+			disp := uint32(max(0, intArg(merged, "display", 0)))
+			yieldOnHuman := boolArg(merged, "yield_on_human", true)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			res, err := mgr.ExecCommandsWithYield(ctx, rawCmds, speed, disp, captureStill, yieldOnHuman)
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			if captureStill && res.StillBase64 != "" {
+				imgB64 := res.StillBase64
+				mime := res.MimeType
+				res.StillBase64 = ""
+				metaBytes, _ := json.Marshal(res)
+				return core.ImageResult(mime, imgB64, string(metaBytes))
+			}
+			return core.JSONResult(res)
+
+		case "delegate":
+			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+				return core.ErrorResult(err)
+			}
+			st := cfg.State()
+			if !st.AllowGui {
+				return core.ErrorResult(fmt.Errorf("GUI automation is disabled (ALLOW_GUI=0)"))
+			}
+			if !st.AllowScreenshot {
+				return core.ErrorResult(fmt.Errorf("screenshots are disabled (ALLOW_SCREENSHOT=0)"))
+			}
+			mgr, err := requireDesktopSubsystem()
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			prompt := cmp.Or(strings.TrimSpace(strArg(merged, "prompt")), strings.TrimSpace(strArg(merged, "text")))
+			if prompt == "" {
+				return core.ErrorResult(fmt.Errorf("prompt is required for action=delegate (optional local VLM sub-loop)"))
+			}
+			speed, serr := parseSkydiveSpeed(strArg(merged, "speed"))
+			if serr != nil {
+				return core.ErrorResult(serr)
+			}
+			var folder string
+			if rawFolder := strings.TrimSpace(strArg(merged, "folder")); rawFolder != "" {
+				resolved, rerr := cfg.ResolveAllowedPath(rawFolder, true, "read")
+				if rerr != nil {
+					return core.ErrorResult(rerr)
+				}
+				folder = resolved
+			}
+			var dispPtr *uint32
+			if _, hasDisp := merged["display"]; hasDisp {
+				d := max(0, intArg(merged, "display", 0))
+				u := uint32(d)
+				dispPtr = &u
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			snap, err := mgr.Start(ctx, skydive.StartRequest{
+				Prompt:       prompt,
+				Model:        strArg(merged, "model"),
+				Mode:         strArg(merged, "mode"),
+				Speed:        speed,
+				Display:      dispPtr,
+				Instructions: strArg(merged, "instructions"),
+				Folder:       folder,
+				NewSession:   boolArg(merged, "new_session", false),
+			})
+			if err != nil {
+				return core.ErrorResult(fmt.Errorf("local VLM sub-loop unavailable (%w); drive computer directly via action=screenshot (wait_still=true, include_strip=true) + click/drag/type/key/ink/exec", err))
+			}
+			if waitMs := intArg(merged, "wait_ms", 0); waitMs > 0 {
+				if waitMs > maxComputerDelegateWaitMs {
+					waitMs = maxComputerDelegateWaitMs
+				}
+				wctx, wcancel := context.WithTimeout(context.Background(), time.Duration(waitMs)*time.Millisecond)
+				snap = mgr.Wait(wctx, snap.Seq, boolArg(merged, "wait_turn_done", true))
+				wcancel()
+			}
+			return core.JSONResult(map[string]any{"ok": true, "action": "delegate", "skydive": snap})
+
 		case "cua_act":
 			payload := make(map[string]any, len(merged)+2)
 			for k, v := range merged {
@@ -198,13 +661,6 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				}
 			}
 			return callLegacy("desktop_act", withPin(payload))
-
-		case "screenshot":
-			payload := make(map[string]any, len(merged))
-			for k, v := range merged {
-				payload[k] = v
-			}
-			return callLegacy("take_screenshot", payload)
 
 		case "cursor":
 			if macDesktopReaderOverride != nil && androidBridgeURL() == "" {
@@ -328,7 +784,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 
 	return ToolDef{
 		Name:        "computer",
-		Description: "Unified desktop/mobile inspect, screenshot, open, keyboard/mouse, CUA, and batch tool.",
+		Description: "Unified desktop/mobile computer-use tool powered by the Skydive subsystem: zero-config multi-display topology & thumbnail strip (displays / screenshot with include_strip), visual stillness waiting (wait_still), transparent screen ink annotations (ink / clear_ink), human-takeover yield & circuit-breaker safety (yield_on_human), keyboard/mouse/drag/scroll/exec/CUA/batch actions, and optional local VLM sub-loop delegation (delegate).",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -337,9 +793,10 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					"type": "string",
 					"enum": []string{
 						"windows", "list_apps", "window_state", "ui_tree", "cua_tools", "cua_act",
-						"screenshot", "cursor", "open",
+						"displays", "screenshot", "wait_still", "cursor", "open",
 						"click", "right_click", "double_click", "middle_click",
-						"move", "type", "key", "wait", "batch",
+						"move", "drag", "scroll", "type", "key",
+						"ink", "clear_ink", "exec", "delegate", "wait", "batch",
 					},
 				},
 				"pid":              map[string]any{"type": "integer", "minimum": 1},
@@ -349,6 +806,14 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"background":       map[string]any{"type": "boolean"},
 				"x":                map[string]any{"type": "integer"},
 				"y":                map[string]any{"type": "integer"},
+				"x2":               map[string]any{"type": "integer"},
+				"y2":               map[string]any{"type": "integer"},
+				"dx":               map[string]any{"type": "integer"},
+				"dy":               map[string]any{"type": "integer"},
+				"w":                map[string]any{"type": "integer"},
+				"h":                map[string]any{"type": "integer"},
+				"radius":           map[string]any{"type": "integer"},
+				"button":           map[string]any{"type": "string"},
 				"text":             map[string]any{"type": "string"},
 				"keys":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"key":              map[string]any{"type": "string"},
@@ -356,6 +821,28 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"restoreClipboard": map[string]any{"type": "boolean"},
 				"tool":             map[string]any{"type": "string"},
 				"wait_ms":          map[string]any{"type": "integer"},
+				"display":          map[string]any{"type": "integer", "minimum": 0, "description": "Target display ID (0 = auto multi-display with right-edge thumbnail strip)."},
+				"include_strip":    map[string]any{"type": "boolean", "description": "Include Skydive's 128px right-edge multi-display thumbnail strip in screenshot/wait_still."},
+				"wait_still":       map[string]any{"type": "boolean", "description": "Wait for desktop frame stillness (ignoring cursor blink & spinners) before returning screenshot."},
+				"still_quiet_ms":   map[string]any{"type": "integer", "minimum": 20, "maximum": 5000},
+				"still_timeout_ms": map[string]any{"type": "integer", "minimum": 100, "maximum": maxComputerStillTimeoutMs},
+				"capture":          map[string]any{"type": "boolean", "description": "Return settled screenshot image when action=wait_still."},
+				"capture_still":    map[string]any{"type": "boolean", "description": "Capture settled Skydive frame immediately after drag/scroll/exec."},
+				"shape":            map[string]any{"type": "string", "enum": []string{"circle", "rect", "line", "polyline", "label", "platter"}, "description": "Annotation shape for action=ink."},
+				"points":           map[string]any{"type": "array", "description": "Array of [x,y] points for action=ink (polyline)."},
+				"color":            map[string]any{"type": "string", "description": "Ink stroke color (e.g. red, #22c55e) for action=ink."},
+				"fill":             map[string]any{"type": "string"},
+				"line_width":       map[string]any{"type": "integer", "minimum": 1, "maximum": 32},
+				"speed":            map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
+				"yield_on_human":   map[string]any{"type": "boolean", "description": "Yield immediately if physical human mouse/keyboard activity is detected (default true)."},
+				"commands":         map[string]any{"type": "array", "minItems": 1, "maxItems": 32, "items": map[string]any{"type": "object"}},
+				"prompt":           map[string]any{"type": "string", "description": "Task prompt for optional local VLM sub-loop (action=delegate)."},
+				"model":            map[string]any{"type": "string"},
+				"mode":             map[string]any{"type": "string", "enum": []string{"auto", "direct", "webrtc"}},
+				"folder":           map[string]any{"type": "string"},
+				"instructions":     map[string]any{"type": "string"},
+				"new_session":      map[string]any{"type": "boolean"},
+				"wait_turn_done":   map[string]any{"type": "boolean"},
 				"arguments":        map[string]any{"type": "object"},
 				"steps": map[string]any{
 					"type":     "array",
@@ -398,6 +885,12 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					return core.ErrorResult(fmt.Errorf("batch supports at most %d steps (got %d)", maxComputerBatchSteps, len(rawSteps)))
 				}
 				stopOnError := boolArg(args, "stopOnError", true)
+				topYieldSet := false
+				topYieldVal := true
+				if _, ok := args["yield_on_human"]; ok {
+					topYieldSet = true
+					topYieldVal = boolArg(args, "yield_on_human", true)
+				}
 				// Pre-validate every step before executing any action.
 				parsedSteps := make([]struct {
 					action string
@@ -427,6 +920,11 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					merged, err := mergeComputerArgs(stepMap)
 					if err != nil {
 						return core.ErrorResult(fmt.Errorf("steps[%d]: %w", i, err))
+					}
+					if topYieldSet {
+						if _, hasStepYield := merged["yield_on_human"]; !hasStepYield {
+							merged["yield_on_human"] = topYieldVal
+						}
 					}
 					if err := validateComputerMergedArgs(merged); err != nil {
 						return core.ErrorResult(fmt.Errorf("steps[%d]: %w", i, err))

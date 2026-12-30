@@ -487,7 +487,7 @@ func probeEnginesFresh() []EngineStatus {
 	selfExe, _ := os.Executable()
 	out = append(out, EngineStatus{
 		Engine:         "skydive",
-		Label:          "Skydive Desktop",
+		Label:          "Skydive VLM Sub-loop (Optional)",
 		Available:      true,
 		Installed:      true,
 		CLIInstalled:   true,
@@ -497,7 +497,7 @@ func probeEnginesFresh() []EngineStatus {
 		QueueSupported: false,
 		Executable:     selfExe,
 		Transport:      "skydive_gui",
-		Detail:         "Built-in Skydive visual desktop engine (/v1 + /realtime/sd)",
+		Detail:         "Optional local VLM desktop sub-loop (use MCP tool `computer` for zero-config direct desktop vision, stillness, ink & human-yield control)",
 		ActivationMode: "builtin",
 		Quota: EngineQuota{
 			Status:    "unavailable",

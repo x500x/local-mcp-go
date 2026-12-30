@@ -123,8 +123,8 @@ curl -fsSL https://raw.githubusercontent.com/x500x/local-mcp-go/main/scripts/ins
 | **安全与边界** | **目录** | 增删已授权根目录白名单（支持多根目录，所有文件与命令操作严格限制在白名单内） |
 | **安全与边界** | **权限** | 细粒度开关文件写入、Shell 执行、桌面/手机自动化、截屏与多智能体编排等能力，或一键切换只读模式 |
 | **安全与边界** | **脱敏** | 开关文本/图片敏感信息自动脱敏规则，避免凭据、密钥或隐私内容意外发送给云端模型 |
-| **安全与边界** | **Skydive 桌面智控** | 源自 [yetone/magpie](https://github.com/yetone/magpie) 的开源视觉桌面操控引擎：自动识别本机 Magpie（127.0.0.1:3425）或任意 OpenAI 兼容视觉模型（/v1 静止帧驱动 + /realtime/sd WebRTC），支持多屏缩略条、屏幕墨迹标注、键鼠自动礼让与 30 天任务记忆 |
 | **安全与边界** | **安全** | 轮换 `SECRET_KEY`、设置 `CONTROL_PIN`、开关隐藏任务窗口与敏感路径保护（`SENSITIVE_PATH_GUARD`） |
+| **扩展与监控** | **桌面子系统 (Skydive)** | 赋能 `computer` 工具的底层桌面感知与安全交互子系统（源自 [yetone/magpie](https://github.com/yetone/magpie)）：零配置提供多屏缩略条、静止帧等待、透明屏幕墨迹与键鼠接管礼让，面板专用于硬件权限自检、本地声纹锁校准、紧急熔断与可选本地 VLM 子回路运维 |
 | **扩展与监控** | **外部 MCP** | 自动扫描本机 Claude / Cursor / VS Code / CC-Switch 等配置中的上游 MCP 服务，批量启停并聚合到统一 `/mcp` 入口 |
 | **扩展与监控** | **技能** | 查看并按需启用跨生态本地 `SKILL.md` 技能 |
 | **扩展与监控** | **日志** | 实时查看 MCP 工具调用记录与运行审计日志 |

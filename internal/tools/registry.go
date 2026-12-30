@@ -140,12 +140,16 @@ func NewRegistry(
 	all = append(all, buildWindowsGuiTools(cfg, auth)...)
 	all = append(all, buildDesktopCuaTools(cfg, auth)...)
 	all = append(all, buildAgentTools(cfg, auth, hub)...)
-	all = append(all, buildSkydiveTool(cfg, auth, func() *skydive.Manager {
+	getActiveSkydive := func() *skydive.Manager {
 		if reg == nil {
 			return nil
 		}
+		if reg.pluginRT != nil && !reg.pluginRT.Active("skydive") {
+			return nil
+		}
 		return reg.skydive
-	}))
+	}
+	all = append(all, buildSkydiveTool(cfg, auth, getActiveSkydive))
 	all = append(all, buildPluginsTool(cfg, auth,
 		func() *pluginrt.Controller {
 			if reg == nil {
@@ -165,7 +169,7 @@ func NewRegistry(
 	for _, t := range all {
 		byName[t.Name] = t
 	}
-	computerTool := buildComputerTool(cfg, auth, byName)
+	computerTool := buildComputerTool(cfg, auth, byName, getActiveSkydive)
 	byName[computerTool.Name] = computerTool
 	all = append(all, computerTool)
 

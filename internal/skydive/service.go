@@ -94,6 +94,10 @@ type Snapshot struct {
 	ActiveMode      string              `json:"activeMode,omitempty"`
 	ActiveGateway   string              `json:"activeGateway,omitempty"`
 	ShowsDrawings   bool                `json:"showsDrawings"`
+	CircuitBreaker  bool                `json:"circuitBreaker"`
+	CircuitReason   string              `json:"circuitReason,omitempty"`
+	HumanYielding   bool                `json:"humanYielding"`
+	TapActive       bool                `json:"tapActive"`
 	ReviewMs        float64             `json:"reviewMs,omitempty"`
 	MemoryKept      bool                `json:"memoryKept"`
 	HideWindows     bool                `json:"hideWindows"`
@@ -161,6 +165,18 @@ type Manager struct {
 	waiters          map[chan struct{}]struct{}
 
 	pendingDirect *directLink
+
+	directMu       sync.Mutex
+	circuitBreaker bool
+	circuitReason  string
+	circuitAt      time.Time
+	directInkShown bool
+	tapActive      bool
+	tapIdleTimer   *time.Timer
+	directTaken    [2]hand
+	directPressed  bool
+	directKeyed    time.Time
+	directLastEsc  time.Time
 }
 
 // NewManager creates a Skydive Manager storing 30-day task memory under artifactDir/skydive-memory.
@@ -236,9 +252,16 @@ func (m *Manager) EffectiveHideWindows(globalFallback bool) bool {
 
 // Close stops any active Skydive session and releases held keys/buttons/hooks.
 func (m *Manager) Close() {
+	m.StopHumanTap()
 	m.mu.Lock()
 	eng := m.eng
+	host := m.host
+	m.directInkShown = false
 	m.mu.Unlock()
+	if host != nil {
+		host.ClearDrawings()
+		host.LetGo()
+	}
 	if eng != nil {
 		eng.Do(Order{Do: "end", Reason: "shutdown"})
 	}
@@ -248,7 +271,10 @@ func (m *Manager) ensureEngineLocked() *Engine {
 	if m.eng != nil {
 		return m.eng
 	}
-	eng := &Engine{AudioGuard: m.audioGuard}
+	eng := &Engine{
+		AudioGuard:  m.audioGuard,
+		OnUserInput: m.onDirectUserInput,
+	}
 	host := NewHost(eng)
 	eng.Host = host
 	eng.Tell = m.onEngineNote
@@ -598,6 +624,9 @@ func (m *Manager) handleSessionOffer(offerBody string) {
 
 // Start launches a new Skydive session (or sends prompt to an active compatible session unless NewSession is true).
 func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error) {
+	if err := m.CheckDirectGuard(0, false); err != nil {
+		return m.Status(ctx), err
+	}
 	cfg := m.currentSettings()
 	baseURL := cmp.Or(strings.TrimSpace(req.BaseURL), strings.TrimSpace(cfg.BaseURL), DefaultMagpieGateway)
 	apiKey := cmp.Or(strings.TrimSpace(req.APIKey), cfg.APIKey)
@@ -733,6 +762,15 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 func (m *Manager) Order(ctx context.Context, o Order) Snapshot {
 	m.mu.Lock()
 	eng := m.ensureEngineLocked()
+	if o.Do == "clear" {
+		m.directInkShown = false
+		if m.host != nil {
+			m.host.ClearDrawings()
+		}
+	}
+	if o.Do == "letgo" && m.host != nil {
+		m.host.LetGo()
+	}
 	if o.Do == "text" && strings.TrimSpace(o.Text) != "" {
 		m.prompt = strings.TrimSpace(o.Text)
 		if m.currentSettings().Remember {
@@ -823,7 +861,11 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 		ActiveModel:     m.activeModel,
 		ActiveMode:      m.activeMode,
 		ActiveGateway:   m.activeGW,
-		ShowsDrawings:   m.shows,
+		ShowsDrawings:   m.shows || m.directInkShown,
+		CircuitBreaker:  m.circuitBreaker,
+		CircuitReason:   m.circuitReason,
+		HumanYielding:   m.state == Yielding || m.directHumanYieldingLocked(onBoth, time.Now()),
+		TapActive:       m.tapActive,
 		ReviewMs:        m.reviewMs,
 		MemoryKept:      m.book.Kept(),
 		HideWindows:     hideWin,
@@ -978,12 +1020,28 @@ type ExecResult struct {
 // ExecCommands runs one or more Skydive protocol commands (e.g. computer.click, computer.move, computer.drag,
 // computer.type, computer.hotkey, computer.ink) directly on the host desktop and optionally captures a settled still.
 func (m *Manager) ExecCommands(ctx context.Context, rawCommands []json.RawMessage, speed Speed, displayID uint32, captureStill bool) (ExecResult, error) {
+	return m.ExecCommandsWithYield(ctx, rawCommands, speed, displayID, captureStill, true)
+}
+
+// ExecCommandsWithYield runs Skydive protocol commands directly on the host desktop with optional human-takeover yield enforcement.
+func (m *Manager) ExecCommandsWithYield(ctx context.Context, rawCommands []json.RawMessage, speed Speed, displayID uint32, captureStill bool, yieldOnHuman bool) (ExecResult, error) {
 	if len(rawCommands) == 0 {
 		return ExecResult{}, errors.New("commands array must not be empty")
 	}
+	if err := m.CheckDirectGuard(0, false); err != nil {
+		return ExecResult{}, err
+	}
+	if yieldOnHuman {
+		m.EnsureHumanTap()
+	}
+
+	m.directMu.Lock()
+	defer m.directMu.Unlock()
+
 	m.mu.Lock()
 	_ = m.ensureEngineLocked()
 	host := m.host
+	sessionLive := m.state != "" && m.state != Idle && m.state != Ended
 	m.mu.Unlock()
 
 	ds := host.Displays()
@@ -998,15 +1056,24 @@ func (m *Manager) ExecCommands(ctx context.Context, rawCommands []json.RawMessag
 		speed = Balanced
 	}
 	curShot := sh
-	if err := host.StartScreen(curShot.Display, curShot.frame, curShot.thumbs(curShot.frame), 15, 0, nil); err != nil {
-		return ExecResult{}, err
+	if !sessionLive {
+		if err := host.StartScreen(curShot.Display, curShot.frame, curShot.thumbs(curShot.frame), 15, 0, nil); err != nil {
+			return ExecResult{}, err
+		}
+		defer host.StopScreen()
 	}
-	defer host.StopScreen()
 
 	ex := &Executor{
 		Desk:  host,
 		Frame: func(_ time.Time) Frame { return curShot.frame },
 		Speed: func() Speed { return speed },
+		Allowed: func(u Update) error {
+			need := needs(u.Command)
+			if err := m.CheckDirectGuard(need, yieldOnHuman && need != 0); err != nil {
+				return err
+			}
+			return nil
+		},
 		Thumb: func(_ time.Time, x, y float64) (uint32, bool) {
 			if !curShot.frame.InStrip(x, y) {
 				return 0, false
@@ -1020,6 +1087,9 @@ func (m *Manager) ExecCommands(ctx context.Context, rawCommands []json.RawMessag
 				return fails("execution_failed", "that display is gone")
 			}
 			curShot = next
+			if sessionLive {
+				return nil
+			}
 			return host.StartScreen(curShot.Display, curShot.frame, curShot.thumbs(curShot.frame), 15, 0, nil)
 		},
 	}
@@ -1028,10 +1098,20 @@ func (m *Manager) ExecCommands(ctx context.Context, rawCommands []json.RawMessag
 	now := time.Now()
 	results := make([]Result, 0, len(rawCommands))
 	allOK := true
+	drewAny := false
+	clearedAll := false
 	for i, raw := range rawCommands {
 		// Normalize shorthand {"type":"click",...} -> {"type":"computer.click",...}
 		norm := normalizeCommandType(raw)
 		cmd, perr := ParseCommand(norm)
+		if perr == nil && IsDrawing(cmd) {
+			if cmd.Kind() == "annotations.clear" || cmd.Kind() == "clear" {
+				clearedAll = true
+				drewAny = false
+			} else {
+				drewAny = true
+			}
+		}
 		id := fmt.Sprintf("cmd_%d", i+1)
 		u := Update{
 			ID:      id,
@@ -1049,6 +1129,16 @@ func (m *Manager) ExecCommands(ctx context.Context, rawCommands []json.RawMessag
 		if err != nil {
 			break
 		}
+	}
+	if clearedAll || drewAny {
+		m.mu.Lock()
+		if clearedAll && !drewAny {
+			m.directInkShown = false
+		} else if drewAny {
+			m.directInkShown = true
+		}
+		m.notifyLocked()
+		m.mu.Unlock()
 	}
 
 	out := ExecResult{
