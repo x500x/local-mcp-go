@@ -2,7 +2,10 @@ package server_test
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -193,4 +196,78 @@ func TestSkydiveMCPGuardsModelsAndUIConfig(t *testing.T) {
 			t.Fatalf("%s %s returned %d: %s", ep.method, ep.path, rec.Code, rec.Body.String())
 		}
 	}
+
+	// Verify /api/ui/skydive/voiceprint/enroll, adjustable threshold, systemAudioGuard, and MCP voice_guard / voice_clear
+	synthEnrollWAV := buildTestVoicedWAV16K(1.8, 130.0)
+	enrollBody, _ := json.Marshal(map[string]any{
+		"mode":         "wav",
+		"wavBase64":    base64.StdEncoding.EncodeToString(synthEnrollWAV),
+		"appendSample": false,
+		"enableLock":   true,
+	})
+	enrollReq := httptest.NewRequest(http.MethodPost, "/api/ui/skydive/voiceprint/enroll", bytes.NewReader(enrollBody))
+	enrollReq.Header.Set("Content-Type", "application/json")
+	enrollReq.AddCookie(cookie)
+	enrollRec := httptest.NewRecorder()
+	h.ServeHTTP(enrollRec, enrollReq)
+	if enrollRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/ui/skydive/voiceprint/enroll failed (%d): %s", enrollRec.Code, enrollRec.Body.String())
+	}
+	if !srv.Config.State().SkydiveVoiceLock || !srv.Skydive.VoiceprintStatus().Enrolled {
+		t.Fatalf("expected SkydiveVoiceLock=true and voiceprint enrolled after enroll")
+	}
+
+	// Update voiceThreshold + systemAudioGuard via MCP tool action=voice_guard
+	vgRes := srv.Registry.CallTool("skydive", map[string]any{
+		"action":             "voice_guard",
+		"voice_lock":         true,
+		"voice_threshold":    0.83,
+		"system_audio_guard": false,
+		"control_pin":        "246810",
+	}, oauthCtrlCtx)
+	if vgRes.IsError {
+		t.Fatalf("skydive action=voice_guard failed: %v", vgRes.Content)
+	}
+	if srv.Config.State().SkydiveVoiceThreshold != 0.83 || srv.Config.State().SkydiveSystemAudioGuard {
+		t.Fatalf("unexpected guard state after voice_guard: thresh=%.2f sysGuard=%v",
+			srv.Config.State().SkydiveVoiceThreshold, srv.Config.State().SkydiveSystemAudioGuard)
+	}
+
+	// Clear voiceprint via /api/ui/skydive/voiceprint/clear
+	clearReq := httptest.NewRequest(http.MethodPost, "/api/ui/skydive/voiceprint/clear", strings.NewReader(`{}`))
+	clearReq.Header.Set("Content-Type", "application/json")
+	clearReq.AddCookie(cookie)
+	clearRec := httptest.NewRecorder()
+	h.ServeHTTP(clearRec, clearReq)
+	if clearRec.Code != http.StatusOK || srv.Skydive.VoiceprintStatus().Enrolled || srv.Config.State().SkydiveVoiceLock {
+		t.Fatalf("expected cleared voiceprint & SkydiveVoiceLock=false, code=%d", clearRec.Code)
+	}
+}
+
+func buildTestVoicedWAV16K(sec float64, f0 float64) []byte {
+	const sr = 16000
+	n := int(sec * sr)
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+n*2))
+	buf.WriteString("WAVEfmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sr))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sr*2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(n*2))
+	for i := 0; i < n; i++ {
+		tm := float64(i) / sr
+		var v float64
+		for h := 1; h <= 14; h++ {
+			v += math.Sin(2*math.Pi*f0*float64(h)*tm) / float64(h)
+		}
+		s := int16(max(-32767.0, min(32767.0, v*9000.0)))
+		_ = binary.Write(&buf, binary.LittleEndian, s)
+	}
+	return buf.Bytes()
 }

@@ -133,6 +133,7 @@ type voiceTranscriber struct {
 	configuredModel string
 	language        string
 	client          *http.Client
+	guard           *AudioGuard
 	onTranscribed   func(text string)
 
 	mu            sync.Mutex
@@ -147,6 +148,7 @@ func newVoiceTranscriber(
 	ctx context.Context,
 	baseURL, apiKey, account, configuredModel, language string,
 	client *http.Client,
+	guard *AudioGuard,
 	onTranscribed func(text string),
 ) *voiceTranscriber {
 	if client == nil {
@@ -160,6 +162,7 @@ func newVoiceTranscriber(
 		configuredModel: strings.TrimSpace(configuredModel),
 		language:        strings.TrimSpace(language),
 		client:          client,
+		guard:           guard,
 		onTranscribed:   onTranscribed,
 		vad:             newUtteranceVAD(),
 		queue:           make(chan []byte, 8),
@@ -211,6 +214,11 @@ func (vt *voiceTranscriber) worker() {
 	for pcm16k := range vt.queue {
 		if vt.ctx.Err() != nil {
 			return
+		}
+		if vt.guard != nil {
+			if allowed, _, _ := vt.guard.VerifyUtterancePCM16K(pcm16k); !allowed {
+				continue
+			}
 		}
 		wav := encodePCM16WAV(pcm16k, vadSampleRate, 1)
 		tctx, cancel := context.WithTimeout(vt.ctx, 20*time.Second)

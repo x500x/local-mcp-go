@@ -293,15 +293,21 @@ func (h *winHost) winMicCaptureLoop(ctx context.Context, done chan struct{}, hwi
 			if nBytes > 0 && nBytes <= len(bufs[nextIdx]) {
 				pcm48k := bytes.Clone(bufs[nextIdx][:nBytes])
 				at := time.Now()
-				rms := pcm16RMS(pcm48k)
 				if h.eng != nil {
+					stills := h.eng.IsStills()
+					pcm16k := downsample48kTo16kS16LE(pcm48k)
+					rms, out16k, rtcFrames := h.eng.AudioGuard.ObserveMicFrame(pcm48k, pcm16k, h.eng.IsReadingTTS(), stills)
 					h.eng.Loud(rms)
-					if h.eng.IsStills() {
-						if pcm16k := downsample48kTo16kS16LE(pcm48k); len(pcm16k) > 0 {
-							h.eng.Sound(pcm16k, at)
+					if stills {
+						if len(out16k) > 0 {
+							h.eng.Sound(out16k, at)
 						}
 					} else if w := ensureOpusEncoder(); w != nil {
-						_, _ = w.Write(pcm48k)
+						for _, fr := range rtcFrames {
+							if len(fr) > 0 {
+								_, _ = w.Write(fr)
+							}
+						}
 					}
 				}
 			}

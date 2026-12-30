@@ -134,6 +134,9 @@ type ConfigState struct {
 	SkydiveSpeed            string
 	SkydiveDisplay          int
 	SkydiveVoice            bool
+	SkydiveVoiceLock        bool
+	SkydiveVoiceThreshold   float64
+	SkydiveSystemAudioGuard bool
 	SkydiveRemember         bool
 	SkydiveHideWindows      bool
 	SkydiveInstructions     string
@@ -583,6 +586,9 @@ var (
 		"SKYDIVE_ACCOUNT":                 {},
 		"SKYDIVE_HIDE_WINDOWS":            {},
 		"SKYDIVE_VOICE":                   {},
+		"SKYDIVE_VOICE_LOCK":              {},
+		"SKYDIVE_VOICE_THRESHOLD":         {},
+		"SKYDIVE_SYSTEM_AUDIO_GUARD":      {},
 		"SKYDIVE_TRANSCRIBE_MODEL":        {},
 		"SKYDIVE_MODEL":                   {},
 		"SKYDIVE_MODE":                    {},
@@ -827,6 +833,24 @@ func parseIntEnv(raw string, fallback int) int {
 	return fallback
 }
 
+func normalizeSkydiveVoiceThreshold(raw string) float64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0.78
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v <= 0 {
+		return 0.78
+	}
+	if v < 0.50 {
+		return 0.50
+	}
+	if v > 0.95 {
+		return 0.95
+	}
+	return float64(int(v*100+0.5)) / 100
+}
+
 // NewRuntimeConfig initializes RuntimeConfig from cwd and environment/.env.
 func NewRuntimeConfig(cwd string) *RuntimeConfig {
 	return NewRuntimeConfigWithOverrides(cwd, nil)
@@ -1060,6 +1084,9 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			SkydiveSpeed:            normalizeSkydiveSpeed(merged["SKYDIVE_SPEED"]),
 			SkydiveDisplay:          max(0, parseIntEnv(merged["SKYDIVE_DISPLAY"], 0)),
 			SkydiveVoice:            ParseEnvFlag(merged["SKYDIVE_VOICE"], false),
+			SkydiveVoiceLock:        ParseEnvFlag(merged["SKYDIVE_VOICE_LOCK"], false),
+			SkydiveVoiceThreshold:   normalizeSkydiveVoiceThreshold(merged["SKYDIVE_VOICE_THRESHOLD"]),
+			SkydiveSystemAudioGuard: ParseEnvFlag(merged["SKYDIVE_SYSTEM_AUDIO_GUARD"], true),
 			SkydiveRemember:         ParseEnvFlag(merged["SKYDIVE_MEMORY"], true),
 			SkydiveHideWindows:      ParseEnvFlag(merged["SKYDIVE_HIDE_WINDOWS"], false),
 			SkydiveInstructions:     strings.TrimSpace(merged["SKYDIVE_INSTRUCTIONS"]),
@@ -1260,6 +1287,9 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	rc.state.SkydiveSpeed = normalizeSkydiveSpeed(pickVal("SKYDIVE_SPEED"))
 	rc.state.SkydiveDisplay = max(0, parseIntEnv(pickVal("SKYDIVE_DISPLAY"), 0))
 	rc.state.SkydiveVoice = ParseEnvFlag(pickVal("SKYDIVE_VOICE"), false)
+	rc.state.SkydiveVoiceLock = ParseEnvFlag(pickVal("SKYDIVE_VOICE_LOCK"), false)
+	rc.state.SkydiveVoiceThreshold = normalizeSkydiveVoiceThreshold(pickVal("SKYDIVE_VOICE_THRESHOLD"))
+	rc.state.SkydiveSystemAudioGuard = ParseEnvFlag(pickVal("SKYDIVE_SYSTEM_AUDIO_GUARD"), true)
 	rc.state.SkydiveRemember = ParseEnvFlag(pickVal("SKYDIVE_MEMORY"), true)
 	rc.state.SkydiveHideWindows = ParseEnvFlag(pickVal("SKYDIVE_HIDE_WINDOWS"), false)
 	rc.state.SkydiveInstructions = strings.TrimSpace(pickVal("SKYDIVE_INSTRUCTIONS"))
@@ -1631,6 +1661,19 @@ func boolEnvStr(b bool) string {
 	return "0"
 }
 
+func skydiveThreshStr(v float64) string {
+	if v <= 0 {
+		return "0.78"
+	}
+	if v < 0.50 {
+		v = 0.50
+	}
+	if v > 0.95 {
+		v = 0.95
+	}
+	return strconv.FormatFloat(v, 'f', 2, 64)
+}
+
 // PersistToEnv writes current mutable runtime configuration back to EnvFilePath
 // while preserving any custom user-defined keys already present in the .env file.
 func (rc *RuntimeConfig) PersistToEnv() error {
@@ -1712,6 +1755,21 @@ func (rc *RuntimeConfig) PersistToEnv() error {
 		existing["SKYDIVE_VOICE"] = "1"
 	} else if _, had := existing["SKYDIVE_VOICE"]; had {
 		existing["SKYDIVE_VOICE"] = "0"
+	}
+	if s.SkydiveVoiceLock {
+		existing["SKYDIVE_VOICE_LOCK"] = "1"
+	} else if _, had := existing["SKYDIVE_VOICE_LOCK"]; had {
+		existing["SKYDIVE_VOICE_LOCK"] = "0"
+	}
+	if vt := skydiveThreshStr(s.SkydiveVoiceThreshold); vt != "0.78" {
+		existing["SKYDIVE_VOICE_THRESHOLD"] = vt
+	} else if _, had := existing["SKYDIVE_VOICE_THRESHOLD"]; had {
+		existing["SKYDIVE_VOICE_THRESHOLD"] = vt
+	}
+	if !s.SkydiveSystemAudioGuard {
+		existing["SKYDIVE_SYSTEM_AUDIO_GUARD"] = "0"
+	} else if _, had := existing["SKYDIVE_SYSTEM_AUDIO_GUARD"]; had {
+		existing["SKYDIVE_SYSTEM_AUDIO_GUARD"] = "1"
 	}
 	if s.SkydiveHideWindows {
 		existing["SKYDIVE_HIDE_WINDOWS"] = "1"

@@ -20,6 +20,16 @@ func (e *Engine) IsStills() bool {
 	return e.stills
 }
 
+// IsReadingTTS reports whether Skydive is currently reading TTS aloud (or inside its post-TTS echo tail).
+func (e *Engine) IsReadingTTS() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.aloud.deaf()
+}
+
 // pcm16RMS computes the normalized root mean square [0, 1] of little-endian 16-bit signed PCM samples.
 func pcm16RMS(pcm []byte) float64 {
 	n := len(pcm) / 2

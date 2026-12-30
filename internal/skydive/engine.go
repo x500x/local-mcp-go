@@ -258,9 +258,10 @@ const (
 
 // Engine runs one session at a time.
 type Engine struct {
-	Host    Host
-	NewLink func(LinkEvents) (Link, error)
-	Tell    func(Note)
+	Host       Host
+	NewLink    func(LinkEvents) (Link, error)
+	Tell       func(Note)
+	AudioGuard *AudioGuard
 
 	now  func() time.Time     // for tests
 	up   func() time.Duration // likewise

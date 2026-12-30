@@ -3,8 +3,10 @@ package tools
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,29 +59,35 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 						"status", "models", "start", "say", "wait",
 						"pause", "resume", "stop", "end",
 						"approve", "reject", "speed", "display", "hide_windows",
-						"voice", "mute",
+						"voice", "mute", "voice_enroll", "voice_clear", "voice_guard",
 						"clear_drawings", "exec", "forget", "diagnostics",
 					},
 				},
-				"prompt":           map[string]any{"type": "string"},
-				"text":             map[string]any{"type": "string"},
-				"model":            map[string]any{"type": "string"},
-				"transcribe_model": map[string]any{"type": "string", "description": "Optional /v1/audio/transcriptions model override for Direct-mode voice conversation."},
-				"base_url":         map[string]any{"type": "string"},
-				"account":          map[string]any{"type": "string"},
-				"mode":             map[string]any{"type": "string", "enum": []string{"auto", "direct", "webrtc"}},
-				"speed":            map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
-				"display":          map[string]any{"type": "integer", "minimum": 0},
-				"voice":            map[string]any{"type": "boolean", "description": "Enable two-way live voice conversation (host microphone + TTS read-aloud with barge-in)."},
-				"muted":            map[string]any{"type": "boolean", "description": "Mute or unmute microphone while voice mode is active."},
-				"instructions":     map[string]any{"type": "string"},
-				"folder":           map[string]any{"type": "string"},
-				"hide_windows":     map[string]any{"type": "boolean", "description": "Dedicated Skydive window-hiding toggle (defaults to SKYDIVE_HIDE_WINDOWS=false / not hidden)."},
-				"new_session":      map[string]any{"type": "boolean"},
-				"wait_ms":          map[string]any{"type": "integer", "minimum": 0, "maximum": maxSkydiveWaitMs},
-				"after_seq":        map[string]any{"type": "integer", "minimum": 0},
-				"wait_turn_done":   map[string]any{"type": "boolean"},
-				"capture_still":    map[string]any{"type": "boolean"},
+				"prompt":             map[string]any{"type": "string"},
+				"text":               map[string]any{"type": "string"},
+				"model":              map[string]any{"type": "string"},
+				"transcribe_model":   map[string]any{"type": "string", "description": "Optional /v1/audio/transcriptions model override for Direct-mode voice conversation."},
+				"base_url":           map[string]any{"type": "string"},
+				"account":            map[string]any{"type": "string"},
+				"mode":               map[string]any{"type": "string", "enum": []string{"auto", "direct", "webrtc"}},
+				"speed":              map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
+				"display":            map[string]any{"type": "integer", "minimum": 0},
+				"voice":              map[string]any{"type": "boolean", "description": "Enable two-way live voice conversation (host microphone + TTS read-aloud with barge-in)."},
+				"muted":              map[string]any{"type": "boolean", "description": "Mute or unmute microphone while voice mode is active."},
+				"voice_lock":         map[string]any{"type": "boolean", "description": "Enable or disable local Speaker Lock (only respond to enrolled voiceprint)."},
+				"voice_threshold":    map[string]any{"type": "number", "minimum": 0.50, "maximum": 0.95, "description": "Voiceprint cosine similarity threshold (0.50-0.95, default 0.78)."},
+				"system_audio_guard": map[string]any{"type": "boolean", "description": "Enable or disable external system playback bleed suppression (default true)."},
+				"enroll_seconds":     map[string]any{"type": "integer", "minimum": 2, "maximum": 10, "description": "Host microphone recording duration in seconds for action=voice_enroll (default 4)."},
+				"append_sample":      map[string]any{"type": "boolean", "description": "Append a calibration sample to the existing voiceprint instead of replacing it."},
+				"wav_base64":         map[string]any{"type": "string", "description": "Optional 16-bit PCM WAV base64 audio for action=voice_enroll."},
+				"instructions":       map[string]any{"type": "string"},
+				"folder":             map[string]any{"type": "string"},
+				"hide_windows":       map[string]any{"type": "boolean", "description": "Dedicated Skydive window-hiding toggle (defaults to SKYDIVE_HIDE_WINDOWS=false / not hidden)."},
+				"new_session":        map[string]any{"type": "boolean"},
+				"wait_ms":            map[string]any{"type": "integer", "minimum": 0, "maximum": maxSkydiveWaitMs},
+				"after_seq":          map[string]any{"type": "integer", "minimum": 0},
+				"wait_turn_done":     map[string]any{"type": "boolean"},
+				"capture_still":      map[string]any{"type": "boolean"},
 				"commands": map[string]any{
 					"type":     "array",
 					"minItems": 1,
@@ -317,6 +325,81 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				snap := mgr.Order(ctx, skydive.Order{Do: "mute", On: on})
 				return core.JSONResult(map[string]any{"ok": true, "muted": on, "skydive": snap})
 
+			case "voice_enroll":
+				appendSample := boolArg(args, "append_sample", false)
+				var vp skydive.VoiceprintStatus
+				var err error
+				if rawB64 := strings.TrimSpace(strArg(args, "wav_base64")); rawB64 != "" {
+					if idx := strings.Index(rawB64, ","); idx >= 0 && strings.HasPrefix(rawB64, "data:") {
+						rawB64 = rawB64[idx+1:]
+					}
+					wavBytes, derr := base64.StdEncoding.DecodeString(rawB64)
+					if derr != nil || len(wavBytes) == 0 {
+						return core.ErrorResult(fmt.Errorf("invalid wav_base64 audio data"))
+					}
+					vp, err = mgr.EnrollVoiceFromWAV(wavBytes, appendSample)
+				} else {
+					sec := intArg(args, "enroll_seconds", 4)
+					if sec < 2 {
+						sec = 4
+					}
+					if sec > 10 {
+						sec = 10
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), time.Duration(sec+4)*time.Second)
+					defer cancel()
+					vp, err = mgr.EnrollVoiceFromHostMic(ctx, time.Duration(sec)*time.Second, appendSample)
+				}
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				enableLock := boolArg(args, "voice_lock", true)
+				cfg.UpdateState(func(cs *core.ConfigState) {
+					if enableLock {
+						cs.SkydiveVoiceLock = true
+					}
+					if rawT, hasT := args["voice_threshold"]; hasT {
+						if tv, ok := parseAnyFloat(rawT); ok {
+							cs.SkydiveVoiceThreshold = skydive.NormalizeVoiceThreshold(tv)
+						}
+					}
+				})
+				_ = cfg.PersistToEnv()
+				sctx, scancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer scancel()
+				return core.JSONResult(map[string]any{"ok": true, "voiceprint": vp, "skydive": mgr.Status(sctx)})
+
+			case "voice_clear":
+				if err := mgr.ClearVoiceprint(); err != nil {
+					return core.ErrorResult(err)
+				}
+				cfg.UpdateState(func(cs *core.ConfigState) {
+					cs.SkydiveVoiceLock = false
+				})
+				_ = cfg.PersistToEnv()
+				sctx, scancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer scancel()
+				return core.JSONResult(map[string]any{"ok": true, "cleared": true, "skydive": mgr.Status(sctx)})
+
+			case "voice_guard":
+				cfg.UpdateState(func(cs *core.ConfigState) {
+					if _, hasVL := args["voice_lock"]; hasVL {
+						cs.SkydiveVoiceLock = boolArg(args, "voice_lock", cs.SkydiveVoiceLock)
+					}
+					if rawT, hasT := args["voice_threshold"]; hasT {
+						if tv, ok := parseAnyFloat(rawT); ok {
+							cs.SkydiveVoiceThreshold = skydive.NormalizeVoiceThreshold(tv)
+						}
+					}
+					if _, hasSG := args["system_audio_guard"]; hasSG {
+						cs.SkydiveSystemAudioGuard = boolArg(args, "system_audio_guard", cs.SkydiveSystemAudioGuard)
+					}
+				})
+				_ = cfg.PersistToEnv()
+				sctx, scancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer scancel()
+				return core.JSONResult(map[string]any{"ok": true, "skydive": mgr.Status(sctx)})
+
 			case "display":
 				d := intArg(args, "display", -1)
 				if d < 0 {
@@ -374,5 +457,26 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				return core.ErrorResult(fmt.Errorf("unsupported skydive action %q", action))
 			}
 		},
+	}
+}
+
+func parseAnyFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case float32:
+		return float64(x), true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		return f, err == nil
+	default:
+		return 0, false
 	}
 }

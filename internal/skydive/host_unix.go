@@ -317,14 +317,16 @@ func (h *unixHost) StartMic() error {
 				return
 			}
 			at := time.Now()
-			rms := pcm16RMS(buf)
 			if h.eng == nil {
 				continue
 			}
+			stills := h.eng.IsStills()
+			pcm16k := downsample48kTo16kS16LE(buf)
+			rms, out16k, rtcFrames := h.eng.AudioGuard.ObserveMicFrame(bytes.Clone(buf), pcm16k, h.eng.IsReadingTTS(), stills)
 			h.eng.Loud(rms)
-			if h.eng.IsStills() {
-				if pcm16k := downsample48kTo16kS16LE(buf); len(pcm16k) > 0 {
-					h.eng.Sound(pcm16k, at)
+			if stills {
+				if len(out16k) > 0 {
+					h.eng.Sound(out16k, at)
 				}
 				continue
 			}
@@ -350,7 +352,11 @@ func (h *unixHost) StartMic() error {
 				}
 			}
 			if opusIn != nil {
-				_, _ = opusIn.Write(buf)
+				for _, fr := range rtcFrames {
+					if len(fr) > 0 {
+						_, _ = opusIn.Write(fr)
+					}
+				}
 			}
 		}
 	}()

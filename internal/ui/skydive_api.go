@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"net/http"
 	"strings"
 	"time"
@@ -62,19 +63,22 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 
 	case r.Method == http.MethodPost && p == "/api/ui/skydive/config":
 		var body struct {
-			BaseURL         *string `json:"baseUrl"`
-			APIKey          *string `json:"apiKey"`
-			ClearAPIKey     bool    `json:"clearApiKey"`
-			Account         *string `json:"account"`
-			Model           *string `json:"model"`
-			TranscribeModel *string `json:"transcribeModel"`
-			Mode            *string `json:"mode"`
-			Speed           *string `json:"speed"`
-			Display         *int    `json:"display"`
-			Voice           *bool   `json:"voice"`
-			Remember        *bool   `json:"remember"`
-			HideWindows     *bool   `json:"hideWindows"`
-			Instructions    *string `json:"instructions"`
+			BaseURL          *string  `json:"baseUrl"`
+			APIKey           *string  `json:"apiKey"`
+			ClearAPIKey      bool     `json:"clearApiKey"`
+			Account          *string  `json:"account"`
+			Model            *string  `json:"model"`
+			TranscribeModel  *string  `json:"transcribeModel"`
+			Mode             *string  `json:"mode"`
+			Speed            *string  `json:"speed"`
+			Display          *int     `json:"display"`
+			Voice            *bool    `json:"voice"`
+			VoiceLock        *bool    `json:"voiceLock"`
+			VoiceThreshold   *float64 `json:"voiceThreshold"`
+			SystemAudioGuard *bool    `json:"systemAudioGuard"`
+			Remember         *bool    `json:"remember"`
+			HideWindows      *bool    `json:"hideWindows"`
+			Instructions     *string  `json:"instructions"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
@@ -115,6 +119,15 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			}
 			if body.Voice != nil {
 				cs.SkydiveVoice = *body.Voice
+			}
+			if body.VoiceLock != nil {
+				cs.SkydiveVoiceLock = *body.VoiceLock
+			}
+			if body.VoiceThreshold != nil {
+				cs.SkydiveVoiceThreshold = skydive.NormalizeVoiceThreshold(*body.VoiceThreshold)
+			}
+			if body.SystemAudioGuard != nil {
+				cs.SkydiveSystemAudioGuard = *body.SystemAudioGuard
 			}
 			if body.Remember != nil {
 				cs.SkydiveRemember = *body.Remember
@@ -238,6 +251,84 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 		defer cancel()
 		snap := u.skydive.Order(ctx, body)
 		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "skydive": snap}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/skydive/voiceprint/enroll":
+		var body struct {
+			Mode         string  `json:"mode"` // "host_mic" (default) or "wav"
+			Seconds      float64 `json:"seconds"`
+			WAVBase64    string  `json:"wavBase64"`
+			AppendSample bool    `json:"appendSample"`
+			EnableLock   *bool   `json:"enableLock"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		var vp skydive.VoiceprintStatus
+		var err error
+		if strings.TrimSpace(body.WAVBase64) != "" || strings.EqualFold(strings.TrimSpace(body.Mode), "wav") {
+			rawB64 := strings.TrimSpace(body.WAVBase64)
+			if idx := strings.Index(rawB64, ","); idx >= 0 && strings.HasPrefix(rawB64, "data:") {
+				rawB64 = rawB64[idx+1:]
+			}
+			wavBytes, derr := base64.StdEncoding.DecodeString(rawB64)
+			if derr != nil || len(wavBytes) == 0 {
+				core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的 WAV Base64 音频数据"}, nil)
+				return true
+			}
+			vp, err = u.skydive.EnrollVoiceFromWAV(wavBytes, body.AppendSample)
+		} else {
+			sec := body.Seconds
+			if sec < 2 {
+				sec = 4
+			}
+			if sec > 10 {
+				sec = 10
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), time.Duration((sec+4)*float64(time.Second)))
+			defer cancel()
+			vp, err = u.skydive.EnrollVoiceFromHostMic(ctx, time.Duration(sec*float64(time.Second)), body.AppendSample)
+		}
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "voiceprint": vp}, nil)
+			return true
+		}
+		enableLock := true
+		if body.EnableLock != nil {
+			enableLock = *body.EnableLock
+		}
+		if enableLock {
+			u.config.UpdateState(func(cs *core.ConfigState) {
+				cs.SkydiveVoiceLock = true
+			})
+			_ = u.config.PersistToEnv()
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"voiceprint": vp,
+			"skydive":    u.skydive.Status(ctx),
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/skydive/voiceprint/clear":
+		if err := u.skydive.ClearVoiceprint(); err != nil {
+			core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		u.config.UpdateState(func(cs *core.ConfigState) {
+			cs.SkydiveVoiceLock = false
+		})
+		_ = u.config.PersistToEnv()
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"cleared": true,
+			"skydive": u.skydive.Status(ctx),
+		}, nil)
 		return true
 
 	case r.Method == http.MethodPost && p == "/api/ui/skydive/forget":

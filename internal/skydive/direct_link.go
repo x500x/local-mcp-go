@@ -38,6 +38,7 @@ type DirectLinkOptions struct {
 	Memory          *memory.Tasks
 	Keeps           func() bool
 	Privacy         *PrivacyHook
+	AudioGuard      *AudioGuard
 	OnStep          func(driver.Step)
 	OnHeard         func(text string)
 	Client          *http.Client
@@ -200,6 +201,7 @@ func (l *directLink) Audio(pcm16k []byte, _ time.Time) {
 			l.opts.TranscribeModel,
 			l.opts.Language,
 			l.opts.Client,
+			l.opts.AudioGuard,
 			l.handleSpokenTranscript,
 		)
 		l.vt = vt

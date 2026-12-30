@@ -186,18 +186,21 @@ LocalMCP Go 完整内置了 [yetone/magpie](https://github.com/yetone/magpie) �
 - **双传输驱动**：
   - **Direct 静止帧回合驱动（默认自动探测）**：直接连接本机运行的 Magpie 网关（`http://127.0.0.1:3425/v1`）或任意 OpenAI 兼容 `/v1/chat/completions` 视觉+工具模型（支持 1000 归一化网格与真实像素坐标自适应，并与内置隐私脱敏引擎联动：截图与提示词出站自动脱敏、模型键入占位符本地自动还原）。
   - **WebRTC 实时流（`/realtime/sd`）**：基于 `pion/webrtc/v4` 支持 `skydive_v1` DataChannel 与 H.264/Opus 实时媒体协商。
-- **实时双向语音对话（像原生 GPT Skydive 一样边说边操作）**：
+- **实时双向语音对话与防误听护栏（像原生 GPT Skydive 一样边说边操作）**：
   - **纯 Go 原生音频链路（`CGO_ENABLED=0`）**：Windows 基于 `winmm.dll`（`waveInOpen` / `waveOutOpen`）低延迟采集宿主机默认麦克风并实时回传播放波形 RMS；支持自适应扬声器回声抑制与**开口即打断朗读（Barge-in）**。
+  - **本地音色声纹锁（`SKYDIVE_VOICE_LOCK` + `SKYDIVE_VOICE_THRESHOLD`）**：纯 Go 本地提取 68 维音量无关声纹特征（`C1..C20` 梅尔倒谱均值/方差/动态差分 + 基频 $F_0$ 谐波统计 + 8 段生理共振峰子带能量比，支持最多 5 段多原型校准）；支持在 `/admin` 通过宿主机麦克风或浏览器录音一键录入本人音色、拖动滑块调节匹配阈值（`50%–95%`，默认 `78%`），在送往 ASR 转写或 WebRTC 推流前本地静默过滤旁人插话与异音色外放。
+  - **系统外放防误听机制（`SKYDIVE_SYSTEM_AUDIO_GUARD`，默认开启）**：纯 Go 通过 Windows Core Audio COM `IAudioMeterInformation` 实时监测默认声卡外放峰值并自适应学习扬声器到麦克风串音增益，自动屏蔽 B 站/网课/会议/音乐外放人声（佩戴耳机时自动收敛为零衰减，不影响轻声说话）。
   - **全模式覆盖**：**WebRTC 模式**（`sd-fast` / `sd-ultrafast`）自动编码 `48kHz Opus` 帧直推 `/realtime/sd`；**Direct 模式**（任意 `/v1/chat/completions` 视觉模型）内置纯 Go VAD 自动断句，自动发现网关 `/v1/models?kind=transcription`（如 Magpie `workbuddy/workbuddy-transcribe`）或回退 Windows 本地离线语音识别，并将模型的 `Say` 回复用中英双语语音实时朗读出来。
 - **4 种调用入口**：
-  1. **MCP 工具 `skydive`**：支持 `status`、`models`、`start`、`say`、`voice`、`mute`、`wait`、`pause`、`resume`、`stop`、`end`、`approve`、`reject`、`exec`（直接执行 `computer.click/move/drag/type/hotkey/scroll/ink` 协议指令）、`clear_drawings`、`forget`、`diagnostics`，严格受 `ALLOW_GUI`、`ALLOW_SCREENSHOT`、OAuth `local.control` 作用域与 `CONTROL_PIN` 保护。
+  1. **MCP 工具 `skydive`**：支持 `status`、`models`、`start`、`say`、`voice`、`mute`、`voice_enroll`、`voice_clear`、`voice_guard`、`wait`、`pause`、`resume`、`stop`、`end`、`approve`、`reject`、`exec`（直接执行 `computer.click/move/drag/type/hotkey/scroll/ink` 协议指令）、`clear_drawings`、`forget`、`diagnostics`，严格受 `ALLOW_GUI`、`ALLOW_SCREENSHOT`、OAuth `local.control` 作用域与 `CONTROL_PIN` 保护。
   2. **多智能体编排引擎**：`agent_dispatch(engine="skydive", prompt="...")` 可将视觉桌面任务作为异步子智能体派发并通过 `agent_result` 流式追踪每步耗时与动作。
-  3. **`/admin` 控制台**：左侧 **「Skydive 桌面智控」** 面板支持一键探测视觉模型、**「一键启动语音对话」免提麦克风连续交流（含实时 MIC 音量条与静音切换）**、发起/暂停/批准任务、独立设置 **`SKYDIVE_HIDE_WINDOWS`（默认关闭 / 不隐藏窗口，与全局 `HIDE_TASK_WINDOWS` 解耦以确保窗口在真实桌面可见供视觉识别与人机同屏观察）**、管理 30 天任务记忆与复制零隐私诊断报告。
+  3. **`/admin` 控制台**：左侧 **「Skydive 桌面智控」** 面板支持一键探测视觉模型、**「一键启动语音对话」免提麦克风连续交流**、**「音色声纹锁与系统外放防误听」在线录音校准与实时匹配度/外放峰值监控**、独立设置 **`SKYDIVE_HIDE_WINDOWS`（默认关闭 / 不隐藏窗口）**、管理 30 天任务记忆与复制零隐私诊断报告。
   4. **命令行直跑**：
      ```powershell
      localmcp skydive --models
+     localmcp skydive --enroll-voice
      localmcp skydive "打开记事本输入 Hello Skydive 并整理窗口"
-     localmcp skydive --voice
+     localmcp skydive --voice --voice-lock --voice-threshold 0.78
      ```
      运行期间随时按 `Ctrl+Shift+.`（macOS 为 `Cmd+Shift+.`）或连按两次 `Esc` 即可硬件级紧急中止并释放所有按键。
 

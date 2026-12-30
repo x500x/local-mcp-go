@@ -1708,6 +1708,61 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
 
         <div class="card">
           <div class="card-h">
+            <div>
+              <h3>音色声纹锁与系统外放防误听 (Speaker Lock &amp; System Audio Guard)</h3>
+              <span class="sub">本地零隐私外传提取 68 维音色声纹特征，配合 Windows WASAPI 系统外放电平实时感知，过滤旁人插话与视频/网课外放串音</span>
+            </div>
+            <div class="btn-group">
+              <span class="tag" id="skydiveVoiceprintTag">未录入音色</span>
+              <span class="tag" id="skydiveSysAudioTag">系统外放监测就绪</span>
+            </div>
+          </div>
+          <div class="card-b">
+            <div style="padding:10px 12px;margin-bottom:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
+              <div style="font-size:13px;margin-bottom:8px">
+                <strong>录入提示：</strong>点击下方录入按钮后，请对着麦克风自然连续说 4 秒话，例如：<span class="mono">“你好 Skydive，请帮我查看当前桌面并整理打开的窗口。”</span>
+              </div>
+              <div class="btn-group">
+                <button type="button" class="btn sm primary" id="skydiveEnrollHostBtn" onclick="enrollSkydiveVoiceHost(false)">宿主机麦克风录入 (4秒)</button>
+                <button type="button" class="btn sm" id="skydiveEnrollBrowserBtn" onclick="enrollSkydiveVoiceBrowser(false)">浏览器麦克风录入 (4秒)</button>
+                <button type="button" class="btn sm" id="skydiveAppendVoiceBtn" style="display:none" onclick="enrollSkydiveVoiceHost(true)">追加样本校准 (+4秒)</button>
+                <button type="button" class="btn sm danger" id="skydiveClearVoiceBtn" style="display:none" onclick="clearSkydiveVoiceprint()">清除声纹</button>
+              </div>
+              <div id="skydiveGuardTelemetryBox" class="sub mono" style="margin-top:8px;font-size:12px">尚未触发音色比对（录入音色后，每次语音断句都会在此实时显示匹配度百分比）</div>
+            </div>
+
+            <div class="row">
+              <div>
+                <div class="row-title">启用本人音色声纹锁 (SKYDIVE_VOICE_LOCK)</div>
+                <div class="row-desc">开启且已录入声纹后，仅当说话人音色相似度达到下方阈值时才送往语音识别与桌面执行，非本人人声直接在本地静默丢弃</div>
+              </div>
+              <input id="skydiveVoiceLockCheck" type="checkbox" onchange="applySkydiveGuardQuick()" style="width:18px;height:18px;cursor:pointer" />
+            </div>
+
+            <div class="row" style="margin-top:6px;flex-wrap:wrap;gap:12px">
+              <div style="flex:1;min-width:240px">
+                <div class="row-title">音色匹配度阈值 (SKYDIVE_VOICE_THRESHOLD)：<span class="mono" id="skydiveVoiceThresholdLabel">78%</span></div>
+                <div class="row-desc">默认 78%（推荐 74%–84%）：调高可严格区分同性别相近音色，调低可提升远场麦克风或嗓音变化时的宽容度</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;min-width:220px">
+                <span class="sub mono" style="font-size:11px">50%</span>
+                <input id="skydiveVoiceThresholdRange" type="range" min="0.50" max="0.95" step="0.01" value="0.78" style="flex:1;cursor:pointer" oninput="updateSkydiveThresholdLabel(this.value)" onchange="applySkydiveGuardQuick()" />
+                <span class="sub mono" style="font-size:11px">95%</span>
+              </div>
+            </div>
+
+            <div class="row" style="margin-top:6px">
+              <div>
+                <div class="row-title">启用系统外放防误听机制 (SKYDIVE_SYSTEM_AUDIO_GUARD)</div>
+                <div class="row-desc">默认开启：实时读取声卡总输出峰值并自适应学习扬声器串音比例，自动屏蔽视频、音乐或在线会议的外放人声（佩戴耳机时自动零衰减）</div>
+              </div>
+              <input id="skydiveSystemAudioGuardCheck" type="checkbox" checked onchange="applySkydiveGuardQuick()" style="width:18px;height:18px;cursor:pointer" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
             <h3>模型网关、传输模式与记忆设置</h3>
             <span class="sub">保存后持久化至 .env 并供 MCP 工具 skydive 与 CLI 共用</span>
           </div>
@@ -6308,6 +6363,60 @@ function renderSkydiveSnapshot(snap, fillInputs) {
     }
   }
 
+  var vp = snap.voiceprint || {};
+  var ag = snap.audioGuard || {};
+  var vpTag = document.getElementById('skydiveVoiceprintTag');
+  var sysTag = document.getElementById('skydiveSysAudioTag');
+  var appendBtn = document.getElementById('skydiveAppendVoiceBtn');
+  var clearBtn = document.getElementById('skydiveClearVoiceBtn');
+  var teleBox = document.getElementById('skydiveGuardTelemetryBox');
+  if (vpTag) {
+    if (vp.enrolled) {
+      var pitchInfo = vp.meanPitchHz ? (' · 基频 ' + Math.round(vp.meanPitchHz) + 'Hz') : '';
+      vpTag.textContent = (ag.voiceLockActive ? '声纹锁已激活' : '已录入声纹 (锁未开)') + ' · ' + (vp.sampleCount || 1) + ' 段样本' + pitchInfo;
+      vpTag.className = ag.voiceLockActive ? 'tag ok' : 'tag warn';
+    } else if (ag.voiceLockEnabled) {
+      vpTag.textContent = '声纹锁已勾选 · 待录入音色';
+      vpTag.className = 'tag warn';
+    } else {
+      vpTag.textContent = '未录入音色';
+      vpTag.className = 'tag';
+    }
+  }
+  if (appendBtn) appendBtn.style.display = vp.enrolled ? '' : 'none';
+  if (clearBtn) clearBtn.style.display = vp.enrolled ? '' : 'none';
+  if (sysTag) {
+    if (!ag.systemAudioGuard) {
+      sysTag.textContent = '系统外放防误听已关闭';
+      sysTag.className = 'tag';
+    } else if (!ag.systemAudioSupported) {
+      sysTag.textContent = '外放防误听 (当前平台仅声纹过滤)';
+      sysTag.className = 'tag';
+    } else if ((ag.systemAudioLevel || 0) >= 0.025) {
+      sysTag.textContent = '检测到系统外放 · 峰值 ' + Math.round((ag.systemAudioLevel || 0) * 100) + '%';
+      sysTag.className = 'tag warn';
+    } else {
+      sysTag.textContent = '系统外放防误听守护中';
+      sysTag.className = 'tag ok';
+    }
+  }
+  if (teleBox) {
+    var tParts = [];
+    if (ag.lastVerifyReason) {
+      tParts.push(ag.lastVerifyReason);
+    } else if (vp.enrolled) {
+      tParts.push('声纹模板就绪（有效语音累计 ' + (vp.totalVoicedSec || 0) + 's）');
+    } else {
+      tParts.push('尚未录入本人声纹模板');
+    }
+    tParts.push('放行 ' + (ag.acceptedUtterances || 0) + ' 次');
+    tParts.push('拦截异音色 ' + (ag.rejectedUtterances || 0) + ' 次');
+    if (ag.systemAudioSupported) {
+      tParts.push('抑制外放串音 ' + (ag.systemAudioSuppressed || 0) + ' 帧');
+    }
+    teleBox.textContent = tParts.join(' · ');
+  }
+
   var errBox = document.getElementById('skydiveErrorBox');
   if (errBox) {
     if (snap.error) {
@@ -6350,6 +6459,16 @@ function renderSkydiveSnapshot(snap, fillInputs) {
     if (ins) ins.value = s.instructions || '';
     var vc = document.getElementById('skydiveVoiceCheck');
     if (vc) vc.checked = !!s.voice;
+    var vlc = document.getElementById('skydiveVoiceLockCheck');
+    if (vlc) vlc.checked = !!s.voiceLock;
+    var vtr = document.getElementById('skydiveVoiceThresholdRange');
+    if (vtr) {
+      var thVal = (typeof s.voiceThreshold === 'number' && s.voiceThreshold >= 0.5) ? s.voiceThreshold : 0.78;
+      vtr.value = thVal.toFixed(2);
+      updateSkydiveThresholdLabel(thVal);
+    }
+    var sag = document.getElementById('skydiveSystemAudioGuardCheck');
+    if (sag) sag.checked = s.systemAudioGuard !== false;
     var rem = document.getElementById('skydiveRememberCheck');
     if (rem) rem.checked = s.remember !== false;
     var hwc = document.getElementById('skydiveHideWindowsCheck');
@@ -6411,6 +6530,9 @@ async function saveSkydiveConfig() {
       speed: document.getElementById('skydiveSpeedSelect')?.value || 'balanced',
       display: parseInt(document.getElementById('skydiveDisplaySelect')?.value || '0', 10) || 0,
       voice: !!document.getElementById('skydiveVoiceCheck')?.checked,
+      voiceLock: !!document.getElementById('skydiveVoiceLockCheck')?.checked,
+      voiceThreshold: parseFloat(document.getElementById('skydiveVoiceThresholdRange')?.value || '0.78') || 0.78,
+      systemAudioGuard: !!document.getElementById('skydiveSystemAudioGuardCheck')?.checked,
       remember: !!document.getElementById('skydiveRememberCheck')?.checked,
       hideWindows: !!document.getElementById('skydiveHideWindowsCheck')?.checked,
       instructions: document.getElementById('skydiveInstructionsInput')?.value || ''
@@ -6505,6 +6627,174 @@ async function forgetSkydiveMemory() {
     toast('已清空 Skydive 30 天任务记忆');
   } catch (e) {
     toast(e.message || '清空记忆失败', true);
+  }
+}
+
+function updateSkydiveThresholdLabel(val) {
+  var num = parseFloat(val);
+  if (isNaN(num)) num = 0.78;
+  var lbl = document.getElementById('skydiveVoiceThresholdLabel');
+  if (lbl) lbl.textContent = Math.round(num * 100) + '%';
+}
+
+async function applySkydiveGuardQuick() {
+  try {
+    var payload = {
+      voiceLock: !!document.getElementById('skydiveVoiceLockCheck')?.checked,
+      voiceThreshold: parseFloat(document.getElementById('skydiveVoiceThresholdRange')?.value || '0.78') || 0.78,
+      systemAudioGuard: !!document.getElementById('skydiveSystemAudioGuardCheck')?.checked
+    };
+    var r = await api('/api/ui/skydive/config', { method: 'POST', body: JSON.stringify(payload) });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true);
+  } catch (e) {
+    toast(e.message || '更新声纹防误听配置失败', true);
+  }
+}
+
+async function enrollSkydiveVoiceHost(appendSample) {
+  var btnId = appendSample ? 'skydiveAppendVoiceBtn' : 'skydiveEnrollHostBtn';
+  var btn = document.getElementById(btnId);
+  var origText = btn ? btn.textContent : '';
+  var left = 4;
+  var timer = null;
+  try {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '正在采集宿主机麦克风 (' + left + 's)...';
+      timer = setInterval(function() {
+        left = Math.max(1, left - 1);
+        btn.textContent = '请继续自然说话 (' + left + 's)...';
+      }, 1000);
+    }
+    var r = await api('/api/ui/skydive/voiceprint/enroll', {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: 'host_mic',
+        seconds: 4,
+        appendSample: !!appendSample,
+        enableLock: true
+      })
+    });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true);
+    toast(appendSample ? '已追加声纹校准样本并更新模型' : '已录入本人音色并自动开启声纹锁');
+  } catch (e) {
+    toast(e.message || '宿主机麦克风录入失败', true);
+  } finally {
+    if (timer) clearInterval(timer);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+}
+
+function encodeFloat32ToPCM16WAVBase64(chunks, sampleRate) {
+  var total = 0;
+  for (var i = 0; i < chunks.length; i++) total += chunks[i].length;
+  var buf = new ArrayBuffer(44 + total * 2);
+  var view = new DataView(buf);
+  function writeStr(off, s) {
+    for (var j = 0; j < s.length; j++) view.setUint8(off + j, s.charCodeAt(j));
+  }
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + total * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, total * 2, true);
+  var offset = 44;
+  for (var k = 0; k < chunks.length; k++) {
+    var ch = chunks[k];
+    for (var m = 0; m < ch.length; m++) {
+      var s = Math.max(-1, Math.min(1, ch[m]));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+      offset += 2;
+    }
+  }
+  var bytes = new Uint8Array(buf);
+  var bin = '';
+  for (var b = 0; b < bytes.length; b += 4096) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(b, Math.min(bytes.length, b + 4096)));
+  }
+  return btoa(bin);
+}
+
+async function enrollSkydiveVoiceBrowser(appendSample) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    toast('当前浏览器环境不支持网页麦克风（需 localhost 或 HTTPS），请使用左侧「宿主机麦克风录入」', true);
+    return;
+  }
+  var btn = document.getElementById('skydiveEnrollBrowserBtn');
+  var origText = btn ? btn.textContent : '';
+  var stream = null;
+  var audioCtx = null;
+  var timer = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    var AC = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AC();
+    var src = audioCtx.createMediaStreamSource(stream);
+    var proc = audioCtx.createScriptProcessor(4096, 1, 1);
+    var chunks = [];
+    proc.onaudioprocess = function(ev) {
+      var inp = ev.inputBuffer.getChannelData(0);
+      chunks.push(new Float32Array(inp));
+    };
+    src.connect(proc);
+    proc.connect(audioCtx.destination);
+
+    var left = 4;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '浏览器录音中 (' + left + 's)...';
+      timer = setInterval(function() {
+        left = Math.max(1, left - 1);
+        btn.textContent = '请继续自然说话 (' + left + 's)...';
+      }, 1000);
+    }
+    await new Promise(function(res) { setTimeout(res, 4100); });
+    proc.disconnect();
+    src.disconnect();
+    var sr = Math.round(audioCtx.sampleRate || 48000);
+    var wavB64 = encodeFloat32ToPCM16WAVBase64(chunks, sr);
+    var r = await api('/api/ui/skydive/voiceprint/enroll', {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: 'wav',
+        wavBase64: wavB64,
+        appendSample: !!appendSample,
+        enableLock: true
+      })
+    });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true);
+    toast('已通过浏览器录音完成音色录入并开启声纹锁');
+  } catch (e) {
+    toast(e.message || '浏览器麦克风录入失败', true);
+  } finally {
+    if (timer) clearInterval(timer);
+    if (stream) stream.getTracks().forEach(function(t) { t.stop(); });
+    if (audioCtx && audioCtx.close) { try { audioCtx.close(); } catch (_) {} }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+}
+
+async function clearSkydiveVoiceprint() {
+  try {
+    var r = await api('/api/ui/skydive/voiceprint/clear', { method: 'POST', body: '{}' });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true);
+    toast('已清除本地音色声纹并关闭声纹锁');
+  } catch (e) {
+    toast(e.message || '清除声纹失败', true);
   }
 }
 

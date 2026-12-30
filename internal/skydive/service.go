@@ -53,52 +53,57 @@ type StepLog struct {
 
 // Settings holds runtime-configurable Skydive preferences.
 type Settings struct {
-	BaseURL         string `json:"baseUrl"`
-	APIKey          string `json:"-"`
-	HasAPIKey       bool   `json:"hasApiKey"`
-	Account         string `json:"account,omitempty"`
-	Model           string `json:"model"`
-	TranscribeModel string `json:"transcribeModel,omitempty"`
-	Mode            string `json:"mode"`  // "auto", "direct", "webrtc"
-	Speed           Speed  `json:"speed"` // "deliberate", "balanced", "fast"
-	Display         uint32 `json:"display"`
-	Voice           bool   `json:"voice"`
-	Remember        bool   `json:"remember"`
-	HideWindows     bool   `json:"hideWindows"`
-	Instructions    string `json:"instructions,omitempty"`
-	Folder          string `json:"folder,omitempty"`
+	BaseURL          string  `json:"baseUrl"`
+	APIKey           string  `json:"-"`
+	HasAPIKey        bool    `json:"hasApiKey"`
+	Account          string  `json:"account,omitempty"`
+	Model            string  `json:"model"`
+	TranscribeModel  string  `json:"transcribeModel,omitempty"`
+	Mode             string  `json:"mode"`  // "auto", "direct", "webrtc"
+	Speed            Speed   `json:"speed"` // "deliberate", "balanced", "fast"
+	Display          uint32  `json:"display"`
+	Voice            bool    `json:"voice"`
+	VoiceLock        bool    `json:"voiceLock"`
+	VoiceThreshold   float64 `json:"voiceThreshold"`
+	SystemAudioGuard bool    `json:"systemAudioGuard"`
+	Remember         bool    `json:"remember"`
+	HideWindows      bool    `json:"hideWindows"`
+	Instructions     string  `json:"instructions,omitempty"`
+	Folder           string  `json:"folder,omitempty"`
 }
 
 // Snapshot represents the full observable state of the Skydive manager.
 type Snapshot struct {
-	Available       bool      `json:"available"`
-	WebRTCSupported bool      `json:"webrtcSupported"`
-	Platform        string    `json:"platform"`
-	Seq             int64     `json:"seq"`
-	SessionID       string    `json:"sessionId,omitempty"`
-	State           string    `json:"state"`
-	Reason          string    `json:"reason,omitempty"`
-	Error           string    `json:"error,omitempty"`
-	Label           string    `json:"label,omitempty"`
-	Prompt          string    `json:"prompt,omitempty"`
-	LastHeard       string    `json:"lastHeard,omitempty"`
-	Voice           bool      `json:"voice"`
-	Muted           bool      `json:"muted"`
-	MicLevel        float64   `json:"micLevel"`
-	ActiveModel     string    `json:"activeModel,omitempty"`
-	ActiveMode      string    `json:"activeMode,omitempty"`
-	ActiveGateway   string    `json:"activeGateway,omitempty"`
-	ShowsDrawings   bool      `json:"showsDrawings"`
-	ReviewMs        float64   `json:"reviewMs,omitempty"`
-	MemoryKept      bool      `json:"memoryKept"`
-	HideWindows     bool      `json:"hideWindows"`
-	MagpieDetected  bool      `json:"magpieDetected"`
-	Settings        Settings  `json:"settings"`
-	Displays        []Display `json:"displays"`
-	Grants          []string  `json:"grants"`
-	Steps           []StepLog `json:"steps,omitempty"`
-	TypedHistory    []string  `json:"typedHistory,omitempty"`
-	UpdatedAt       string    `json:"updatedAt"`
+	Available       bool                `json:"available"`
+	WebRTCSupported bool                `json:"webrtcSupported"`
+	Platform        string              `json:"platform"`
+	Seq             int64               `json:"seq"`
+	SessionID       string              `json:"sessionId,omitempty"`
+	State           string              `json:"state"`
+	Reason          string              `json:"reason,omitempty"`
+	Error           string              `json:"error,omitempty"`
+	Label           string              `json:"label,omitempty"`
+	Prompt          string              `json:"prompt,omitempty"`
+	LastHeard       string              `json:"lastHeard,omitempty"`
+	Voice           bool                `json:"voice"`
+	Muted           bool                `json:"muted"`
+	MicLevel        float64             `json:"micLevel"`
+	Voiceprint      VoiceprintStatus    `json:"voiceprint"`
+	AudioGuard      AudioGuardTelemetry `json:"audioGuard"`
+	ActiveModel     string              `json:"activeModel,omitempty"`
+	ActiveMode      string              `json:"activeMode,omitempty"`
+	ActiveGateway   string              `json:"activeGateway,omitempty"`
+	ShowsDrawings   bool                `json:"showsDrawings"`
+	ReviewMs        float64             `json:"reviewMs,omitempty"`
+	MemoryKept      bool                `json:"memoryKept"`
+	HideWindows     bool                `json:"hideWindows"`
+	MagpieDetected  bool                `json:"magpieDetected"`
+	Settings        Settings            `json:"settings"`
+	Displays        []Display           `json:"displays"`
+	Grants          []string            `json:"grants"`
+	Steps           []StepLog           `json:"steps,omitempty"`
+	TypedHistory    []string            `json:"typedHistory,omitempty"`
+	UpdatedAt       string              `json:"updatedAt"`
 }
 
 // StartRequest specifies parameters for starting or continuing a Skydive task.
@@ -122,11 +127,13 @@ type StartRequest struct {
 
 // Manager coordinates the in-process Skydive Engine, Host, Direct/WebRTC links, memory, and diagnostics.
 type Manager struct {
-	settingsFn func() Settings
-	privacy    *PrivacyHook
-	memoryDir  string
-	book       memory.Book
-	record     record.Log
+	settingsFn  func() Settings
+	privacy     *PrivacyHook
+	memoryDir   string
+	book        memory.Book
+	record      record.Log
+	voiceprints *VoiceprintStore
+	audioGuard  *AudioGuard
 
 	mu               sync.Mutex
 	eng              *Engine
@@ -162,15 +169,30 @@ func NewManager(artifactDir string, settingsFn func() Settings, privacy *Privacy
 	if strings.TrimSpace(artifactDir) != "" {
 		memDir = filepath.Join(artifactDir, "skydive-memory")
 	}
+	vpStore := NewVoiceprintStore(strings.TrimSpace(artifactDir))
 	m := &Manager{
-		settingsFn: settingsFn,
-		privacy:    privacy,
-		memoryDir:  memDir,
-		book:       memory.Book{Dir: memDir},
-		state:      Idle,
-		updatedAt:  time.Now(),
-		waiters:    make(map[chan struct{}]struct{}),
+		settingsFn:  settingsFn,
+		privacy:     privacy,
+		memoryDir:   memDir,
+		book:        memory.Book{Dir: memDir},
+		voiceprints: vpStore,
+		state:       Idle,
+		updatedAt:   time.Now(),
+		waiters:     make(map[chan struct{}]struct{}),
 	}
+	m.audioGuard = NewAudioGuard(vpStore, func() AudioGuardConfig {
+		cfg := m.currentSettings()
+		return AudioGuardConfig{
+			VoiceLock:        cfg.VoiceLock,
+			VoiceThreshold:   cfg.VoiceThreshold,
+			SystemAudioGuard: cfg.SystemAudioGuard,
+		}
+	}, func(reason string) {
+		m.record.Add("audio guard: %s", reason)
+		m.mu.Lock()
+		m.notifyLocked()
+		m.mu.Unlock()
+	})
 	return m
 }
 
@@ -226,7 +248,7 @@ func (m *Manager) ensureEngineLocked() *Engine {
 	if m.eng != nil {
 		return m.eng
 	}
-	eng := &Engine{}
+	eng := &Engine{AudioGuard: m.audioGuard}
 	host := NewHost(eng)
 	eng.Host = host
 	eng.Tell = m.onEngineNote
@@ -257,13 +279,16 @@ func (m *Manager) currentSettings() Settings {
 		if s.Mode == "" {
 			s.Mode = "auto"
 		}
+		s.VoiceThreshold = NormalizeVoiceThreshold(s.VoiceThreshold)
 		return s
 	}
 	return Settings{
-		BaseURL:  DefaultMagpieGateway,
-		Mode:     "auto",
-		Speed:    Balanced,
-		Remember: true,
+		BaseURL:          DefaultMagpieGateway,
+		Mode:             "auto",
+		Speed:            Balanced,
+		VoiceThreshold:   DefaultVoiceThreshold,
+		SystemAudioGuard: true,
+		Remember:         true,
 	}
 }
 
@@ -414,6 +439,7 @@ func (m *Manager) newSessionLink(on LinkEvents) (Link, error) {
 		Memory:          past,
 		Keeps:           func() bool { return m.currentSettings().Remember },
 		Privacy:         m.privacy,
+		AudioGuard:      m.audioGuard,
 		OnStep:          m.onDriverStep,
 		OnHeard:         m.onHeardTranscript,
 	}, on)
@@ -761,6 +787,15 @@ func (m *Manager) Wait(ctx context.Context, afterSeq int64, waitTurnDone bool) S
 // Status returns an up-to-date Snapshot of Skydive's state, displays, grants, and gateway probe.
 func (m *Manager) Status(ctx context.Context) Snapshot {
 	cfg := m.currentSettings()
+	var vpStatus VoiceprintStatus
+	if m.voiceprints != nil {
+		vpStatus = m.voiceprints.Status()
+	}
+	var guardTele AudioGuardTelemetry
+	if m.audioGuard != nil {
+		guardTele = m.audioGuard.Telemetry()
+	}
+
 	m.mu.Lock()
 	eng := m.ensureEngineLocked()
 	host := m.host
@@ -783,6 +818,8 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 		Voice:           m.voice,
 		Muted:           m.muted,
 		MicLevel:        m.micLevel,
+		Voiceprint:      vpStatus,
+		AudioGuard:      guardTele,
 		ActiveModel:     m.activeModel,
 		ActiveMode:      m.activeMode,
 		ActiveGateway:   m.activeGW,
@@ -830,14 +867,91 @@ func (m *Manager) Forget() error {
 	return m.book.Forget()
 }
 
+// VoiceprintStatus returns the current local speaker profile summary.
+func (m *Manager) VoiceprintStatus() VoiceprintStatus {
+	if m == nil || m.voiceprints == nil {
+		return VoiceprintStatus{}
+	}
+	return m.voiceprints.Status()
+}
+
+// EnrollVoiceFromWAV enrolls or appends a speaker voiceprint sample from a 16-bit PCM WAV byte slice.
+func (m *Manager) EnrollVoiceFromWAV(wav []byte, appendSample bool) (VoiceprintStatus, error) {
+	if m == nil || m.voiceprints == nil {
+		return VoiceprintStatus{}, errors.New("voiceprint store not initialized")
+	}
+	st, err := m.voiceprints.EnrollWAV(wav, appendSample)
+	if err != nil {
+		return st, err
+	}
+	m.record.Add("voiceprint enrolled from WAV (samples=%d, voiced=%.2fs)", st.SampleCount, st.TotalVoicedSec)
+	m.mu.Lock()
+	m.notifyLocked()
+	m.mu.Unlock()
+	return st, nil
+}
+
+// EnrollVoiceFromHostMic captures speech from the host microphone (reusing a live Skydive mic stream if active,
+// or opening a standalone 16 kHz capture otherwise) and enrolls or appends the speaker voiceprint.
+func (m *Manager) EnrollVoiceFromHostMic(ctx context.Context, duration time.Duration, appendSample bool) (VoiceprintStatus, error) {
+	if m == nil || m.voiceprints == nil {
+		return VoiceprintStatus{}, errors.New("voiceprint store not initialized")
+	}
+	if duration < 2*time.Second {
+		duration = 4 * time.Second
+	}
+	if duration > 10*time.Second {
+		duration = 10 * time.Second
+	}
+	var pcm16k []byte
+	if m.audioGuard != nil {
+		if tapped, ok := m.audioGuard.TapLiveMicPCM16K(ctx, duration); ok && len(tapped) > 0 {
+			pcm16k = tapped
+		}
+	}
+	if len(pcm16k) == 0 {
+		captured, err := captureStandaloneHostMicPCM16K(ctx, duration)
+		if err != nil {
+			return m.voiceprints.Status(), err
+		}
+		pcm16k = captured
+	}
+	st, err := m.voiceprints.EnrollPCM16K(pcm16k, appendSample)
+	if err != nil {
+		return st, err
+	}
+	m.record.Add("voiceprint enrolled from host mic (samples=%d, voiced=%.2fs)", st.SampleCount, st.TotalVoicedSec)
+	m.mu.Lock()
+	m.notifyLocked()
+	m.mu.Unlock()
+	return st, nil
+}
+
+// ClearVoiceprint deletes the persisted local speaker voiceprint profile.
+func (m *Manager) ClearVoiceprint() error {
+	if m == nil || m.voiceprints == nil {
+		return nil
+	}
+	if err := m.voiceprints.Clear(); err != nil {
+		return err
+	}
+	m.record.Add("voiceprint cleared by user")
+	m.mu.Lock()
+	m.notifyLocked()
+	m.mu.Unlock()
+	return nil
+}
+
 // DiagnosticReport renders a zero-PII diagnostic report matching upstream Skydive's report format.
 func (m *Manager) DiagnosticReport(appVersion string) string {
 	cfg := m.currentSettings()
+	vp := m.VoiceprintStatus()
 	var b strings.Builder
 	fmt.Fprintf(&b, "LocalMCP Skydive Diagnostic Report\n")
 	fmt.Fprintf(&b, "Version: %s (%s/%s)\n", appVersion, runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&b, "Platform: %s (WebRTC=%v)\n", PlatformName(), WebRTCSupported)
-	fmt.Fprintf(&b, "Mode: %s | Speed: %s | Memory: %v | HideWindows: %v\n\n", record.Word(cfg.Mode), record.Word(string(cfg.Speed)), cfg.Remember, cfg.HideWindows)
+	fmt.Fprintf(&b, "Mode: %s | Speed: %s | Memory: %v | HideWindows: %v\n", record.Word(cfg.Mode), record.Word(string(cfg.Speed)), cfg.Remember, cfg.HideWindows)
+	fmt.Fprintf(&b, "VoiceLock: %v (enrolled=%v, samples=%d, threshold=%.2f) | SystemAudioGuard: %v\n\n", cfg.VoiceLock, vp.Enrolled, vp.SampleCount, cfg.VoiceThreshold, cfg.SystemAudioGuard)
 	lines := m.record.Lines()
 	if len(lines) == 0 {
 		b.WriteString("(no events recorded yet)\n")

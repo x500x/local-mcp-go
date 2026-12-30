@@ -38,6 +38,12 @@ func runSkydiveCmd(args []string) {
 	listModels := fs.Bool("models", false, "Probe gateway and list vision+tool models")
 	showStatus := fs.Bool("status", false, "Print Skydive displays, grants, and gateway status as JSON")
 	voiceFlag := fs.Bool("voice", false, "Enable two-way real-time voice conversation (host mic + TTS read-aloud with barge-in)")
+	voiceLockFlag := fs.Bool("voice-lock", false, "Enable local Speaker Lock (only respond to enrolled voiceprint)")
+	voiceThreshFlag := fs.Float64("voice-threshold", 0, "Voiceprint cosine similarity threshold (0.50-0.95, default 0.78)")
+	noSysAudioGuardFlag := fs.Bool("no-system-audio-guard", false, "Disable external system playback bleed suppression")
+	enrollVoiceFlag := fs.Bool("enroll-voice", false, "Record 4s from host microphone to enroll speaker voiceprint and exit")
+	appendVoiceFlag := fs.Bool("append-voice", false, "Record 4s from host microphone and append sample to existing voiceprint")
+	clearVoiceFlag := fs.Bool("clear-voiceprint", false, "Clear enrolled local speaker voiceprint and exit")
 	hideWinFlag := fs.Bool("hide-windows", false, "Hide task windows during Skydive (default: false / visible on desktop)")
 	showWinFlag := fs.Bool("show-windows", false, "Keep windows visible on desktop during Skydive (default)")
 	forgetMem := fs.Bool("forget", false, "Clear 30-day Skydive task memory and exit")
@@ -60,25 +66,71 @@ func runSkydiveCmd(args []string) {
 	}
 	mgr := skydive.NewManager(cfg.State().ArtifactDir, func() skydive.Settings {
 		s := cfg.State()
+		vl := s.SkydiveVoiceLock || *voiceLockFlag
+		vt := s.SkydiveVoiceThreshold
+		if *voiceThreshFlag > 0 {
+			vt = skydive.NormalizeVoiceThreshold(*voiceThreshFlag)
+		}
+		sg := s.SkydiveSystemAudioGuard
+		if *noSysAudioGuardFlag {
+			sg = false
+		}
 		return skydive.Settings{
-			BaseURL:         s.SkydiveBaseURL,
-			APIKey:          s.SkydiveAPIKey,
-			Account:         s.SkydiveAccount,
-			Model:           s.SkydiveModel,
-			TranscribeModel: s.SkydiveTranscribeModel,
-			Mode:            s.SkydiveMode,
-			Speed:           skydive.Speed(s.SkydiveSpeed),
-			Display:         uint32(max(0, s.SkydiveDisplay)),
-			Voice:           s.SkydiveVoice,
-			Remember:        s.SkydiveRemember,
-			HideWindows:     s.SkydiveHideWindows,
-			Instructions:    s.SkydiveInstructions,
+			BaseURL:          s.SkydiveBaseURL,
+			APIKey:           s.SkydiveAPIKey,
+			Account:          s.SkydiveAccount,
+			Model:            s.SkydiveModel,
+			TranscribeModel:  s.SkydiveTranscribeModel,
+			Mode:             s.SkydiveMode,
+			Speed:            skydive.Speed(s.SkydiveSpeed),
+			Display:          uint32(max(0, s.SkydiveDisplay)),
+			Voice:            s.SkydiveVoice,
+			VoiceLock:        vl,
+			VoiceThreshold:   vt,
+			SystemAudioGuard: sg,
+			Remember:         s.SkydiveRemember,
+			HideWindows:      s.SkydiveHideWindows,
+			Instructions:     s.SkydiveInstructions,
 		}
 	}, privacy)
 	defer mgr.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if *clearVoiceFlag {
+		if err := mgr.ClearVoiceprint(); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			os.Exit(1)
+		}
+		cfg.UpdateState(func(cs *core.ConfigState) {
+			cs.SkydiveVoiceLock = false
+		})
+		_ = cfg.PersistToEnv()
+		fmt.Println("Skydive speaker voiceprint cleared.")
+		return
+	}
+
+	if *enrollVoiceFlag || *appendVoiceFlag {
+		fmt.Fprintln(os.Stderr, "[skydive] Recording 4 seconds from host microphone — please speak naturally now...")
+		ectx, ecancel := context.WithTimeout(ctx, 8*time.Second)
+		vp, err := mgr.EnrollVoiceFromHostMic(ectx, 4*time.Second, *appendVoiceFlag)
+		ecancel()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Voiceprint enrollment failed:", err)
+			os.Exit(1)
+		}
+		cfg.UpdateState(func(cs *core.ConfigState) {
+			cs.SkydiveVoiceLock = true
+			if *voiceThreshFlag > 0 {
+				cs.SkydiveVoiceThreshold = skydive.NormalizeVoiceThreshold(*voiceThreshFlag)
+			}
+		})
+		_ = cfg.PersistToEnv()
+		b, _ := json.MarshalIndent(vp, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
 
 	if *forgetMem {
 		if err := mgr.Forget(); err != nil {
