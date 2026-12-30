@@ -3,10 +3,30 @@ package tools
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/x500x/local-mcp-go/internal/agents"
 	"github.com/x500x/local-mcp-go/internal/core"
 )
+
+func callerIdentityFromAuth(auth *core.AuthService, authCtx core.AuthContext) *agents.CallerIdentity {
+	kind := strings.TrimSpace(authCtx.Kind)
+	if kind == "" || kind == "ui-cookie" {
+		return nil
+	}
+	clientName := ""
+	if auth != nil {
+		clientName = auth.LookupCallerClientName(authCtx)
+	}
+	return &agents.CallerIdentity{
+		ID:           authCtx.CallerID,
+		ClientName:   clientName,
+		SessionID:    authCtx.SessionID,
+		MCPSessionID: authCtx.SessionID,
+		Channel:      kind,
+		Explicit:     authCtx.CallerID != "" || clientName != "",
+	}
+}
 
 func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agents.Hub) []ToolDef {
 	return []ToolDef{
@@ -145,20 +165,25 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 				"type":     "object",
 				"required": []string{"prompt"},
 				"properties": map[string]any{
-					"prompt":       map[string]any{"type": "string"},
-					"engine":       map[string]any{"type": "string"},
-					"target":       map[string]any{"type": "string"},
-					"cwd":          map[string]any{"type": "string"},
-					"model":        map[string]any{"type": "string"},
-					"title":        map[string]any{"type": "string"},
-					"preset":       map[string]any{"type": "string", "enum": []string{"handoff", "advisor", "committee"}},
-					"from_agent":   map[string]any{"type": "string"},
-					"new_session":  map[string]any{"type": "boolean"},
-					"interrupt":    map[string]any{"type": "boolean"},
-					"wait_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 20},
-					"wait_ms":      map[string]any{"type": "integer", "minimum": 0, "maximum": 20000},
-					"after_seq":    map[string]any{"type": "integer", "minimum": 0},
-					"control_pin":  map[string]any{"type": "string"},
+					"prompt":            map[string]any{"type": "string"},
+					"engine":            map[string]any{"type": "string"},
+					"target":            map[string]any{"type": "string"},
+					"cwd":               map[string]any{"type": "string"},
+					"model":             map[string]any{"type": "string"},
+					"title":             map[string]any{"type": "string"},
+					"preset":            map[string]any{"type": "string", "enum": []string{"handoff", "advisor", "committee"}},
+					"from_agent":        map[string]any{"type": "string"},
+					"from_session":      map[string]any{"type": "string"},
+					"from_display_name": map[string]any{"type": "string"},
+					"reply_to":          map[string]any{"type": "string"},
+					"delivery_mode":     map[string]any{"type": "string", "enum": []string{"auto", "queue", "steer", "push", "inbox"}},
+					"headless":          map[string]any{"type": "boolean"},
+					"new_session":       map[string]any{"type": "boolean"},
+					"interrupt":         map[string]any{"type": "boolean"},
+					"wait_seconds":      map[string]any{"type": "integer", "minimum": 0, "maximum": 20},
+					"wait_ms":           map[string]any{"type": "integer", "minimum": 0, "maximum": 20000},
+					"after_seq":         map[string]any{"type": "integer", "minimum": 0},
+					"control_pin":       map[string]any{"type": "string"},
 				},
 			},
 			Handler: func(args map[string]any, authCtx core.AuthContext) core.ToolResult {
@@ -179,19 +204,25 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 					afterSeq = 0
 				}
 				res, err := hub.DispatchWithCursor(agents.DispatchOptions{
-					Prompt:      strArg(args, "prompt"),
-					Engine:      strArg(args, "engine"),
-					Target:      strArg(args, "target"),
-					Cwd:         cwd,
-					Model:       strArg(args, "model"),
-					Title:       strArg(args, "title"),
-					Preset:      strArg(args, "preset"),
-					FromAgent:   strArg(args, "from_agent"),
-					NewSession:  boolArg(args, "new_session", false),
-					Interrupt:   boolArg(args, "interrupt", false),
-					WaitSeconds: intArg(args, "wait_seconds", 0),
-					WaitMs:      intArg(args, "wait_ms", 0),
-					AfterSeq:    uint64(afterSeq),
+					Prompt:          strArg(args, "prompt"),
+					Engine:          strArg(args, "engine"),
+					Target:          strArg(args, "target"),
+					Cwd:             cwd,
+					Model:           strArg(args, "model"),
+					Title:           strArg(args, "title"),
+					Preset:          strArg(args, "preset"),
+					FromAgent:       strArg(args, "from_agent"),
+					FromSession:     strArg(args, "from_session"),
+					FromDisplayName: strArg(args, "from_display_name"),
+					ReplyTo:         strArg(args, "reply_to"),
+					DeliveryMode:    strArg(args, "delivery_mode"),
+					Headless:        boolArg(args, "headless", false),
+					Caller:          callerIdentityFromAuth(auth, authCtx),
+					NewSession:      boolArg(args, "new_session", false),
+					Interrupt:       boolArg(args, "interrupt", false),
+					WaitSeconds:     intArg(args, "wait_seconds", 0),
+					WaitMs:          intArg(args, "wait_ms", 0),
+					AfterSeq:        uint64(afterSeq),
 				})
 				if err != nil {
 					return core.ErrorResult(err)
@@ -204,6 +235,9 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 				}
 				if len(res.Events) > 0 {
 					out["events"] = res.Events
+				}
+				if res.Steer != nil {
+					out["steer"] = res.Steer
 				}
 				return core.JSONResult(out)
 			},
@@ -256,20 +290,23 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":       map[string]any{"type": "string", "enum": []string{"send", "inbox", "session_read"}},
-					"from_agent":   map[string]any{"type": "string"},
-					"to_agent":     map[string]any{"type": "string"},
-					"engine":       map[string]any{"type": "string"},
-					"task_id":      map[string]any{"type": "string"},
-					"title":        map[string]any{"type": "string"},
-					"message":      map[string]any{"type": "string"},
-					"include_read": map[string]any{"type": "boolean"},
-					"mark_read":    map[string]any{"type": "boolean"},
-					"before":       map[string]any{"type": "integer", "minimum": 1},
-					"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
-					"wait_ms":      map[string]any{"type": "integer", "minimum": 0, "maximum": 20000},
-					"after_seq":    map[string]any{"type": "integer", "minimum": 0},
-					"control_pin":  map[string]any{"type": "string"},
+					"action":        map[string]any{"type": "string", "enum": []string{"send", "inbox", "session_read"}},
+					"from_agent":    map[string]any{"type": "string"},
+					"from_session":  map[string]any{"type": "string"},
+					"to_agent":      map[string]any{"type": "string"},
+					"engine":        map[string]any{"type": "string"},
+					"task_id":       map[string]any{"type": "string"},
+					"title":         map[string]any{"type": "string"},
+					"message":       map[string]any{"type": "string"},
+					"delivery_mode": map[string]any{"type": "string", "enum": []string{"auto", "queue", "steer", "push", "inbox"}},
+					"headless":      map[string]any{"type": "boolean"},
+					"include_read":  map[string]any{"type": "boolean"},
+					"mark_read":     map[string]any{"type": "boolean"},
+					"before":        map[string]any{"type": "integer", "minimum": 1},
+					"limit":         map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+					"wait_ms":       map[string]any{"type": "integer", "minimum": 0, "maximum": 20000},
+					"after_seq":     map[string]any{"type": "integer", "minimum": 0},
+					"control_pin":   map[string]any{"type": "string"},
 				},
 			},
 			Handler: func(args map[string]any, authCtx core.AuthContext) core.ToolResult {
@@ -292,23 +329,43 @@ func buildAgentTools(cfg *core.RuntimeConfig, auth *core.AuthService, hub *agent
 					if afterSeq < 0 {
 						afterSeq = 0
 					}
-					msg, evs, curSeq, nextPollMs := hub.NotifySendWithWait(
-						strArg(args, "from_agent"),
-						strArg(args, "to_agent"),
-						strArg(args, "task_id"),
-						strArg(args, "title"),
-						strArg(args, "message"),
-						intArg(args, "wait_ms", 0),
-						uint64(afterSeq),
-					)
+					nres := hub.NotifySendWithOptions(agents.NotifyOptions{
+						FromAgent:    strArg(args, "from_agent"),
+						FromSession:  strArg(args, "from_session"),
+						ToAgent:      strArg(args, "to_agent"),
+						Engine:       strArg(args, "engine"),
+						TaskID:       strArg(args, "task_id"),
+						Title:        strArg(args, "title"),
+						Message:      strArg(args, "message"),
+						DeliveryMode: strArg(args, "delivery_mode"),
+						Headless:     boolArg(args, "headless", false),
+						Caller:       callerIdentityFromAuth(auth, authCtx),
+						WaitMs:       intArg(args, "wait_ms", 0),
+						AfterSeq:     uint64(afterSeq),
+					})
+					if nres.Skipped {
+						return core.JSONResult(map[string]any{
+							"ok":        true,
+							"skipped":   true,
+							"action":    "send",
+							"toAgent":   nres.ToAgent,
+							"sessionId": nres.SessionID,
+							"delivery":  nres.Delivery,
+							"reason":    nres.Reason,
+							"message":   "Skipped self-notification: sender and target resolve to the same session.",
+						})
+					}
 					out := map[string]any{
 						"ok":           true,
-						"message":      msg,
-						"after_seq":    curSeq,
-						"next_poll_ms": nextPollMs,
+						"message":      nres.Message,
+						"after_seq":    nres.AfterSeq,
+						"next_poll_ms": nres.NextPollMs,
 					}
-					if len(evs) > 0 {
-						out["events"] = evs
+					if len(nres.Events) > 0 {
+						out["events"] = nres.Events
+					}
+					if nres.Steer != nil {
+						out["steer"] = nres.Steer
 					}
 					return core.JSONResult(out)
 				}

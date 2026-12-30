@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -126,7 +127,96 @@ func handleSingleReadFile(cfg *core.RuntimeConfig, args map[string]any, rawPath 
 		return core.TextResult("")
 	}
 
-	br := bufio.NewReaderSize(f, 8*1024)
+	var readerSource io.Reader = f
+	var structuredMeta map[string]any
+	headBuf := make([]byte, 4096)
+	headN, _ := io.ReadFull(f, headBuf)
+	head := headBuf[:headN]
+	_, _ = f.Seek(0, io.SeekStart)
+
+	ext := strings.ToLower(filepath.Ext(p))
+	sniff := SniffFileBuffer(head, p)
+	if (IsOOXMLExt(ext) || ext == ".zip") && IsZipMagic(head) {
+		if st.Size() > MaxOfficeExtractFileBytes {
+			notice := BuildBinaryReadNotice(p, sniff, st.Size(), fmt.Sprintf("file_too_large_for_auto_extract (%d > %d)", st.Size(), MaxOfficeExtractFileBytes))
+			res := core.TextResult(notice.Content)
+			res.StructuredContent = map[string]any{
+				"path":         p,
+				"encoding":     "utf8",
+				"size":         st.Size(),
+				"binary":       true,
+				"format":       notice.Format,
+				"mime":         notice.Mime,
+				"category":     notice.Category,
+				"extractError": "file_too_large_for_auto_extract",
+				"hint":         notice.Hint,
+				"eof":          true,
+				"truncated":    false,
+				"content":      notice.Content,
+			}
+			return res
+		}
+		fullBuf, rerr := io.ReadAll(io.LimitReader(f, MaxOfficeExtractFileBytes+1))
+		if rerr != nil {
+			return core.ErrorResult(rerr)
+		}
+		extracted := ExtractStructuredDocumentText(p, fullBuf)
+		if extracted.Matched && !extracted.OK {
+			notice := BuildBinaryReadNotice(p, sniff, st.Size(), extracted.Reason)
+			res := core.TextResult(notice.Content)
+			res.StructuredContent = map[string]any{
+				"path":         p,
+				"encoding":     "utf8",
+				"size":         st.Size(),
+				"binary":       true,
+				"format":       notice.Format,
+				"mime":         notice.Mime,
+				"category":     notice.Category,
+				"extractError": extracted.Reason,
+				"hint":         notice.Hint,
+				"eof":          true,
+				"truncated":    false,
+				"content":      notice.Content,
+			}
+			return res
+		}
+		if extracted.Matched && extracted.OK {
+			readerSource = strings.NewReader(extracted.Text)
+			structuredMeta = map[string]any{
+				"path":            p,
+				"encoding":        "utf8",
+				"size":            len(extracted.Text),
+				"rawSize":         st.Size(),
+				"extractedText":   true,
+				"extractedFormat": extracted.Format,
+				"extractedKind":   extracted.ExtractedKind,
+				"notice":          extracted.Notice,
+			}
+			if extracted.EmbeddedMediaCount > 0 {
+				structuredMeta["embeddedMediaCount"] = extracted.EmbeddedMediaCount
+				structuredMeta["embeddedMedia"] = extracted.EmbeddedMedia
+			}
+		}
+	} else if !sniff.IsText {
+		notice := BuildBinaryReadNotice(p, sniff, st.Size(), "")
+		res := core.TextResult(notice.Content)
+		res.StructuredContent = map[string]any{
+			"path":      p,
+			"encoding":  "utf8",
+			"size":      st.Size(),
+			"binary":    true,
+			"format":    notice.Format,
+			"mime":      notice.Mime,
+			"category":  notice.Category,
+			"hint":      notice.Hint,
+			"eof":       true,
+			"truncated": false,
+			"content":   notice.Content,
+		}
+		return res
+	}
+
+	br := bufio.NewReaderSize(readerSource, 8*1024)
 	outLines := make([]string, 0, min(endLine-startLine+1, 512))
 	endedWithNewline := false
 	for lineNo := 1; lineNo <= endLine; lineNo++ {
@@ -160,7 +250,15 @@ func handleSingleReadFile(cfg *core.RuntimeConfig, args map[string]any, rawPath 
 			break
 		}
 	}
-	return core.TextResult(strings.Join(outLines, "\n"))
+	joined := strings.Join(outLines, "\n")
+	res := core.TextResult(joined)
+	if structuredMeta != nil {
+		structuredMeta["startLine"] = startLine
+		structuredMeta["endLine"] = startLine + max(0, len(outLines)-1)
+		structuredMeta["content"] = joined
+		res.StructuredContent = structuredMeta
+	}
+	return res
 }
 
 func handleBatchReadFiles(cfg *core.RuntimeConfig, args map[string]any, rawPaths []any) core.ToolResult {

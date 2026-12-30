@@ -148,6 +148,9 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 				}
 				switch runtime.GOOS {
 				case "darwin":
+					if err := RequireMacDesktop(); err != nil {
+						return core.ErrorResult(err)
+					}
 					jxa := `ObjC.import('CoreGraphics'); var e = $.CGEventCreate(null); var p = $.CGEventGetLocation(e); JSON.stringify({ok:true, x:Math.round(p.x), y:Math.round(p.y)});`
 					out, err := runCmdTimeout(8*time.Second, "osascript", "-l", "JavaScript", "-e", jxa)
 					if err != nil {
@@ -218,6 +221,9 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 				x, y := intArg(args, "x", 0), intArg(args, "y", 0)
 				switch runtime.GOOS {
 				case "darwin":
+					if err := RequireMacDesktop(); err != nil {
+						return core.ErrorResult(err)
+					}
 					jxa := fmt.Sprintf(`ObjC.import('CoreGraphics'); var pt = $.CGPointMake(%d, %d); var ev = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft); $.CGEventPost($.kCGHIDEventTap, ev); "ok";`, x, y)
 					if _, err := runCmdTimeout(8*time.Second, "osascript", "-l", "JavaScript", "-e", jxa); err != nil {
 						return core.ErrorResult(err)
@@ -299,6 +305,9 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 				}
 				switch runtime.GOOS {
 				case "darwin":
+					if err := RequireMacDesktop(); err != nil {
+						return core.ErrorResult(err)
+					}
 					downEv, upEv, cgBtn := "kCGEventLeftMouseDown", "kCGEventLeftMouseUp", "kCGMouseButtonLeft"
 					if btn == "right" {
 						downEv, upEv, cgBtn = "kCGEventRightMouseDown", "kCGEventRightMouseUp", "kCGMouseButtonRight"
@@ -370,6 +379,9 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 				}
 				switch runtime.GOOS {
 				case "darwin":
+					if err := RequireMacDesktop(); err != nil {
+						return core.ErrorResult(err)
+					}
 					var mods []string
 					var primary string
 					for _, k := range keys {
@@ -473,6 +485,9 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 				text := strArg(args, "text")
 				switch runtime.GOOS {
 				case "darwin":
+					if err := RequireMacDesktop(); err != nil {
+						return core.ErrorResult(err)
+					}
 					// Snapshot existing clipboard before overwriting via pbcopy, and restore after Cmd+V completes.
 					pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
 					prevBytes, prevErr := exec.CommandContext(pctx, "pbpaste").Output()

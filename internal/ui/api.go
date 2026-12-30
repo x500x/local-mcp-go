@@ -1231,6 +1231,127 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			"shares":  u.shares.List(),
 		}, nil)
 
+	case r.Method == http.MethodGet && p == "/api/ui/admin/files/drops":
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"drops": u.shares.ListDropRooms(),
+		}, nil)
+
+	case r.Method == http.MethodPost && p == "/api/ui/admin/files/drops":
+		var req struct {
+			Label        string   `json:"label"`
+			UploadDir    string   `json:"uploadDir"`
+			InitialPaths []string `json:"initialPaths"`
+			AllowUpload  *bool    `json:"allowUpload"`
+			TTLMinutes   int      `json:"ttlMinutes"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return
+		}
+		allowUp := s.AllowWrites
+		if req.AllowUpload != nil {
+			allowUp = *req.AllowUpload
+		}
+		room, err := u.shares.CreateDropRoom(req.Label, req.UploadDir, req.InitialPaths, allowUp, req.TTLMinutes)
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"drop":  room,
+			"drops": u.shares.ListDropRooms(),
+		}, nil)
+
+	case r.Method == http.MethodPost && p == "/api/ui/admin/files/drops/item":
+		var req struct {
+			Token string `json:"token"`
+			Path  string `json:"path"`
+			Text  string `json:"text"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return
+		}
+		item, err := u.shares.AddHostItemToDropRoom(req.Token, req.Path, req.Text)
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"item":  item,
+			"drops": u.shares.ListDropRooms(),
+		}, nil)
+
+	case r.Method == http.MethodPost && p == "/api/ui/admin/files/drops/revoke":
+		var req struct {
+			Token string `json:"token"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return
+		}
+		revoked := u.shares.RevokeDropRoom(req.Token)
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"revoked": revoked,
+			"drops":   u.shares.ListDropRooms(),
+		}, nil)
+
+	case r.Method == http.MethodGet && p == "/api/ui/admin/skill-packs":
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"packs": core.ListBuiltinSkillPacks("", lang),
+		}, nil)
+
+	case r.Method == http.MethodPost && p == "/api/ui/admin/skill-packs":
+		var req struct {
+			ID     string `json:"id"`
+			Action string `json:"action"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return
+		}
+		packID := strings.ToLower(strings.TrimSpace(req.ID))
+		act := strings.ToLower(strings.TrimSpace(req.Action))
+		if act == "" {
+			act = "install"
+		}
+		switch packID {
+		case "cloud-continuity", "localmcp-cloud-continuity":
+			if act == "uninstall" {
+				res := core.UninstallCloudContinuitySkillPack("")
+				core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res, "packs": core.ListBuiltinSkillPacks("", lang)}, nil)
+				return
+			}
+			res, err := core.InstallCloudContinuitySkillPack("", lang)
+			if err != nil {
+				core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
+				return
+			}
+			core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res, "packs": core.ListBuiltinSkillPacks("", lang)}, nil)
+		case "calendar", "localmcp-calendar":
+			if act == "uninstall" {
+				home, _ := os.UserHomeDir()
+				if home != "" {
+					_ = os.RemoveAll(filepath.Join(home, ".agents", "skills", "localmcp-calendar"))
+				}
+				core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "packs": core.ListBuiltinSkillPacks("", lang)}, nil)
+				return
+			}
+			installedPath, err := core.InstallCalendarSkillPack("")
+			if err != nil {
+				core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
+				return
+			}
+			core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "path": installedPath, "packs": core.ListBuiltinSkillPacks("", lang)}, nil)
+		default:
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "unknown skill pack id: " + req.ID}, nil)
+		}
+
 	case r.Method == http.MethodPost && p == "/api/ui/admin/collab":
 		var req struct {
 			Nodes []core.CollabNode `json:"nodes"`

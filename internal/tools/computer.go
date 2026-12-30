@@ -207,6 +207,11 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			return callLegacy("take_screenshot", payload)
 
 		case "cursor":
+			if macDesktopReaderOverride != nil && androidBridgeURL() == "" {
+				if err := RequireMacDesktop(); err != nil {
+					return core.ErrorResult(err)
+				}
+			}
 			return callLegacy("get_cursor_position", map[string]any{})
 
 		case "open":

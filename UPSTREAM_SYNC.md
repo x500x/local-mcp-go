@@ -1,9 +1,17 @@
 # Upstream Sync Log
 
 - **Upstream Repository**: `ssesweb/local-mcp`
-- **Synced Upstream Version**: `0.3.1-beta.36` (cherry-picked P0 security fixes, `/admin` `LOCALMCP_RELAX_TOOL_ANNOTATIONS` toggle, P2P STUN/UPnP hardening, 100-skill `instructions` catalog budget, `computer` auto-batch & granular `(tool, action)` OAuth scope gating, Antigravity `transcript_full.jsonl` preference, Windows native `doubao.exe` preference, event-driven `agent_dispatch`/`agent_notify` `wait_ms`+`after_seq`, OpenCode 2.x Rune/SQLite v2 & Cursor `stream-json`, 4-skill `localmcp-mesh` split, and Android accessibility/pause/DNS enhancements)
-- **Synced Upstream Commit**: `5539169` (`2026-12-26`)
-- **Synced At**: `2026-12-26`
+- **Synced Upstream Version**: `0.3.3-beta.5` (cherry-picked `v0.3.2` & `v0.3.3-beta.5` P0/P1/P2 features: zero-dependency `read_file` Office/ZIP Markdown extraction + inline image markers + binary UTF-8 dump guard, macOS screen-lock guard `MAC_SCREEN_LOCKED`, Windows native `@openai/codex` `codex.exe` direct invocation, WorkBuddy `CODEBUDDY_CONFIG_DIR` isolation & `*-free` model normalization, `agent_dispatch` `[Task ... | from: ...]...[/Task]` envelope & `agent_notify` `skipped_self` loop guard, Codex Desktop UIA paired queue `Steer`, opt-in client-neutral `localmcp-cloud-continuity` skill pack, and hardened bidirectional `/drop/<token>` QR file drop + scoped HMAC media/text preview)
+- **Synced Upstream Commit**: `57b6c1f` (`2026-12-30`)
+- **Synced At**: `2026-12-30`
+
+## Synced Commits (`2026-12-26` `5539169` .. `2026-12-30` `57b6c1f`)
+
+| Local Commit | Upstream Ref | Summary |
+| --- | --- | --- |
+| *(this commit)* | `52198bb`, `1b363e6` | **P0 Office/ZIP Extract & macOS Screen-Lock Guard**: Added zero-dependency `internal/tools/document_extract.go` extracting `.docx`/`.xlsx`/`.xlsm`/`.pptx` into UTF-8 Markdown with tables, headings, `[Embedded Image: ...]` inline markers, `## Embedded Media` summary & `embeddedMediaCount`, `.zip` entry listing, and binary UTF-8 dump interception (preserving `encoding="base64"`, `byteOffset`, and strict batch `paths[]`); added `internal/tools/mac_desktop.go` (`MacConsoleState`, `ReadMacDesktop`, `RequireMacDesktop`) exposing `macDesktop` in `computer_status` and blocking screenshot/CUA/cursor calls on locked macOS consoles with `MAC_SCREEN_LOCKED` |
+| *(this commit)* | `cc6ec92`, `f2b1f9d`, `eee016e`, `edb68b1` | **P1 Native Codex CLI, WorkBuddy Isolation, Dispatch Envelopes & Self-Notify Guard**: Added `ResolveNpmCodexNativeBin` / `ResolvePreferredNativeCodexBin` to invoke bundled native `codex.exe` directly on Windows (eliminating blank `conhost` popups); added `FindWorkBuddySessionContext` (`CODEBUDDY_CONFIG_DIR` injection), `NormalizeWorkBuddyCLIModel` (`*-free` routing suffix & tier-placeholder stripping), `ParseCodeBuddyLine`, and `WorkBuddy-app`/`CodeBuddy-app` window profile match; enforced paired `[Task <taskId> | from: <source>]\n<prompt>\n[/Task]` delivery envelopes with `(via <clientName>)` anti-spoofing in `FormatTaskDeliveryEnvelope`; blocked same-session self-notifications via `IsSameAgentNotifyTarget` (`skipped: true, delivery: "skipped_self"`) |
+| *(this commit)* | `d8cbcae`, `fbf80de`, `309e69e`, `3d82904`, `9418aea`, `551830c`, `c5736b8`, `0f930e0` | **P2 Bidirectional `/drop/<token>` File Drop, Scoped Preview, Codex UIA Steer & Cloud Continuity Skill Pack**: Added `internal/core/file_drop.go` & `/api/ui/admin/files/drops` (`>=256-bit` CSPRNG room tokens, persistent `file-drop-rooms.json`, opaque `itemId` mapping, Range `206` resumable downloads, streaming uploads with basename sanitization & collision rename, per-read canonical realpath + `SENSITIVE_PATH_GUARD` checks, `CSP: sandbox` + `nosniff`, and single-item HMAC `?pt=` scoped inline preview); added thread-serialized `SteerQueuedCodexDesktopMessage` requiring paired delete-queued buttons and strictly honoring `headless`; added opt-in client-neutral `localmcp-cloud-continuity` skill pack (`internal/core/skill_packs.go`, `/api/ui/admin/skill-packs`) |
 
 ## Synced Commits (`2026-12-22` `dce6659` .. `2026-12-26` `5539169`)
 

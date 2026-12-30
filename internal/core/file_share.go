@@ -28,11 +28,14 @@ type FileShare struct {
 	LocalURL     string    `json:"localUrl"`
 }
 
-// FileShareManager manages temporary /f/<token>/<filename> download links.
+// FileShareManager manages temporary /f/<token>/<filename> download links and bidirectional /drop/<token> rooms.
 type FileShareManager struct {
-	cfg    *RuntimeConfig
-	mu     sync.Mutex
-	shares map[string]*FileShare
+	cfg         *RuntimeConfig
+	mu          sync.Mutex
+	shares      map[string]*FileShare
+	drops       map[string]*DropRoom
+	dropsLoaded bool
+	previewKey  []byte
 }
 
 // NewFileShareManager constructs a FileShareManager.
@@ -40,6 +43,7 @@ func NewFileShareManager(cfg *RuntimeConfig) *FileShareManager {
 	return &FileShareManager{
 		cfg:    cfg,
 		shares: make(map[string]*FileShare),
+		drops:  make(map[string]*DropRoom),
 	}
 }
 
@@ -120,8 +124,11 @@ func (m *FileShareManager) Revoke(token string) bool {
 	return true
 }
 
-// HandleHTTP serves GET /f/<token>[/<filename>] with Range/resume support.
+// HandleHTTP serves GET /f/<token>[/<filename>] and bidirectional /drop/<token>[/*] endpoints.
 func (m *FileShareManager) HandleHTTP(w http.ResponseWriter, r *http.Request) bool {
+	if strings.HasPrefix(r.URL.Path, "/drop/") {
+		return m.handleDropHTTP(w, r)
+	}
 	if !strings.HasPrefix(r.URL.Path, "/f/") {
 		return false
 	}
@@ -184,6 +191,16 @@ func (m *FileShareManager) pruneLocked(now time.Time) {
 		if now.After(s.ExpiresAt) || (s.MaxDownloads > 0 && s.Downloads >= s.MaxDownloads) {
 			delete(m.shares, tok)
 		}
+	}
+	removedDrops := false
+	for tok, r := range m.drops {
+		if r == nil || now.After(r.ExpiresAt) {
+			delete(m.drops, tok)
+			removedDrops = true
+		}
+	}
+	if removedDrops {
+		m.saveDropsLocked()
 	}
 }
 

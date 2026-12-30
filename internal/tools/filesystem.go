@@ -249,7 +249,7 @@ func buildFilesystemTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 		},
 		{
 			Name:        "read_file",
-			Description: "Read one file (path) or 1-20 files (paths) by 1-based startLine/endLine or byteOffset/maxBytes.",
+			Description: "Read text, auto-extract docx/xlsx/pptx/zip, or raw base64; blocks binary UTF-8 dumps; supports batch/lines.",
 			ReadOnly:    true,
 			InputSchema: map[string]any{
 				"type": "object",

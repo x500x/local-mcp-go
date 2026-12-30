@@ -24,7 +24,7 @@ const maxCuaDelayMs = 5000
 
 var (
 	qtOrCustomAppRe     = regexp.MustCompile(`(?i)^(weixin|wechat|qq|tim|telegram|feishu|lark|dingtalk|obsidian|clash[-_a-z0-9]*|qbittorrent|vlc|obs64|wireshark|virtualbox)(\.exe)?$`)
-	largeWindowAppRe    = regexp.MustCompile(`(?i)^(chrome|msedge|brave|firefox|code|antigravity|cursor|gemini|localmcp|weixin|wechat|feishu|lark|dingtalk|obsidian|electron)(\.exe)?$`)
+	largeWindowAppRe    = regexp.MustCompile(`(?i)^(chrome|msedge|brave|firefox|code|antigravity|cursor|gemini|localmcp|workbuddy(-app)?|codebuddy(-app)?|codex|weixin|wechat|feishu|lark|dingtalk|obsidian|electron)(\.exe)?$`)
 	geminiDesktopAppRe  = regexp.MustCompile(`(?i)^(google\s+)?gemini(\.exe|\.app)?$`)
 	qtTreeMarkerRe      = regexp.MustCompile(`(?i)qt_scrollarea|qt_splithandle|qwidget|qmainwindow|qscrollarea|qt[56]qwindow|mmuirendersubwindow`)
 	chromiumMarkerRe    = regexp.MustCompile(`(?i)chrome_widgetwin|chrome_renderwidgethost`)
@@ -310,6 +310,12 @@ func buildDesktopCuaTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
+
+				if (runtime.GOOS == "darwin" || macDesktopReaderOverride != nil) && androidBridgeURL() == "" {
+					if err := RequireMacDesktop(); err != nil {
+						return core.ErrorResult(err)
+					}
+				}
 
 				if runtime.GOOS == "windows" {
 					appExpr := psBase64Literal(strArg(args, "app"))
@@ -719,6 +725,11 @@ func executeSingleDesktopAct(args map[string]any) core.ToolResult {
 			time.Sleep(time.Duration(dur) * time.Millisecond)
 		}
 		return core.JSONResult(map[string]any{"ok": true, "action": "wait", "durationMs": dur})
+	}
+	if (runtime.GOOS == "darwin" || macDesktopReaderOverride != nil) && androidBridgeURL() == "" {
+		if err := RequireMacDesktop(); err != nil {
+			return core.ErrorResult(err)
+		}
 	}
 	if androidBridgeURL() != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

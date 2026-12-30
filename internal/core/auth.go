@@ -37,12 +37,36 @@ const (
 
 // AuthContext represents an authenticated caller identity.
 type AuthContext struct {
-	Kind      string `json:"kind"` // "anonymous", "local", "secret-key", "oauth", "ui-cookie"
-	Token     string `json:"-"`
-	SessionID string `json:"sessionId,omitempty"`
-	CallerID  string `json:"callerId,omitempty"`
-	Scope     string `json:"scope,omitempty"`
-	GrantID   string `json:"grantId,omitempty"`
+	Kind       string `json:"kind"` // "anonymous", "local", "secret-key", "oauth", "ui-cookie"
+	Token      string `json:"-"`
+	SessionID  string `json:"sessionId,omitempty"`
+	CallerID   string `json:"callerId,omitempty"`
+	ClientName string `json:"clientName,omitempty"`
+	Scope      string `json:"scope,omitempty"`
+	GrantID    string `json:"grantId,omitempty"`
+}
+
+// LookupCallerClientName resolves an OAuth client's human-readable name from GrantID or CallerID when available.
+func (a *AuthService) LookupCallerClientName(ctx AuthContext) string {
+	if ctx.ClientName != "" {
+		return ctx.ClientName
+	}
+	if a == nil {
+		return ""
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if ctx.GrantID != "" {
+		if g, ok := a.grants[ctx.GrantID]; ok && g.ClientName != "" {
+			return g.ClientName
+		}
+	}
+	if ctx.CallerID != "" {
+		if c, ok := a.clients[ctx.CallerID]; ok && c.ClientName != "" {
+			return c.ClientName
+		}
+	}
+	return ""
 }
 
 // MCPSession tracks an active MCP session ID for SSE notifications.

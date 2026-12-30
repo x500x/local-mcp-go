@@ -164,6 +164,9 @@ func buildSystemTools(
 					}
 					cancel()
 				}
+				if s.Platform == "darwin" || macDesktopReaderOverride != nil {
+					statusPayload["macDesktop"] = ReadMacDesktop()
+				}
 				return core.JSONResult(statusPayload)
 			},
 		},
@@ -656,6 +659,11 @@ func buildSystemTools(
 			Handler: func(args map[string]any, authCtx core.AuthContext) core.ToolResult {
 				if !cfg.State().AllowScreenshot {
 					return core.ErrorResult(fmt.Errorf("screenshot is disabled (ALLOW_SCREENSHOT=0)"))
+				}
+				if (runtime.GOOS == "darwin" || macDesktopReaderOverride != nil) && androidBridgeURL() == "" {
+					if err := RequireMacDesktop(); err != nil {
+						return core.ErrorResult(err)
+					}
 				}
 				includeImage := boolArg(args, "includeImage", true)
 				includeBase64 := boolArg(args, "includeBase64", false)

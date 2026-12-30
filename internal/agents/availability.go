@@ -425,6 +425,8 @@ func probeEnginesFresh() []EngineStatus {
 			exe := lookBinary(sp.bins...)
 			if sp.id == "doubao" {
 				exe = ResolvePreferredNativeDoubaoBin(exe, home, os.Getenv, runtime.GOOS)
+			} else if sp.id == "codex" {
+				exe = ResolvePreferredNativeCodexBin(exe, os.Getenv, runtime.GOOS, runtime.GOARCH)
 			} else if exe == "" && sp.id == "opencode" {
 				exe = FindOpenCodeBinary(home, os.Getenv, runtime.GOOS)
 			} else if exe == "" && sp.id == "dsh" {

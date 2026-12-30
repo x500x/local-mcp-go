@@ -68,19 +68,25 @@ type InboxMessage struct {
 
 // DispatchOptions defines inputs for Dispatch.
 type DispatchOptions struct {
-	Prompt      string
-	Engine      string
-	Target      string
-	Cwd         string
-	Model       string
-	Title       string
-	Preset      string
-	FromAgent   string
-	NewSession  bool
-	Interrupt   bool
-	WaitSeconds int
-	WaitMs      int
-	AfterSeq    uint64
+	Prompt          string
+	Engine          string
+	Target          string
+	Cwd             string
+	Model           string
+	Title           string
+	Preset          string
+	FromAgent       string
+	FromSession     string
+	FromDisplayName string
+	ReplyTo         string
+	DeliveryMode    string
+	Headless        bool
+	Caller          *CallerIdentity
+	NewSession      bool
+	Interrupt       bool
+	WaitSeconds     int
+	WaitMs          int
+	AfterSeq        uint64
 }
 
 // HubEvent records a monotonic task-completion or inbox-notification event for cursor-based waiting.
@@ -98,10 +104,11 @@ type HubEvent struct {
 
 // DispatchResult bundles a DispatchedTask with incremental wait cursor hints.
 type DispatchResult struct {
-	Task       *DispatchedTask `json:"task"`
-	AfterSeq   uint64          `json:"after_seq"`
-	NextPollMs int             `json:"next_poll_ms"`
-	Events     []HubEvent      `json:"events,omitempty"`
+	Task       *DispatchedTask   `json:"task"`
+	AfterSeq   uint64            `json:"after_seq"`
+	NextPollMs int               `json:"next_poll_ms"`
+	Events     []HubEvent        `json:"events,omitempty"`
+	Steer      *CodexSteerResult `json:"steer,omitempty"`
 }
 
 // SkydiveRunFunc executes an in-process Skydive visual desktop task when engine="skydive" is dispatched.
@@ -414,13 +421,141 @@ func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) 
 	}
 	engine := strings.ToLower(strings.TrimSpace(opts.Engine))
 	sessionID := ""
-	if opts.Target != "" && strings.Contains(opts.Target, ":") {
-		parts := strings.SplitN(opts.Target, ":", 2)
-		if engine == "" {
-			engine = strings.ToLower(parts[0])
+	targetKind := "engine"
+	var regTarget *RegisteredAgent
+
+	cleanTarget := strings.TrimSpace(opts.Target)
+	if cleanTarget != "" {
+		h.mu.RLock()
+		for _, ag := range h.registeredAgents {
+			if strings.EqualFold(ag.AgentID, cleanTarget) {
+				cp := *ag
+				regTarget = &cp
+				break
+			}
+			for _, al := range ag.Aliases {
+				if strings.EqualFold(al, cleanTarget) {
+					cp := *ag
+					regTarget = &cp
+					break
+				}
+			}
+			if regTarget != nil {
+				break
+			}
 		}
-		sessionID = parts[1]
+		h.mu.RUnlock()
 	}
+
+	if regTarget != nil {
+		targetKind = "registered"
+		if engine == "" && regTarget.Engine != "" {
+			engine = normalizeCanonicalEngineName(regTarget.Engine)
+		}
+		if regTarget.TargetID != "" {
+			if pEng, pSID, ok := ParseEngineSessionTarget(regTarget.TargetID); ok {
+				if engine == "" {
+					engine = pEng
+				}
+				sessionID = pSID
+			} else {
+				sessionID = regTarget.TargetID
+			}
+		}
+	} else if cleanTarget != "" {
+		if pEng, pSID, ok := ParseEngineSessionTarget(cleanTarget); ok {
+			if engine == "" {
+				engine = pEng
+			}
+			sessionID = pSID
+			targetKind = "session"
+		} else if strings.Contains(cleanTarget, ":") {
+			parts := strings.SplitN(cleanTarget, ":", 2)
+			if engine == "" {
+				engine = normalizeCanonicalEngineName(parts[0])
+			}
+			sessionID = parts[1]
+			targetKind = "session"
+		}
+	}
+	if engine != "" {
+		engine = normalizeCanonicalEngineName(engine)
+	}
+
+	taskID := newID("task")
+	origin := ResolveCallerOrigin(opts.FromAgent, opts.FromSession, opts.ReplyTo, opts.FromDisplayName, opts.Caller)
+	if origin.ResolvedFromAgent == "" && origin.ResolvedFromSession == "" && opts.Caller == nil {
+		if envEng, envSID := core.DetectCallerSessionID(os.Getenv); envEng != "" && envSID != "" {
+			origin = ResolveCallerOrigin(envEng+":"+envSID, envSID, opts.ReplyTo, opts.FromDisplayName, nil)
+		}
+	}
+	outboundPrompt := FormatTaskDeliveryEnvelope(TaskEnvelopeParams{
+		TaskID:      taskID,
+		Prompt:      opts.Prompt,
+		Sender:      origin.ResolvedSender,
+		FromAgent:   origin.ResolvedFromAgent,
+		FromSession: origin.ResolvedFromSession,
+		ReplyTo:     origin.ResolvedReplyTo,
+		Caller:      opts.Caller,
+		TargetKind:  targetKind,
+	})
+
+	// Registered inbox-mode agent: enqueue enveloped task directly into cross-agent inbox.
+	if regTarget != nil && (strings.EqualFold(regTarget.DeliveryMode, "inbox") || strings.EqualFold(opts.DeliveryMode, "inbox")) {
+		now := time.Now().UTC().Format(time.RFC3339)
+		title := opts.Title
+		if title == "" {
+			title = opts.Prompt
+			if len([]rune(title)) > 64 {
+				title = string([]rune(title)[:64]) + "..."
+			}
+		}
+		task := &DispatchedTask{
+			TaskID:    taskID,
+			Engine:    regTarget.Engine,
+			Target:    regTarget.AgentID,
+			SessionID: regTarget.AgentID,
+			Title:     title,
+			Cwd:       regTarget.Workspace,
+			Prompt:    outboundPrompt,
+			Status:    "queued",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		msg := InboxMessage{
+			ID:        newID("msg"),
+			FromAgent: ResolveTaskDeliverySource(origin.ResolvedSender, origin.ResolvedFromAgent, origin.ResolvedFromSession, origin.ResolvedReplyTo, opts.Caller),
+			ToAgent:   regTarget.AgentID,
+			TaskID:    taskID,
+			Title:     title,
+			Message:   outboundPrompt,
+			CreatedAt: now,
+		}
+		h.mu.Lock()
+		h.tasks[taskID] = task
+		h.inbox = append(h.inbox, msg)
+		if len(h.inbox) > 500 {
+			h.inbox = h.inbox[len(h.inbox)-500:]
+		}
+		h.emitEventLocked(HubEvent{
+			Kind:      "notify",
+			TaskID:    taskID,
+			FromAgent: msg.FromAgent,
+			ToAgent:   regTarget.AgentID,
+			Message:   outboundPrompt,
+			CreatedAt: now,
+		})
+		curSeq := h.eventSeq
+		h.saveStateLocked()
+		cp := *task
+		h.mu.Unlock()
+		return &DispatchResult{
+			Task:       &cp,
+			AfterSeq:   curSeq,
+			NextPollMs: 2000,
+		}, nil
+	}
+
 	if engine == "" {
 		// Pick first available push-capable engine
 		for _, eng := range DetectEngines(nil) {
@@ -457,14 +592,27 @@ func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) 
 			return nil, fmt.Errorf("explicit workspace/cwd does not exist or is not a directory: %s", cwd)
 		}
 	} else {
-		roots := h.config.State().AllowedRoots
-		if len(roots) > 0 {
-			cwd = roots[0]
-		} else {
-			cwd = h.config.State().Cwd
+		if (engine == "workbuddy" || engine == "codebuddy") && !opts.NewSession && sessionID != "" {
+			if wbCtx := FindWorkBuddySessionContext("", sessionID, os.Getenv); wbCtx != nil && wbCtx.Cwd != "" {
+				if st, err := os.Stat(wbCtx.Cwd); err == nil && st.IsDir() {
+					cwd = wbCtx.Cwd
+				}
+			}
+		}
+		if cwd == "" && regTarget != nil && regTarget.Workspace != "" {
+			if st, err := os.Stat(regTarget.Workspace); err == nil && st.IsDir() {
+				cwd = regTarget.Workspace
+			}
+		}
+		if cwd == "" {
+			roots := h.config.State().AllowedRoots
+			if len(roots) > 0 {
+				cwd = roots[0]
+			} else {
+				cwd = h.config.State().Cwd
+			}
 		}
 	}
-	taskID := newID("task")
 	if sessionID == "" {
 		sessionID = taskID
 	}
@@ -484,7 +632,7 @@ func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) 
 		SessionID: sessionID,
 		Title:     title,
 		Cwd:       cwd,
-		Prompt:    opts.Prompt,
+		Prompt:    outboundPrompt,
 		Status:    "running",
 		CreatedAt: now,
 		UpdatedAt: now,
@@ -542,9 +690,9 @@ func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) 
 			err         error
 		)
 		if engine == "skydive" && skydiveRunner != nil {
-			out, capturedSID, err = skydiveRunner(ctx, opts.Prompt, opts.Model, cwd, opts.NewSession, onChunk)
+			out, capturedSID, err = skydiveRunner(ctx, outboundPrompt, opts.Model, cwd, opts.NewSession, onChunk)
 		} else {
-			out, capturedSID, err = runEngineCommand(ctx, engine, cwd, opts.Prompt, sessionID, opts.Model, opts.NewSession, hideTaskWindows, onChunk)
+			out, capturedSID, err = runEngineCommand(ctx, engine, cwd, outboundPrompt, sessionID, opts.Model, opts.NewSession, hideTaskWindows, onChunk)
 		}
 		h.mu.Lock()
 		if capturedSID != "" {
@@ -567,11 +715,29 @@ func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) 
 			Kind:      "task_done",
 			TaskID:    task.TaskID,
 			SessionID: task.SessionID,
-			ToAgent:   opts.FromAgent,
+			ToAgent:   origin.ResolvedFromAgent,
 			Status:    task.Status,
 		})
 		h.mu.Unlock()
 	}()
+
+	var steerOut *CodexSteerResult
+	if engine == "codex" && !opts.NewSession && !strings.HasPrefix(sessionID, "task_") &&
+		(strings.EqualFold(opts.DeliveryMode, "steer") || opts.DeliveryMode == "" || strings.EqualFold(opts.DeliveryMode, "auto")) {
+		headless := opts.Headless
+		if h.config != nil && !h.config.State().AllowGui {
+			headless = true
+		}
+		sr := SteerQueuedCodexDesktopMessage(ctx, CodexSteerOptions{
+			ThreadID:     sessionID,
+			Prompt:       outboundPrompt,
+			DeliveryMode: opts.DeliveryMode,
+			Headless:     headless,
+		})
+		if sr.Attempted || strings.EqualFold(opts.DeliveryMode, "steer") {
+			steerOut = &sr
+		}
+	}
 
 	waitMs := opts.WaitMs
 	if waitMs <= 0 && opts.WaitSeconds > 0 {
@@ -588,7 +754,7 @@ func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) 
 	var curSeq uint64
 	if waitMs > 0 {
 		matchedEvents, curSeq = h.WaitForEvents(waitMs, cursor, func(ev HubEvent) bool {
-			return ev.TaskID == taskID || (opts.FromAgent != "" && ev.Kind == "notify" && strings.EqualFold(ev.ToAgent, opts.FromAgent))
+			return ev.TaskID == taskID || (origin.ResolvedFromAgent != "" && ev.Kind == "notify" && strings.EqualFold(ev.ToAgent, origin.ResolvedFromAgent))
 		})
 	} else {
 		h.mu.RLock()
@@ -611,6 +777,7 @@ func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) 
 		AfterSeq:   curSeq,
 		NextPollMs: nextPollMs,
 		Events:     matchedEvents,
+		Steer:      steerOut,
 	}, nil
 }
 
@@ -836,8 +1003,10 @@ func extractStreamText(line string) string {
 func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model string, newSession, hideTaskWindows bool, onChunk func(string)) (string, string, error) {
 	var bin string
 	var args []string
+	var extraEnv map[string]string
 	jsonStream := false
 	cursorStream := false
+	codeBuddyStream := false
 	switch engine {
 	case "claude":
 		bin = lookBinary("claude")
@@ -850,7 +1019,7 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 			args = append(args, "--model", model)
 		}
 	case "codex":
-		bin = lookBinary("codex")
+		bin = ResolvePreferredNativeCodexBin(lookBinary("codex"), os.Getenv, runtime.GOOS, runtime.GOARCH)
 		args = []string{"exec", "--json", prompt}
 		jsonStream = true
 		if model != "" {
@@ -883,10 +1052,29 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 		}
 	case "workbuddy", "codebuddy":
 		bin = lookBinary("codebuddy", "workbuddy")
-		args = []string{"-p", prompt}
-		if model != "" {
-			args = append(args, "--model", model)
+		home, _ := os.UserHomeDir()
+		resuming := !newSession && sessionID != "" && !strings.HasPrefix(sessionID, "task_")
+		var wbFallbackModel string
+		if resuming {
+			if wbCtx := FindWorkBuddySessionContext(home, sessionID, os.Getenv); wbCtx != nil {
+				extraEnv = wbCtx.Env
+				wbFallbackModel = wbCtx.Model
+				if cwd == "" && wbCtx.Cwd != "" {
+					cwd = wbCtx.Cwd
+				}
+			}
 		}
+		args = []string{"-p", "--output-format", "stream-json"}
+		if resuming {
+			args = append(args, "--resume", sessionID)
+		} else if cwd != "" {
+			args = append(args, "--add-dir", cwd)
+		}
+		if effectiveModel := NormalizeWorkBuddyCLIModel(model, wbFallbackModel); effectiveModel != "" {
+			args = append(args, "--model", effectiveModel)
+		}
+		args = append(args, prompt)
+		codeBuddyStream = true
 	case "zcode":
 		bin = lookBinary("zcode")
 		args = []string{"-p", prompt}
@@ -955,8 +1143,9 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 		stderr io.ReadCloser
 		err    error
 	)
+	childEnv := core.BuildSilentCLIEnv(core.MergeChildEnvironment(extraEnv))
 	if hideTaskWindows {
-		if hp, used, herr := core.StartHiddenProcess(bin, args, cwd, core.BuildSilentCLIEnv(nil), false); used {
+		if hp, used, herr := core.StartHiddenProcess(bin, args, cwd, childEnv, false); used {
 			if herr != nil {
 				return "", "", herr
 			}
@@ -972,7 +1161,7 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 			core.HideWindow(cmd)
 		}
 		cmd.Dir = cwd
-		cmd.Env = core.BuildSilentCLIEnv(nil)
+		cmd.Env = childEnv
 		stdout, _ = cmd.StdoutPipe()
 		stderr, _ = cmd.StderrPipe()
 		if err = cmd.Start(); err != nil {
@@ -999,6 +1188,7 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 	}()
 	var all strings.Builder
 	var cursorState CursorStreamState
+	var buddyState CodeBuddyStreamState
 	var outMu sync.Mutex
 	readPipe := func(r io.Reader, isJSON bool, streamName string) {
 		if r == nil {
@@ -1013,6 +1203,17 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 				prevMsg := cursorState.FinalMessage
 				ParseCursorStreamLine(line, &cursorState, streamName)
 				nextMsg := cursorState.FinalMessage
+				outMu.Unlock()
+				if nextMsg != "" && nextMsg != prevMsg && onChunk != nil {
+					onChunk(nextMsg + "\n")
+				}
+				continue
+			}
+			if codeBuddyStream && streamName == "stdout" {
+				outMu.Lock()
+				prevMsg := buddyState.FinalMessage
+				ParseCodeBuddyLine(line, &buddyState)
+				nextMsg := buddyState.FinalMessage
 				outMu.Unlock()
 				if nextMsg != "" && nextMsg != prevMsg && onChunk != nil {
 					onChunk(nextMsg + "\n")
@@ -1077,6 +1278,12 @@ func runEngineCommand(ctx context.Context, engine, cwd, prompt, sessionID, model
 			return cursorState.FinalMessage, cursorState.SessionID, fmt.Errorf("%v: %s", err, cursorState.ErrorMessage)
 		}
 		return cursorState.FinalMessage, cursorState.SessionID, err
+	}
+	if codeBuddyStream {
+		if buddyState.AbortError != "" {
+			return buddyState.FinalMessage, buddyState.SessionID, fmt.Errorf("%s", buddyState.AbortError)
+		}
+		return buddyState.FinalMessage, buddyState.SessionID, err
 	}
 	return all.String(), "", err
 }
@@ -1143,6 +1350,36 @@ func (h *Hub) GetOrUpdateTask(taskID, action, resultText, message string, output
 	}, nil
 }
 
+// NotifyOptions configures NotifySendWithOptions (including self-notification loop protection and optional Codex Desktop UIA steer).
+type NotifyOptions struct {
+	FromAgent    string
+	FromSession  string
+	ToAgent      string
+	Engine       string
+	TaskID       string
+	Title        string
+	Message      string
+	DeliveryMode string
+	Headless     bool
+	Caller       *CallerIdentity
+	WaitMs       int
+	AfterSeq     uint64
+}
+
+// NotifyResult captures the outcome of NotifySendWithOptions.
+type NotifyResult struct {
+	Skipped    bool              `json:"skipped,omitempty"`
+	ToAgent    string            `json:"toAgent,omitempty"`
+	SessionID  string            `json:"sessionId,omitempty"`
+	Delivery   string            `json:"delivery,omitempty"`
+	Reason     string            `json:"reason,omitempty"`
+	Message    InboxMessage      `json:"message"`
+	Events     []HubEvent        `json:"events,omitempty"`
+	AfterSeq   uint64            `json:"after_seq"`
+	NextPollMs int               `json:"next_poll_ms"`
+	Steer      *CodexSteerResult `json:"steer,omitempty"`
+}
+
 // NotifySend appends a message to the cross-agent inbox and emits a wake event.
 func (h *Hub) NotifySend(fromAgent, toAgent, taskID, title, message string) InboxMessage {
 	msg, _, _, _ := h.NotifySendWithWait(fromAgent, toAgent, taskID, title, message, 0, 0)
@@ -1151,13 +1388,97 @@ func (h *Hub) NotifySend(fromAgent, toAgent, taskID, title, message string) Inbo
 
 // NotifySendWithWait appends a message and optionally short-waits (wait_ms 0..20000ms) for a reply event after afterSeq.
 func (h *Hub) NotifySendWithWait(fromAgent, toAgent, taskID, title, message string, waitMs int, afterSeq uint64) (InboxMessage, []HubEvent, uint64, int) {
-	msg := InboxMessage{
-		ID:        newID("msg"),
+	res := h.NotifySendWithOptions(NotifyOptions{
 		FromAgent: fromAgent,
 		ToAgent:   toAgent,
 		TaskID:    taskID,
 		Title:     title,
 		Message:   message,
+		WaitMs:    waitMs,
+		AfterSeq:  afterSeq,
+	})
+	return res.Message, res.Events, res.AfterSeq, res.NextPollMs
+}
+
+// NotifySendWithOptions delivers a cross-agent notification while blocking same-session self-notifications
+// (`delivery: "skipped_self"`) and optionally steering queued Codex Desktop messages when `delivery_mode="steer"`.
+func (h *Hub) NotifySendWithOptions(opts NotifyOptions) NotifyResult {
+	cleanTo := strings.TrimSpace(opts.ToAgent)
+	pushEngine := strings.TrimSpace(opts.Engine)
+	pushTargetID := ""
+	if parsedEng, parsedSID, ok := ParseEngineSessionTarget(cleanTo); ok {
+		if pushEngine == "" {
+			pushEngine = parsedEng
+		}
+		pushTargetID = parsedSID
+	}
+
+	origin := ResolveCallerOrigin(opts.FromAgent, opts.FromSession, "", "", opts.Caller)
+	if origin.ResolvedFromAgent == "" && origin.ResolvedFromSession == "" {
+		if envEng, envSID := core.DetectCallerSessionID(os.Getenv); envEng != "" && envSID != "" {
+			origin.ResolvedFromAgent = envEng + ":" + envSID
+			origin.ResolvedFromSession = envSID
+		}
+	}
+
+	h.mu.RLock()
+	var regTarget *RegisteredAgent
+	if cleanTo != "" {
+		for _, ag := range h.registeredAgents {
+			if strings.EqualFold(ag.AgentID, cleanTo) {
+				cp := *ag
+				regTarget = &cp
+				break
+			}
+			for _, al := range ag.Aliases {
+				if strings.EqualFold(al, cleanTo) {
+					cp := *ag
+					regTarget = &cp
+					break
+				}
+			}
+			if regTarget != nil {
+				break
+			}
+		}
+	}
+	curSeqSnap := h.eventSeq
+	h.mu.RUnlock()
+
+	if IsSameAgentNotifyTarget(SameAgentNotifyCheckParams{
+		ResolvedFromAgent:   origin.ResolvedFromAgent,
+		ResolvedFromSession: origin.ResolvedFromSession,
+		Caller:              opts.Caller,
+		CleanTo:             cleanTo,
+		PushEngine:          pushEngine,
+		PushTargetID:        pushTargetID,
+		RegisteredTarget:    regTarget,
+	}) {
+		selfTo := cleanTo
+		if regTarget != nil && regTarget.AgentID != "" {
+			selfTo = regTarget.AgentID
+		}
+		return NotifyResult{
+			Skipped:   true,
+			ToAgent:   selfTo,
+			SessionID: pushTargetID,
+			Delivery:  "skipped_self",
+			Reason:    "self_notify_blocked",
+			AfterSeq:  curSeqSnap,
+		}
+	}
+
+	effectiveFrom := origin.ResolvedFromAgent
+	if effectiveFrom == "" {
+		effectiveFrom = opts.FromAgent
+	}
+	msg := InboxMessage{
+		ID:        newID("msg"),
+		FromAgent: effectiveFrom,
+		ToAgent:   cleanTo,
+		TaskID:    opts.TaskID,
+		Title:     opts.Title,
+		Message:   opts.Message,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	h.mu.Lock()
@@ -1167,31 +1488,52 @@ func (h *Hub) NotifySendWithWait(fromAgent, toAgent, taskID, title, message stri
 	}
 	h.emitEventLocked(HubEvent{
 		Kind:      "notify",
-		TaskID:    taskID,
-		FromAgent: fromAgent,
-		ToAgent:   toAgent,
-		Message:   message,
+		TaskID:    opts.TaskID,
+		FromAgent: effectiveFrom,
+		ToAgent:   cleanTo,
+		Message:   opts.Message,
 		CreatedAt: msg.CreatedAt,
 	})
 	selfSeq := h.eventSeq
 	h.saveStateLocked()
 	h.mu.Unlock()
 
-	if waitMs <= 0 {
-		return msg, nil, selfSeq, 0
+	var steerOut *CodexSteerResult
+	if normalizeCanonicalEngineName(pushEngine) == "codex" && strings.EqualFold(opts.DeliveryMode, "steer") {
+		headless := opts.Headless
+		if h.config != nil && !h.config.State().AllowGui {
+			headless = true
+		}
+		sr := SteerQueuedCodexDesktopMessage(context.Background(), CodexSteerOptions{
+			ThreadID:     pushTargetID,
+			Prompt:       opts.Message,
+			DeliveryMode: opts.DeliveryMode,
+			Headless:     headless,
+		})
+		if sr.Attempted || strings.EqualFold(opts.DeliveryMode, "steer") {
+			steerOut = &sr
+		}
 	}
-	cursor := afterSeq
+
+	if opts.WaitMs <= 0 {
+		return NotifyResult{
+			Message:  msg,
+			AfterSeq: selfSeq,
+			Steer:    steerOut,
+		}
+	}
+	cursor := opts.AfterSeq
 	if cursor == 0 {
 		cursor = selfSeq
 	}
-	matched, curSeq := h.WaitForEvents(waitMs, cursor, func(ev HubEvent) bool {
+	matched, curSeq := h.WaitForEvents(opts.WaitMs, cursor, func(ev HubEvent) bool {
 		if ev.Seq == selfSeq {
-			return false // ignore self-event
+			return false
 		}
-		if taskID != "" && ev.TaskID == taskID {
+		if opts.TaskID != "" && ev.TaskID == opts.TaskID {
 			return true
 		}
-		if fromAgent != "" && ev.Kind == "notify" && strings.EqualFold(ev.ToAgent, fromAgent) {
+		if effectiveFrom != "" && ev.Kind == "notify" && strings.EqualFold(ev.ToAgent, effectiveFrom) {
 			return true
 		}
 		return false
@@ -1200,7 +1542,13 @@ func (h *Hub) NotifySendWithWait(fromAgent, toAgent, taskID, title, message stri
 	if len(matched) == 0 {
 		nextPollMs = 2000
 	}
-	return msg, matched, curSeq, nextPollMs
+	return NotifyResult{
+		Message:    msg,
+		Events:     matched,
+		AfterSeq:   curSeq,
+		NextPollMs: nextPollMs,
+		Steer:      steerOut,
+	}
 }
 
 // NotifyInbox reads messages for toAgent.
