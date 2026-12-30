@@ -11,9 +11,12 @@ package skydive
 import "C"
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"os/exec"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -181,8 +184,12 @@ func windowIDs(ids []uint32) (*C.uint32_t, C.int) {
 
 // mac is the Desktop, the screen and the microphone of this Mac.
 type mac struct {
-	mu     sync.Mutex
-	canvas Canvas
+	eng       *Engine
+	mu        sync.Mutex
+	canvas    Canvas
+	micMu     sync.Mutex
+	micCancel context.CancelFunc
+	micDone   chan struct{}
 }
 
 func (m *mac) Cursor() (float64, float64) {
@@ -392,8 +399,118 @@ func (m *mac) Still(ctx context.Context, quiet, most time.Duration) ([]byte, tim
 	return C.GoBytes(p, n), unixTime(float64(at)), nil
 }
 
-func (m *mac) StartMic() error { return cErr(C.sdMicStart()) }
-func (m *mac) StopMic()        { C.sdMicStop() }
+func (m *mac) StartMic() error {
+	m.StopMic()
+	// When running in Direct turn-based mode (IsStills) or with Speaker Lock active,
+	// route 48 kHz PCM through AudioGuard -> 16 kHz PCM (or gated Opus) when ffmpeg is available.
+	needPCM := m.eng != nil && (m.eng.IsStills() || (m.eng.AudioGuard != nil && m.eng.AudioGuard.Telemetry().VoiceLockActive))
+	if needPCM {
+		if ffmpegPath, err := exec.LookPath("ffmpeg"); err == nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			cmd := exec.CommandContext(ctx, ffmpegPath,
+				"-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay",
+				"-f", "avfoundation", "-i", ":0",
+				"-f", "s16le", "-ar", "48000", "-ac", "1", "pipe:1",
+			)
+			outPipe, perr := cmd.StdoutPipe()
+			if perr == nil && cmd.Start() == nil {
+				done := make(chan struct{})
+				m.micMu.Lock()
+				m.micCancel = cancel
+				m.micDone = done
+				m.micMu.Unlock()
+				go func() {
+					defer close(done)
+					defer func() {
+						if cmd.Process != nil {
+							_ = cmd.Process.Kill()
+						}
+						_ = cmd.Wait()
+					}()
+					var opusIn io.WriteCloser
+					var opusCmd *exec.Cmd
+					defer func() {
+						if opusIn != nil {
+							_ = opusIn.Close()
+						}
+						if opusCmd != nil && opusCmd.Process != nil {
+							_ = opusCmd.Process.Kill()
+							_ = opusCmd.Wait()
+						}
+					}()
+					buf := make([]byte, 960*2)
+					for ctx.Err() == nil {
+						if _, rerr := io.ReadFull(outPipe, buf); rerr != nil {
+							return
+						}
+						if m.eng == nil {
+							continue
+						}
+						at := time.Now()
+						stills := m.eng.IsStills()
+						pcm16k := downsample48kTo16kS16LE(buf)
+						rms, out16k, rtcFrames := m.eng.AudioGuard.ObserveMicFrame(bytes.Clone(buf), pcm16k, m.eng.IsReadingTTS(), stills)
+						m.eng.Loud(rms)
+						if stills {
+							if len(out16k) > 0 {
+								m.eng.Sound(out16k, at)
+							}
+							continue
+						}
+						if opusIn == nil {
+							ec := exec.CommandContext(ctx, ffmpegPath,
+								"-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay",
+								"-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "pipe:0",
+								"-c:a", "libopus", "-b:a", "32k", "-application", "voip",
+								"-frame_duration", "20", "-page_duration", "20000", "-flush_packets", "1",
+								"-f", "ogg", "pipe:1",
+							)
+							ip, ierr := ec.StdinPipe()
+							op, oerr := ec.StdoutPipe()
+							if ierr == nil && oerr == nil && ec.Start() == nil {
+								opusCmd, opusIn = ec, ip
+								go func() {
+									_ = readOggOpusPackets(op, func(pkt []byte) {
+										if ctx.Err() == nil && m.eng != nil {
+											m.eng.Sound(pkt, time.Now())
+										}
+									})
+								}()
+							}
+						}
+						if opusIn != nil {
+							for _, fr := range rtcFrames {
+								if len(fr) > 0 {
+									_, _ = opusIn.Write(fr)
+								}
+							}
+						}
+					}
+				}()
+				return nil
+			}
+			cancel()
+		}
+		if m.eng != nil && m.eng.IsStills() {
+			return errors.New("install ffmpeg on macOS for Direct-mode voice transcription (or switch to WebRTC /realtime/sd)")
+		}
+	}
+	return cErr(C.sdMicStart())
+}
+
+func (m *mac) StopMic() {
+	m.micMu.Lock()
+	cancel, done := m.micCancel, m.micDone
+	m.micCancel, m.micDone = nil, nil
+	m.micMu.Unlock()
+	if cancel != nil {
+		cancel()
+		if done != nil {
+			<-done
+		}
+	}
+	C.sdMicStop()
+}
 
 func (m *mac) Speak(n int, text string) error {
 	s := C.CString(text)
@@ -447,5 +564,5 @@ func NewHost(eng *Engine) Host {
 			away:   eng.Away,
 		})
 	}
-	return &mac{}
+	return &mac{eng: eng}
 }

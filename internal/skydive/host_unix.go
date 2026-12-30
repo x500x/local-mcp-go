@@ -5,6 +5,7 @@ package skydive
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -37,18 +38,21 @@ func PlatformName() string {
 type unixHost struct {
 	eng *Engine
 
-	mu        sync.Mutex
-	canvas    Canvas
-	capturing bool
-	capCancel context.CancelFunc
-	capDone   chan struct{}
-	activeD   Display
-	activeF   Frame
-	beside    []Thumb
-	thumbs    map[uint32]*image.RGBA
-	still     stillness
-	cursorX   float64
-	cursorY   float64
+	mu          sync.Mutex
+	canvas      Canvas
+	capturing   bool
+	capCancel   context.CancelFunc
+	capDone     chan struct{}
+	activeD     Display
+	activeF     Frame
+	beside      []Thumb
+	thumbs      map[uint32]*image.RGBA
+	still       stillness
+	cursorX     float64
+	cursorY     float64
+	btnDown     string
+	cachedDisps []Display
+	dispsAt     time.Time
 
 	micMu     sync.Mutex
 	micCancel context.CancelFunc
@@ -58,7 +62,7 @@ type unixHost struct {
 	ttsCancel context.CancelFunc
 }
 
-// NewHost creates a pure-Go Unix (Linux X11/Wayland or non-CGo macOS) Skydive Host.
+// NewHost creates a pure-Go Unix (Linux X11/Wayland or zero-CGo macOS) Skydive Host.
 func NewHost(eng *Engine) Host {
 	return &unixHost{
 		eng:    eng,
@@ -66,48 +70,185 @@ func NewHost(eng *Engine) Host {
 	}
 }
 
-func (h *unixHost) Permission(_ Permission, _ bool) Grant { return Granted }
+func (h *unixHost) Permission(p Permission, _ bool) Grant {
+	if p == Microphone {
+		if _, err := exec.LookPath("ffmpeg"); err != nil {
+			return Denied
+		}
+	}
+	return Granted
+}
 
-var xrandrMonRe = regexp.MustCompile(`(\S+)\s+connected(?:\s+(primary))?\s+(\d+)x(\d+)\+([+-]?\d+)\+([+-]?\d+)`)
+var (
+	xrandrMonRe   = regexp.MustCompile(`(\S+)\s+connected(?:\s+(primary))?\s+(\d+)x(\d+)\+([+-]?\d+)\+([+-]?\d+)`)
+	wlrRandrHdrRe = regexp.MustCompile(`^(\S+)\s+"([^"]*)"`)
+	wlrRandrCurRe = regexp.MustCompile(`^\s+(\d+)x(\d+)\s+px,.*current`)
+	wlrRandrPosRe = regexp.MustCompile(`^\s+Position:\s*([+-]?\d+),([+-]?\d+)`)
+)
 
 func (h *unixHost) Displays() []Display {
-	if runtime.GOOS == "linux" {
-		if xrandr, err := exec.LookPath("xrandr"); err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			out, err := exec.CommandContext(ctx, xrandr, "--current").Output()
-			cancel()
-			if err == nil {
-				var list []Display
-				var idx uint32
-				for _, m := range xrandrMonRe.FindAllStringSubmatch(string(out), -1) {
-					w, _ := strconv.ParseFloat(m[3], 64)
-					ht, _ := strconv.ParseFloat(m[4], 64)
-					x, _ := strconv.ParseFloat(m[5], 64)
-					y, _ := strconv.ParseFloat(m[6], 64)
-					if w > 0 && ht > 0 {
-						idx++
-						list = append(list, Display{
-							ID:     idx,
-							Name:   m[1],
-							Main:   m[2] == "primary" || idx == 1,
-							Rect:   Rect{X: x, Y: y, W: w, H: ht},
-							Pixels: 1.0,
-						})
-					}
+	h.mu.Lock()
+	if len(h.cachedDisps) > 0 && time.Since(h.dispsAt) < 2*time.Second {
+		cp := slices.Clone(h.cachedDisps)
+		h.mu.Unlock()
+		return cp
+	}
+	h.mu.Unlock()
+
+	var list []Display
+	if runtime.GOOS == "darwin" {
+		list = queryDarwinDisplaysJXA()
+	} else if runtime.GOOS == "linux" {
+		list = queryLinuxDisplays()
+	}
+	if len(list) == 0 {
+		list = []Display{{
+			ID:     1,
+			Name:   "Display 1",
+			Main:   true,
+			Rect:   Rect{X: 0, Y: 0, W: 1920, H: 1080},
+			Pixels: 1.0,
+		}}
+	}
+
+	h.mu.Lock()
+	h.cachedDisps = slices.Clone(list)
+	h.dispsAt = time.Now()
+	h.mu.Unlock()
+	return list
+}
+
+func queryDarwinDisplaysJXA() []Display {
+	if _, err := exec.LookPath("osascript"); err != nil {
+		return nil
+	}
+	const jxa = `
+ObjC.import('AppKit');
+var screens = $.NSScreen.screens;
+var n = screens.count;
+var out = [];
+var mainH = n > 0 ? screens.objectAtIndex(0).frame.size.height : 0;
+for (var i = 0; i < n; i++) {
+  var s = screens.objectAtIndex(i);
+  var f = s.frame;
+  var scale = s.backingScaleFactor || 1.0;
+  var name = s.localizedName ? ObjC.unwrap(s.localizedName) : ('Display ' + (i + 1));
+  out.push({
+    id: i + 1,
+    name: name,
+    main: i === 0,
+    x: f.origin.x,
+    y: mainH - (f.origin.y + f.size.height),
+    w: f.size.width,
+    h: f.size.height,
+    pixels: scale
+  });
+}
+JSON.stringify(out);`
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	raw, err := exec.CommandContext(ctx, "osascript", "-l", "JavaScript", "-e", jxa).Output()
+	if err != nil {
+		return nil
+	}
+	var parsed []struct {
+		ID     uint32  `json:"id"`
+		Name   string  `json:"name"`
+		Main   bool    `json:"main"`
+		X      float64 `json:"x"`
+		Y      float64 `json:"y"`
+		W      float64 `json:"w"`
+		H      float64 `json:"h"`
+		Pixels float64 `json:"pixels"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(raw), &parsed) != nil || len(parsed) == 0 {
+		return nil
+	}
+	out := make([]Display, 0, len(parsed))
+	for _, item := range parsed {
+		if item.W > 0 && item.H > 0 {
+			px := item.Pixels
+			if px <= 0 {
+				px = 1.0
+			}
+			out = append(out, Display{
+				ID:     item.ID,
+				Name:   item.Name,
+				Main:   item.Main,
+				Rect:   Rect{X: item.X, Y: item.Y, W: item.W, H: item.H},
+				Pixels: px,
+			})
+		}
+	}
+	return out
+}
+
+func queryLinuxDisplays() []Display {
+	if xrandr, err := exec.LookPath("xrandr"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		out, err := exec.CommandContext(ctx, xrandr, "--current").Output()
+		cancel()
+		if err == nil {
+			var list []Display
+			var idx uint32
+			for _, m := range xrandrMonRe.FindAllStringSubmatch(string(out), -1) {
+				w, _ := strconv.ParseFloat(m[3], 64)
+				ht, _ := strconv.ParseFloat(m[4], 64)
+				x, _ := strconv.ParseFloat(m[5], 64)
+				y, _ := strconv.ParseFloat(m[6], 64)
+				if w > 0 && ht > 0 {
+					idx++
+					list = append(list, Display{
+						ID:     idx,
+						Name:   m[1],
+						Main:   m[2] == "primary" || idx == 1,
+						Rect:   Rect{X: x, Y: y, W: w, H: ht},
+						Pixels: 1.0,
+					})
 				}
-				if len(list) > 0 {
-					return list
-				}
+			}
+			if len(list) > 0 {
+				return list
 			}
 		}
 	}
-	return []Display{{
-		ID:     1,
-		Name:   "Display 1",
-		Main:   true,
-		Rect:   Rect{X: 0, Y: 0, W: 1920, H: 1080},
-		Pixels: 1.0,
-	}}
+	// Wayland fallback via wlr-randr
+	if wlr, err := exec.LookPath("wlr-randr"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		out, err := exec.CommandContext(ctx, wlr).Output()
+		cancel()
+		if err == nil {
+			var list []Display
+			var cur *Display
+			for _, line := range strings.Split(string(out), "\n") {
+				if m := wlrRandrHdrRe.FindStringSubmatch(line); m != nil {
+					if cur != nil && cur.W > 0 && cur.H > 0 {
+						list = append(list, *cur)
+					}
+					id := uint32(len(list) + 1)
+					cur = &Display{ID: id, Name: m[1], Main: id == 1, Pixels: 1.0}
+					continue
+				}
+				if cur == nil {
+					continue
+				}
+				if m := wlrRandrCurRe.FindStringSubmatch(line); m != nil {
+					cur.W, _ = strconv.ParseFloat(m[1], 64)
+					cur.H, _ = strconv.ParseFloat(m[2], 64)
+				} else if m := wlrRandrPosRe.FindStringSubmatch(line); m != nil {
+					cur.X, _ = strconv.ParseFloat(m[1], 64)
+					cur.Y, _ = strconv.ParseFloat(m[2], 64)
+				}
+			}
+			if cur != nil && cur.W > 0 && cur.H > 0 {
+				list = append(list, *cur)
+			}
+			if len(list) > 0 {
+				return list
+			}
+		}
+	}
+	return nil
 }
 
 func captureUnixScreenRGBA(ctx context.Context, r Rect) (*image.RGBA, error) {
@@ -115,10 +256,12 @@ func captureUnixScreenRGBA(ctx context.Context, r Rect) (*image.RGBA, error) {
 	defer os.Remove(tmp)
 
 	var captured bool
+	var usedRegionCrop bool
 	if runtime.GOOS == "darwin" {
 		args := []string{"-x", "-t", "png"}
 		if r.W > 0 && r.H > 0 {
 			args = append(args, "-R", fmt.Sprintf("%.0f,%.0f,%.0f,%.0f", r.X, r.Y, r.W, r.H))
+			usedRegionCrop = true
 		}
 		args = append(args, tmp)
 		if exec.CommandContext(ctx, "screencapture", args...).Run() == nil {
@@ -130,6 +273,7 @@ func captureUnixScreenRGBA(ctx context.Context, r Rect) (*image.RGBA, error) {
 			args := []string{tmp}
 			if r.W > 0 && r.H > 0 {
 				args = []string{"-g", geom, tmp}
+				usedRegionCrop = true
 			}
 			if exec.CommandContext(ctx, bin, args...).Run() == nil {
 				captured = true
@@ -169,16 +313,18 @@ func captureUnixScreenRGBA(ctx context.Context, r Rect) (*image.RGBA, error) {
 		return nil, err
 	}
 	rgba := ImageToRGBA(img)
-	// Crop to display rect on X11 root captures when display is a sub-rectangle
-	if runtime.GOOS != "darwin" && rgba != nil && r.W > 0 && r.H > 0 {
+	// Crop to target display rect on full virtual-root X11 captures (scrot / import / gnome-screenshot).
+	if !usedRegionCrop && runtime.GOOS != "darwin" && rgba != nil && r.W > 0 && r.H > 0 {
 		sub := image.Rect(int(r.X), int(r.Y), int(r.X+r.W), int(r.Y+r.H)).Intersect(rgba.Bounds())
 		if !sub.Empty() && sub != rgba.Bounds() {
 			cropped := image.NewRGBA(image.Rect(0, 0, sub.Dx(), sub.Dy()))
-			ScaleRGBAInto(cropped, cropped.Bounds(), &image.RGBA{
-				Pix:    rgba.Pix,
-				Stride: rgba.Stride,
-				Rect:   rgba.Rect,
-			})
+			rowBytes := sub.Dx() * 4
+			for y := 0; y < sub.Dy(); y++ {
+				srcOff := (sub.Min.Y+y-rgba.Rect.Min.Y)*rgba.Stride + (sub.Min.X-rgba.Rect.Min.X)*4
+				dstOff := y * cropped.Stride
+				copy(cropped.Pix[dstOff:dstOff+rowBytes], rgba.Pix[srcOff:srcOff+rowBytes])
+			}
+			rgba = cropped
 		}
 	}
 	return rgba, nil
@@ -193,7 +339,7 @@ func (h *unixHost) StartScreen(d Display, f Frame, beside []Thumb, _, _ int, _ [
 		return err
 	}
 	now := time.Now()
-	if d.W != float64(raw.Bounds().Dx()) && len(beside) == 0 {
+	if runtime.GOOS != "darwin" && d.W != float64(raw.Bounds().Dx()) && len(beside) == 0 {
 		d.W = float64(raw.Bounds().Dx())
 		d.H = float64(raw.Bounds().Dy())
 	}
@@ -443,7 +589,16 @@ func (h *unixHost) StartTap() error                     { return nil }
 func (h *unixHost) StopTap()                            {}
 func (h *unixHost) Over(_, _ float64, _ []uint32) bool  { return false }
 func (h *unixHost) Under(_, _ float64, _ []uint32) bool { return false }
-func (h *unixHost) LetGo()                              {}
+func (h *unixHost) LetGo() {
+	h.mu.Lock()
+	btn := h.btnDown
+	x, y := h.cursorX, h.cursorY
+	h.btnDown = ""
+	h.mu.Unlock()
+	if btn != "" {
+		_ = h.Button(btn, false, x, y, 1, 0)
+	}
+}
 
 func (h *unixHost) Still(ctx context.Context, quiet, most time.Duration) ([]byte, time.Time, error) {
 	if quiet > 0 || most > 0 {
@@ -472,8 +627,46 @@ func (h *unixHost) Inspect(_ Frame, _ []Thumb) ([]byte, time.Time, error) {
 	return nil, time.Time{}, errors.New("H.264 inspect unsupported in pure-Go Unix fallback")
 }
 
+func darwinCGFlags(m Mod) uint64 {
+	var f uint64
+	if m&ModShift != 0 {
+		f |= 1 << 17
+	}
+	if m&ModControl != 0 {
+		f |= 1 << 18
+	}
+	if m&ModOption != 0 {
+		f |= 1 << 19
+	}
+	if m&ModCmd != 0 {
+		f |= 1 << 20
+	}
+	return f
+}
+
+func runDarwinJXA(script string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "osascript", "-l", "JavaScript", "-e", script).Output()
+}
+
 func (h *unixHost) Cursor() (float64, float64) {
-	if runtime.GOOS == "linux" {
+	switch runtime.GOOS {
+	case "darwin":
+		out, err := runDarwinJXA(`ObjC.import('CoreGraphics'); var e = $.CGEventCreate(null); var p = $.CGEventGetLocation(e); JSON.stringify({x:p.x, y:p.y});`)
+		if err == nil {
+			var pt struct {
+				X float64 `json:"x"`
+				Y float64 `json:"y"`
+			}
+			if json.Unmarshal(bytes.TrimSpace(out), &pt) == nil {
+				h.mu.Lock()
+				h.cursorX, h.cursorY = pt.X, pt.Y
+				h.mu.Unlock()
+				return pt.X, pt.Y
+			}
+		}
+	case "linux":
 		if bin, err := exec.LookPath("xdotool"); err == nil {
 			out, err := exec.Command(bin, "getmouselocation", "--shell").Output()
 			if err == nil {
@@ -494,22 +687,89 @@ func (h *unixHost) Cursor() (float64, float64) {
 	return h.cursorX, h.cursorY
 }
 
-func (h *unixHost) Move(x, y float64, _ string, _ Mod) error {
+func (h *unixHost) Move(x, y float64, button string, mods Mod) error {
 	h.mu.Lock()
 	h.cursorX, h.cursorY = x, y
+	held := button
+	if held == "" {
+		held = h.btnDown
+	}
 	h.mu.Unlock()
-	if runtime.GOOS == "linux" {
+
+	ix, iy := int(math.Round(x)), int(math.Round(y))
+	switch runtime.GOOS {
+	case "darwin":
+		evType, cgBtn := "kCGEventMouseMoved", "kCGMouseButtonLeft"
+		switch held {
+		case "left":
+			evType, cgBtn = "kCGEventLeftMouseDragged", "kCGMouseButtonLeft"
+		case "right":
+			evType, cgBtn = "kCGEventRightMouseDragged", "kCGMouseButtonRight"
+		case "middle":
+			evType, cgBtn = "kCGEventOtherMouseDragged", "kCGMouseButtonCenter"
+		}
+		jxa := fmt.Sprintf(`ObjC.import('CoreGraphics'); var pt = $.CGPointMake(%d, %d); var ev = $.CGEventCreateMouseEvent(null, $.%s, pt, $.%s); $.CGEventSetFlags(ev, %d); $.CGEventPost($.kCGHIDEventTap, ev); "ok";`,
+			ix, iy, evType, cgBtn, darwinCGFlags(mods))
+		_, err := runDarwinJXA(jxa)
+		return err
+	case "linux":
 		if bin, err := exec.LookPath("xdotool"); err == nil {
-			return exec.Command(bin, "mousemove", strconv.Itoa(int(math.Round(x))), strconv.Itoa(int(math.Round(y)))).Run()
+			return exec.Command(bin, "mousemove", strconv.Itoa(ix), strconv.Itoa(iy)).Run()
+		}
+		if bin, err := exec.LookPath("ydotool"); err == nil {
+			return exec.Command(bin, "mousemove", "--absolute", "-x", strconv.Itoa(ix), "-y", strconv.Itoa(iy)).Run()
 		}
 	}
 	return nil
 }
 
-func (h *unixHost) Button(button string, down bool, x, y float64, _ int, _ Mod) error {
-	_ = h.Move(x, y, "", 0)
-	if runtime.GOOS == "linux" {
+func (h *unixHost) Button(button string, down bool, x, y float64, clicks int, mods Mod) error {
+	if button == "" {
+		button = "left"
+	}
+	if clicks < 1 {
+		clicks = 1
+	}
+	h.mu.Lock()
+	h.cursorX, h.cursorY = x, y
+	if down {
+		h.btnDown = button
+	} else if h.btnDown == button {
+		h.btnDown = ""
+	}
+	h.mu.Unlock()
+
+	ix, iy := int(math.Round(x)), int(math.Round(y))
+	switch runtime.GOOS {
+	case "darwin":
+		evType, cgBtn := "kCGEventLeftMouseUp", "kCGMouseButtonLeft"
+		switch button {
+		case "right":
+			cgBtn = "kCGMouseButtonRight"
+			if down {
+				evType = "kCGEventRightMouseDown"
+			} else {
+				evType = "kCGEventRightMouseUp"
+			}
+		case "middle":
+			cgBtn = "kCGMouseButtonCenter"
+			if down {
+				evType = "kCGEventOtherMouseDown"
+			} else {
+				evType = "kCGEventOtherMouseUp"
+			}
+		default:
+			if down {
+				evType = "kCGEventLeftMouseDown"
+			}
+		}
+		jxa := fmt.Sprintf(`ObjC.import('CoreGraphics'); var pt = $.CGPointMake(%d, %d); var ev = $.CGEventCreateMouseEvent(null, $.%s, pt, $.%s); $.CGEventSetIntegerValueField(ev, $.kCGMouseEventClickState, %d); $.CGEventSetFlags(ev, %d); $.CGEventPost($.kCGHIDEventTap, ev); "ok";`,
+			ix, iy, evType, cgBtn, clicks, darwinCGFlags(mods))
+		_, err := runDarwinJXA(jxa)
+		return err
+	case "linux":
 		if bin, err := exec.LookPath("xdotool"); err == nil {
+			_ = exec.Command(bin, "mousemove", strconv.Itoa(ix), strconv.Itoa(iy)).Run()
 			b := "1"
 			if button == "middle" {
 				b = "2"
@@ -522,12 +782,36 @@ func (h *unixHost) Button(button string, down bool, x, y float64, _ int, _ Mod) 
 			}
 			return exec.Command(bin, act, b).Run()
 		}
+		if bin, err := exec.LookPath("ydotool"); err == nil {
+			_ = exec.Command(bin, "mousemove", "--absolute", "-x", strconv.Itoa(ix), "-y", strconv.Itoa(iy)).Run()
+			// ydotool click bitmasks: 0x40 down, 0x80 up; 0x00 left, 0x01 right, 0x02 middle
+			code := 0x00
+			if button == "right" {
+				code = 0x01
+			} else if button == "middle" {
+				code = 0x02
+			}
+			if down {
+				code |= 0x40
+			} else {
+				code |= 0x80
+			}
+			return exec.Command(bin, "click", fmt.Sprintf("0x%02x", code)).Run()
+		}
 	}
 	return nil
 }
 
-func (h *unixHost) Scroll(_, dy float64, _ Mod) error {
-	if runtime.GOOS == "linux" {
+func (h *unixHost) Scroll(dx, dy float64, mods Mod) error {
+	switch runtime.GOOS {
+	case "darwin":
+		wheelY := -int(math.Round(dy))
+		wheelX := -int(math.Round(dx))
+		jxa := fmt.Sprintf(`ObjC.import('CoreGraphics'); var ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitPixel, 2, %d, %d); $.CGEventSetFlags(ev, %d); $.CGEventPost($.kCGHIDEventTap, ev); "ok";`,
+			wheelY, wheelX, darwinCGFlags(mods))
+		_, err := runDarwinJXA(jxa)
+		return err
+	case "linux":
 		if bin, err := exec.LookPath("xdotool"); err == nil {
 			b := "5"
 			if dy < 0 {
@@ -535,46 +819,112 @@ func (h *unixHost) Scroll(_, dy float64, _ Mod) error {
 			}
 			return exec.Command(bin, "click", b).Run()
 		}
+		if bin, err := exec.LookPath("ydotool"); err == nil {
+			steps := -int(math.Round(dy / 30.0))
+			if steps == 0 {
+				if dy < 0 {
+					steps = 1
+				} else {
+					steps = -1
+				}
+			}
+			return exec.Command(bin, "mousemove", "-w", "-y", strconv.Itoa(steps)).Run()
+		}
 	}
 	return nil
 }
 
-func (h *unixHost) Key(k Key, down bool, _ Mod) error {
-	if runtime.GOOS == "linux" {
+func (h *unixHost) Key(k Key, down bool, mods Mod) error {
+	switch runtime.GOOS {
+	case "darwin":
+		downBool := "false"
+		if down {
+			downBool = "true"
+		}
+		jxa := fmt.Sprintf(`ObjC.import('CoreGraphics'); var ev = $.CGEventCreateKeyboardEvent(null, %d, %s); $.CGEventSetFlags(ev, %d); $.CGEventPost($.kCGHIDEventTap, ev); "ok";`,
+			k.Code, downBool, darwinCGFlags(mods|k.Mod))
+		_, err := runDarwinJXA(jxa)
+		return err
+	case "linux":
+		name := x11KeyName(k.Code)
+		if name == "" {
+			return nil
+		}
 		if bin, err := exec.LookPath("xdotool"); err == nil {
-			name := x11KeyName(k.Code)
-			if name == "" {
-				return nil
-			}
 			act := "keyup"
 			if down {
 				act = "keydown"
 			}
 			return exec.Command(bin, act, name).Run()
 		}
+		if down && os.Getenv("WAYLAND_DISPLAY") != "" {
+			if bin, err := exec.LookPath("wtype"); err == nil {
+				return exec.Command(bin, "-k", name).Run()
+			}
+		}
 	}
 	return nil
 }
 
-func (h *unixHost) Press(k Key, _ Mod, text string) error {
-	if text != "" {
+func (h *unixHost) Press(k Key, mods Mod, text string) error {
+	if text != "" && mods == 0 {
 		return h.Type(text)
 	}
-	if err := h.Key(k, true, 0); err != nil {
+	if err := h.Key(k, true, mods); err != nil {
 		return err
 	}
 	time.Sleep(pressed)
-	return h.Key(k, false, 0)
+	return h.Key(k, false, mods)
 }
 
 func (h *unixHost) Type(text string) error {
-	if runtime.GOOS == "linux" {
+	if text == "" {
+		return nil
+	}
+	switch runtime.GOOS {
+	case "linux":
+		if os.Getenv("WAYLAND_DISPLAY") != "" {
+			if bin, err := exec.LookPath("wtype"); err == nil {
+				if exec.Command(bin, "--", text).Run() == nil {
+					return nil
+				}
+			}
+		}
 		if bin, err := exec.LookPath("xdotool"); err == nil {
 			return exec.Command(bin, "type", "--clearmodifiers", "--delay", "2", "--", text).Run()
 		}
-	} else if runtime.GOOS == "darwin" {
-		escaped := strings.ReplaceAll(strings.ReplaceAll(text, `\`, `\\`), `"`, `\"`)
-		return exec.Command("osascript", "-e", fmt.Sprintf(`tell application "System Events" to keystroke "%s"`, escaped)).Run()
+	case "darwin":
+		pureASCII := true
+		for i := 0; i < len(text); i++ {
+			c := text[i]
+			if c < 0x20 || c >= 0x7f {
+				pureASCII = false
+				break
+			}
+		}
+		if pureASCII {
+			escaped := strings.ReplaceAll(strings.ReplaceAll(text, `\`, `\\`), `"`, `\"`)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return exec.CommandContext(ctx, "osascript", "-e", fmt.Sprintf(`tell application "System Events" to keystroke "%s"`, escaped)).Run()
+		}
+		// Full UTF-8 / CJK / multiline paste with clipboard preservation
+		prevClip, prevErr := exec.Command("pbpaste").Output()
+		cpCmd := exec.Command("pbcopy")
+		cpCmd.Stdin = strings.NewReader(text)
+		if err := cpCmd.Run(); err != nil {
+			return err
+		}
+		// Cmd+V is macOS virtual keycode 9 with kCGEventFlagMaskCommand (1<<20)
+		_, err := runDarwinJXA(`ObjC.import('CoreGraphics'); var d = $.CGEventCreateKeyboardEvent(null, 9, true); $.CGEventSetFlags(d, 1048576); $.CGEventPost($.kCGHIDEventTap, d); var u = $.CGEventCreateKeyboardEvent(null, 9, false); $.CGEventSetFlags(u, 1048576); $.CGEventPost($.kCGHIDEventTap, u); "ok";`)
+		if prevErr == nil {
+			time.AfterFunc(90*time.Millisecond, func() {
+				rc := exec.Command("pbcopy")
+				rc.Stdin = bytes.NewReader(prevClip)
+				_ = rc.Run()
+			})
+		}
+		return err
 	}
 	return nil
 }

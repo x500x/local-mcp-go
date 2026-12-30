@@ -81,11 +81,12 @@ func PackageName(spec string) string {
 		}
 	}
 	if isLikelyLocalPath(s) {
-		abs, err := filepath.Abs(s)
+		exp := core.ExpandHome(s)
+		abs, err := filepath.Abs(exp)
 		if err == nil {
 			return filepath.Clean(abs)
 		}
-		return filepath.Clean(s)
+		return filepath.Clean(exp)
 	}
 	// npm spec: strip trailing @version (preserving leading @scope/)
 	if strings.HasPrefix(s, "@") {
@@ -149,13 +150,13 @@ func ShortName(spec string) string {
 }
 
 func isLikelyLocalPath(spec string) bool {
-	if strings.HasPrefix(spec, ".") || strings.HasPrefix(spec, "/") || strings.HasPrefix(spec, `\`) {
+	if strings.HasPrefix(spec, ".") || strings.HasPrefix(spec, "/") || strings.HasPrefix(spec, `\`) || strings.HasPrefix(spec, "~/") || strings.HasPrefix(spec, `~\`) {
 		return true
 	}
 	if len(spec) >= 3 && ((spec[0] >= 'A' && spec[0] <= 'Z') || (spec[0] >= 'a' && spec[0] <= 'z')) && spec[1] == ':' && (spec[2] == '\\' || spec[2] == '/') {
 		return true
 	}
-	if _, err := os.Stat(spec); err == nil {
+	if _, err := os.Stat(core.ExpandHome(spec)); err == nil {
 		return true
 	}
 	return false
@@ -233,7 +234,7 @@ func ResolveOrInstall(ctx context.Context, pluginsRoot, rawSpec string, hideWind
 
 	// 1. Local directory or JS/MJS file
 	if isLikelyLocalPath(spec) {
-		abs, aerr := filepath.Abs(spec)
+		abs, aerr := filepath.Abs(core.ExpandHome(spec))
 		if aerr != nil {
 			return "", "", "", aerr
 		}
@@ -306,9 +307,9 @@ func ResolveOrInstall(ctx context.Context, pluginsRoot, rawSpec string, hideWind
 	_ = os.WriteFile(filepath.Join(dest, "package.json"), []byte(initPkg), 0o644)
 
 	var cmd *exec.Cmd
-	if bunBin, berr := exec.LookPath("bun"); berr == nil {
+	if bunBin := lookupToolBinary("bun"); bunBin != "" {
 		cmd = exec.CommandContext(ctx, bunBin, "add", "--ignore-scripts", spec)
-	} else if npmBin, nerr := exec.LookPath("npm"); nerr == nil {
+	} else if npmBin := lookupToolBinary("npm"); npmBin != "" {
 		cmd = exec.CommandContext(ctx, npmBin, "install", "--no-audit", "--no-fund", "--ignore-scripts", spec)
 	} else {
 		return "", "", "", errors.New("npm or bun is required to install npm package plugins")
@@ -340,9 +341,9 @@ func installNodeDepsIfNeeded(ctx context.Context, dir string, hideWindows bool) 
 		return
 	}
 	var cmd *exec.Cmd
-	if bunBin, berr := exec.LookPath("bun"); berr == nil {
+	if bunBin := lookupToolBinary("bun"); bunBin != "" {
 		cmd = exec.CommandContext(ctx, bunBin, "install", "--production", "--ignore-scripts")
-	} else if npmBin, nerr := exec.LookPath("npm"); nerr == nil {
+	} else if npmBin := lookupToolBinary("npm"); npmBin != "" {
 		cmd = exec.CommandContext(ctx, npmBin, "install", "--omit=dev", "--no-audit", "--no-fund", "--ignore-scripts")
 	} else {
 		return

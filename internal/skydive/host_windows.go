@@ -1303,9 +1303,8 @@ func currentWinMods() Mod {
 
 func getMouseHookCallback() uintptr {
 	mouseHookOnce.Do(func() {
-		mouseHookCB = syscall.NewCallback(func(nCode int, wParam uintptr, lParam uintptr) uintptr {
-			if nCode >= 0 && lParam != 0 {
-				ms := (*wMsLLHookStruct)(unsafe.Pointer(lParam))
+		mouseHookCB = syscall.NewCallback(func(nCode int, wParam uintptr, ms *wMsLLHookStruct) uintptr {
+			if nCode >= 0 && ms != nil {
 				if ms.DwExtraInfo != skydiveWinMagic && (ms.Flags&llmhfInjected) == 0 {
 					if h := activeTapHost.Load(); h != nil && h.eng != nil {
 						var kind UserKind
@@ -1334,7 +1333,7 @@ func getMouseHookCallback() uintptr {
 					}
 				}
 			}
-			ret, _, _ := pCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+			ret, _, _ := pCallNextHookEx.Call(0, uintptr(nCode), wParam, uintptr(unsafe.Pointer(ms)))
 			return ret
 		})
 	})
@@ -1343,9 +1342,8 @@ func getMouseHookCallback() uintptr {
 
 func getKbdHookCallback() uintptr {
 	kbdHookOnce.Do(func() {
-		kbdHookCB = syscall.NewCallback(func(nCode int, wParam uintptr, lParam uintptr) uintptr {
-			if nCode >= 0 && lParam != 0 && (wParam == wmKeyDown || wParam == wmSysKeyDown) {
-				kb := (*wKbdLLHookStruct)(unsafe.Pointer(lParam))
+		kbdHookCB = syscall.NewCallback(func(nCode int, wParam uintptr, kb *wKbdLLHookStruct) uintptr {
+			if nCode >= 0 && kb != nil && (wParam == wmKeyDown || wParam == wmSysKeyDown) {
 				if kb.DwExtraInfo != skydiveWinMagic && (kb.Flags&llkhfInjected) == 0 {
 					if h := activeTapHost.Load(); h != nil && h.eng != nil {
 						vk := uint16(kb.VkCode & 0xFF)
@@ -1362,7 +1360,7 @@ func getKbdHookCallback() uintptr {
 					}
 				}
 			}
-			ret, _, _ := pCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+			ret, _, _ := pCallNextHookEx.Call(0, uintptr(nCode), wParam, uintptr(unsafe.Pointer(kb)))
 			return ret
 		})
 	})

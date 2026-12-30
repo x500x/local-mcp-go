@@ -111,15 +111,39 @@ func NewHost(runtimeDir, workDir string, hideWindows func() bool, onLog func(lev
 	}
 }
 
-// DetectJSRuntime locates `bun` or `node` on PATH.
+// DetectJSRuntime locates `bun` or `node` on PATH or standard platform install directories
+// (so macOS GUI/.app LaunchAgents, Linux systemd services, Android Termux, and Windows tray runs still find Node/Bun).
 func DetectJSRuntime() (name string, binPath string, err error) {
-	if p, berr := exec.LookPath("bun"); berr == nil {
+	if p := lookupToolBinary("bun"); p != "" {
 		return "bun", p, nil
 	}
-	if p, nerr := exec.LookPath("node"); nerr == nil {
+	if p := lookupToolBinary("node"); p != "" {
 		return "node", p, nil
 	}
 	return "", "", errors.New("neither node nor bun was found on PATH (install Node.js >= 18 or Bun to run JS/ESM plugins)")
+}
+
+func lookupToolBinary(base string) string {
+	if p, err := exec.LookPath(base); err == nil && p != "" {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, ".bun", "bin", base),
+		filepath.Join(home, ".volta", "bin", base),
+		filepath.Join(home, ".local", "share", "fnm", "aliases", "default", "bin", base),
+		filepath.Join("/opt/homebrew/bin", base),
+		filepath.Join("/usr/local/bin", base),
+		filepath.Join("/data/data/com.termux/files/usr/bin", base),
+		filepath.Join(`C:\Program Files\nodejs`, base+".exe"),
+		filepath.Join(`C:\Program Files\nodejs`, base+".cmd"),
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return ""
 }
 
 func (h *Host) ensureStartedLocked() error {

@@ -54,7 +54,12 @@ func (h *androidHost) bridgeToken() string {
 	return strings.TrimSpace(os.Getenv("LOCAL_MCP_ANDROID_BRIDGE_TOKEN"))
 }
 
-func (h *androidHost) Permission(_ Permission, _ bool) Grant { return Granted }
+func (h *androidHost) Permission(p Permission, _ bool) Grant {
+	if p == Microphone {
+		return Denied
+	}
+	return Granted
+}
 
 func (h *androidHost) Displays() []Display {
 	h.mu.Lock()
@@ -173,7 +178,9 @@ func (h *androidHost) bridgeAct(payload map[string]any) error {
 		return errors.New("no android bridge")
 	}
 	b, _ := json.Marshal(payload)
-	req, err := http.NewRequest(http.MethodPost, u+"/act", bytes.NewReader(b))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u+"/act", bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
