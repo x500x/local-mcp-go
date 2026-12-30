@@ -3,8 +3,11 @@ package tools
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -46,6 +49,7 @@ var computerCoreFields = []string{
 	"x", "y", "x2", "y2", "dx", "dy", "w", "h", "radius", "button",
 	"text", "keys", "key", "holdMs",
 	"restoreClipboard", "tool", "wait_ms",
+	"includeImage", "includeBase64", "includeUiTree", "maxWidth", "savePath",
 	"display", "include_strip", "wait_still", "still_quiet_ms", "still_timeout_ms", "capture", "capture_still",
 	"shape", "points", "color", "stroke", "fill", "line_width", "commands",
 	"speed", "yield_on_human",
@@ -84,10 +88,23 @@ func ResolveComputerBatchSteps(args map[string]any) ([]any, bool) {
 	return nil, false
 }
 
+func stepHasSavePath(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	if strings.TrimSpace(strArg(m, "savePath")) != "" {
+		return true
+	}
+	if extra, ok := m["arguments"].(map[string]any); ok && strings.TrimSpace(strArg(extra, "savePath")) != "" {
+		return true
+	}
+	return false
+}
+
 // IsReadOnlyComputerCall reports whether a computer tool invocation (single action or batch)
 // performs strictly read-only operations. Rejects write, unknown, empty, oversized, or nested batches.
 func IsReadOnlyComputerCall(args map[string]any) bool {
-	if args == nil {
+	if args == nil || stepHasSavePath(args) {
 		return false
 	}
 	action := strings.TrimSpace(strArg(args, "action"))
@@ -101,7 +118,7 @@ func IsReadOnlyComputerCall(args map[string]any) bool {
 		}
 		for _, item := range rawSteps {
 			stepMap, ok := item.(map[string]any)
-			if !ok {
+			if !ok || stepHasSavePath(stepMap) {
 				return false
 			}
 			if _, nestedSteps := stepMap["steps"]; nestedSteps {
@@ -181,7 +198,40 @@ func validateComputerMergedArgs(merged map[string]any) error {
 			return fmt.Errorf("still_timeout_ms must be between 0 and %d", maxComputerStillTimeoutMs)
 		}
 	}
+	if _, exists := merged["maxWidth"]; exists {
+		mw := intArg(merged, "maxWidth", -1)
+		if mw != 0 && (mw < 320 || mw > 4096) {
+			return fmt.Errorf("maxWidth must be between 320 and 4096")
+		}
+	}
 	return nil
+}
+
+func formatComputerMediaResult(mimeType, imgB64 string, metaObj any, merged map[string]any, savedPath string) core.ToolResult {
+	includeImage := boolArg(merged, "includeImage", true)
+	includeBase64 := boolArg(merged, "includeBase64", false)
+	rawBytes, _ := base64.StdEncoding.DecodeString(imgB64)
+	metaMap := map[string]any{}
+	if b, err := json.Marshal(metaObj); err == nil {
+		_ = json.Unmarshal(b, &metaMap)
+	}
+	if mimeType != "" {
+		metaMap["mimeType"] = mimeType
+	}
+	if len(rawBytes) > 0 {
+		metaMap["imageBytes"] = len(rawBytes)
+	}
+	if savedPath != "" {
+		metaMap["savedPath"] = savedPath
+	}
+	if includeBase64 && imgB64 != "" {
+		metaMap["dataBase64"] = imgB64
+	}
+	metaBytes, _ := json.Marshal(metaMap)
+	if !includeImage {
+		return core.TextResult(string(metaBytes))
+	}
+	return core.ImageResult(mimeType, imgB64, string(metaBytes))
 }
 
 func shouldUseSkydiveCapture(merged map[string]any) bool {
@@ -413,8 +463,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				return core.ErrorResult(err)
 			}
 			if wantCapture {
-				metaBytes, _ := json.Marshal(frame)
-				return core.ImageResult(frame.MimeType, frame.ImageBase64, string(metaBytes))
+				return formatComputerMediaResult(frame.MimeType, frame.ImageBase64, frame, merged, "")
 			}
 			return core.JSONResult(map[string]any{
 				"ok":            true,
@@ -454,8 +503,31 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					if cerr != nil {
 						return core.ErrorResult(cerr)
 					}
-					metaBytes, _ := json.Marshal(frame)
-					return core.ImageResult(frame.MimeType, frame.ImageBase64, string(metaBytes))
+					savedPath := ""
+					if rawSave := strings.TrimSpace(strArg(merged, "savePath")); rawSave != "" {
+						if !cfg.State().AllowWrites {
+							return core.ErrorResult(fmt.Errorf("writes are disabled (ALLOW_WRITES=0)"))
+						}
+						if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+							return core.ErrorResult(err)
+						}
+						target, perr := cfg.ResolveAllowedPath(rawSave, false, "write")
+						if perr != nil {
+							return core.ErrorResult(perr)
+						}
+						imgBytes, derr := base64.StdEncoding.DecodeString(frame.ImageBase64)
+						if derr != nil {
+							return core.ErrorResult(fmt.Errorf("decode captured frame: %w", derr))
+						}
+						if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+							return core.ErrorResult(err)
+						}
+						if err := os.WriteFile(target, imgBytes, 0o644); err != nil {
+							return core.ErrorResult(err)
+						}
+						savedPath = target
+					}
+					return formatComputerMediaResult(frame.MimeType, frame.ImageBase64, frame, merged, savedPath)
 				}
 			}
 			payload := make(map[string]any, len(merged))
@@ -578,8 +650,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				imgB64 := res.StillBase64
 				mime := res.MimeType
 				res.StillBase64 = ""
-				metaBytes, _ := json.Marshal(res)
-				return core.ImageResult(mime, imgB64, string(metaBytes))
+				return formatComputerMediaResult(mime, imgB64, res, merged, "")
 			}
 			return core.JSONResult(res)
 
@@ -821,6 +892,11 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"restoreClipboard": map[string]any{"type": "boolean"},
 				"tool":             map[string]any{"type": "string"},
 				"wait_ms":          map[string]any{"type": "integer"},
+				"includeImage":     map[string]any{"type": "boolean", "description": "Include native MCP image block in screenshot response (default true)."},
+				"includeBase64":    map[string]any{"type": "boolean", "description": "Also include raw image dataBase64 in JSON metadata for text-only MCP channels (default false)."},
+				"includeUiTree":    map[string]any{"type": "boolean", "description": "On Android, include visible interactive UI elements with bounding boxes and tap coordinates (default true)."},
+				"maxWidth":         map[string]any{"type": "integer", "minimum": 320, "maximum": 4096, "description": "Optional max width in pixels to downscale the returned screenshot."},
+				"savePath":         map[string]any{"type": "string", "description": "Optional path inside allowed roots to save the captured screenshot."},
 				"display":          map[string]any{"type": "integer", "minimum": 0, "description": "Target display ID (0 = auto multi-display with right-edge thumbnail strip)."},
 				"include_strip":    map[string]any{"type": "boolean", "description": "Include Skydive's 128px right-edge multi-display thumbnail strip in screenshot/wait_still."},
 				"wait_still":       map[string]any{"type": "boolean", "description": "Wait for desktop frame stillness (ignoring cursor blink & spinners) before returning screenshot."},

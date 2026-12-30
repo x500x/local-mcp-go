@@ -41,6 +41,7 @@ type Server struct {
 	Sessions  *sessions.Index
 	Hub       *agents.Hub
 	Shares    *core.FileShareManager
+	Media     *core.EphemeralMediaCache
 	Tunnel    *core.TunnelManager
 	LocalTLS  *core.LocalTLSManager
 	Masking   *masking.Manager
@@ -65,6 +66,7 @@ func New(cfg *core.RuntimeConfig) *Server {
 		Auth:       core.NewAuthService(cfg),
 		Sessions:   sessions.NewIndex(cfg.State().ArtifactDir),
 		Shares:     core.NewFileShareManager(cfg),
+		Media:      core.NewEphemeralMediaCache(),
 		Tunnel:     core.NewTunnelManager(cfg),
 		LocalTLS:   core.NewLocalTLSManager(cfg),
 		Masking:    masking.NewManagerWithEnv(cfg.State().ArtifactDir, cfg.EnvLookup),
@@ -381,6 +383,31 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Short-lived in-memory MCP binary media capability URLs (<McpPath>/media/<token>/<filename> and <McpPath>?media=<token>)
+	// Placed under McpPath so reverse proxies forwarding only /mcp (e.g. Nginx/FRP/Cloudflare/Tailscale) route directly here.
+	if s.Media != nil {
+		mediaPrefix := strings.TrimRight(st.McpPath, "/") + "/media/"
+		if strings.HasPrefix(p, mediaPrefix) {
+			if r.Method == http.MethodOptions {
+				for k, v := range core.CORSHeaders() {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			rest := strings.TrimPrefix(p, mediaPrefix)
+			tok := strings.SplitN(rest, "/", 2)[0]
+			s.Media.ServeToken(w, r, tok)
+			return
+		}
+		if p == st.McpPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			if mediaTok := strings.TrimSpace(r.URL.Query().Get("media")); mediaTok != "" {
+				s.Media.ServeToken(w, r, mediaTok)
+				return
+			}
+		}
+	}
+
 	// Temporary shared file download links (/f/<token>/<filename>)
 	if strings.HasPrefix(p, "/f/") {
 		if s.PluginRT != nil && !s.PluginRT.Active("shares") {
@@ -523,7 +550,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			core.SendJSON(w, http.StatusUnsupportedMediaType, map[string]any{"error": "Expected application/json"}, core.CORSHeaders())
 			return
 		}
-		core.HandleMCPRPC(w, r, s.Registry, s.Auth, authCtx)
+		core.HandleMCPRPCWithMedia(w, r, s.Registry, s.Auth, authCtx, s.Media)
 
 	case http.MethodGet:
 		sid := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))

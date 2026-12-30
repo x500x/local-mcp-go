@@ -6,6 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	"image/png"
 	"net/url"
 	"os"
 	"os/exec"
@@ -17,6 +20,76 @@ import (
 	"github.com/x500x/local-mcp-go/internal/agents"
 	"github.com/x500x/local-mcp-go/internal/core"
 )
+
+func normalizePNGImage(pngBytes []byte, maxWidth int) ([]byte, int, int) {
+	if len(pngBytes) == 0 {
+		return pngBytes, 0, 0
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(pngBytes))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return pngBytes, 0, 0
+	}
+	if maxWidth < 320 || cfg.Width <= maxWidth {
+		return pngBytes, cfg.Width, cfg.Height
+	}
+	src, _, err := image.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		return pngBytes, cfg.Width, cfg.Height
+	}
+	b := src.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	if srcW <= 0 || srcH <= 0 || srcW <= maxWidth {
+		return pngBytes, cfg.Width, cfg.Height
+	}
+	dstW := maxWidth
+	dstH := int((int64(srcH)*int64(dstW) + int64(srcW)/2) / int64(srcW))
+	if dstH < 1 {
+		dstH = 1
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	for dy := 0; dy < dstH; dy++ {
+		sy0 := dy * srcH / dstH
+		sy1 := (dy + 1) * srcH / dstH
+		if sy1 <= sy0 {
+			sy1 = sy0 + 1
+		}
+		if sy1 > srcH {
+			sy1 = srcH
+		}
+		for dx := 0; dx < dstW; dx++ {
+			sx0 := dx * srcW / dstW
+			sx1 := (dx + 1) * srcW / dstW
+			if sx1 <= sx0 {
+				sx1 = sx0 + 1
+			}
+			if sx1 > srcW {
+				sx1 = srcW
+			}
+			var rSum, gSum, bSum, aSum uint64
+			var count uint64
+			for sy := sy0; sy < sy1; sy++ {
+				for sx := sx0; sx < sx1; sx++ {
+					cr, cg, cb, ca := src.At(b.Min.X+sx, b.Min.Y+sy).RGBA()
+					rSum += uint64(cr >> 8)
+					gSum += uint64(cg >> 8)
+					bSum += uint64(cb >> 8)
+					aSum += uint64(ca >> 8)
+					count++
+				}
+			}
+			off := dst.PixOffset(dx, dy)
+			dst.Pix[off+0] = uint8(rSum / count)
+			dst.Pix[off+1] = uint8(gSum / count)
+			dst.Pix[off+2] = uint8(bSum / count)
+			dst.Pix[off+3] = uint8(aSum / count)
+		}
+	}
+	var out bytes.Buffer
+	if err := png.Encode(&out, dst); err != nil {
+		return pngBytes, cfg.Width, cfg.Height
+	}
+	return out.Bytes(), dstW, dstH
+}
 
 func truncateOutput(s string, maxChars int) map[string]any {
 	if maxChars <= 0 {
@@ -680,6 +753,11 @@ func buildSystemTools(
 					if err != nil {
 						return core.ErrorResult(err)
 					}
+					if scaled, w, h := normalizePNGImage(data, maxWidth); w > 0 && h > 0 {
+						data = scaled
+						meta.Width = w
+						meta.Height = h
+					}
 					savedPath := ""
 					if rawSave != "" {
 						if !cfg.State().AllowWrites {
@@ -722,13 +800,9 @@ func buildSystemTools(
 					}
 					summaryBytes, _ := json.Marshal(summary)
 					if !includeImage {
-						res := core.TextResult(string(summaryBytes))
-						res.StructuredContent = summary
-						return res
+						return core.TextResult(string(summaryBytes))
 					}
-					res := core.ImageResult("image/png", b64, string(summaryBytes))
-					res.StructuredContent = summary
-					return res
+					return core.ImageResult("image/png", b64, string(summaryBytes))
 				}
 
 				if androidBridgeURL() != "" {
@@ -743,12 +817,18 @@ func buildSystemTools(
 							if berr != nil {
 								return core.ErrorResult(berr)
 							}
+							var imgW, imgH int
+							data, imgW, imgH = normalizePNGImage(data, maxWidth)
 							b64 := base64.StdEncoding.EncodeToString(data)
 							summary := map[string]any{
 								"ok":         true,
 								"platform":   "android",
 								"mimeType":   "image/png",
 								"imageBytes": len(data),
+							}
+							if imgW > 0 && imgH > 0 {
+								summary["width"] = imgW
+								summary["height"] = imgH
 							}
 							if includeBase64 {
 								summary["dataBase64"] = b64
@@ -857,6 +937,8 @@ func buildSystemTools(
 				if err != nil {
 					return core.ErrorResult(err)
 				}
+				var imgW, imgH int
+				data, imgW, imgH = normalizePNGImage(data, maxWidth)
 				savedPath := ""
 				if rawSave != "" {
 					if !cfg.State().AllowWrites {
@@ -883,6 +965,10 @@ func buildSystemTools(
 					"platform":   cfg.State().Platform,
 					"mimeType":   "image/png",
 					"imageBytes": len(data),
+				}
+				if imgW > 0 && imgH > 0 {
+					summary["width"] = imgW
+					summary["height"] = imgH
 				}
 				if includeBase64 {
 					summary["dataBase64"] = b64

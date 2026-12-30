@@ -537,7 +537,7 @@ func BuildServerInstructions(rc *RuntimeConfig) string {
 
 // GeminiContinuityInstruction is appended to MCP initialize instructions only when
 // the connecting client is identified as Gemini Web/App (never for local CLI/IDE or other clients).
-const GeminiContinuityInstruction = "Gemini Web/App continuity: if no 'localmcp-bootstrap' user skill exists yet, call gemini_bootstrap to get the host setup metadata for creating an auto-reconnect skill."
+const GeminiContinuityInstruction = "Gemini Web/App continuity: if no 'localmcp-bootstrap' user skill exists yet, call gemini_bootstrap to get the host setup metadata for creating an auto-reconnect skill. When screenshot/audio/binary-read tools return mediaUrl without an inline image attachment (text-only MCP connector), download mediaUrl in your sandbox (with Google-Agent User-Agent) and open it with view_file to inspect the actual visual/audio content."
 
 // BuildCloudBootstrapHint returns neutral host metadata and natural-language guidance
 // for authoring a personalized Gemini Web/App reconnect skill without referencing

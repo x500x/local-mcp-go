@@ -184,6 +184,12 @@ type MCPHandler interface {
 
 // HandleMCPRPC processes a JSON-RPC 2.0 single or batch POST request on /mcp.
 func HandleMCPRPC(w http.ResponseWriter, r *http.Request, handler MCPHandler, auth *AuthService, authCtx AuthContext) {
+	HandleMCPRPCWithMedia(w, r, handler, auth, authCtx, nil)
+}
+
+// HandleMCPRPCWithMedia processes a JSON-RPC 2.0 single or batch POST request on /mcp,
+// optionally minting short-lived /mcp/media/<token> capability URLs for binary media results.
+func HandleMCPRPCWithMedia(w http.ResponseWriter, r *http.Request, handler MCPHandler, auth *AuthService, authCtx AuthContext, media *EphemeralMediaCache) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, MaxRPCBodyBytes+1))
 	if err != nil {
 		SendJSON(w, http.StatusBadRequest, RPCResponse{
@@ -242,13 +248,31 @@ func HandleMCPRPC(w http.ResponseWriter, r *http.Request, handler MCPHandler, au
 
 	reqProto := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version"))
 	reqUA := strings.TrimSpace(r.Header.Get("User-Agent"))
+	if reqSessionID != "" && authCtx.SessionID == "" {
+		authCtx.SessionID = reqSessionID
+	}
+	if auth != nil && authCtx.ClientName == "" {
+		if reqSessionID != "" {
+			if sess, ok := auth.LookupMCPSession(reqSessionID); ok && sess.ClientName != "" {
+				authCtx.ClientName = sess.ClientName
+			}
+		}
+		if authCtx.ClientName == "" {
+			authCtx.ClientName = auth.LookupCallerClientName(authCtx)
+		}
+	}
+	baseMcpEndpoint := ""
+	if media != nil && auth != nil && auth.config != nil {
+		st := auth.config.State()
+		baseMcpEndpoint = strings.TrimRight(auth.PublicOrigin(r), "/") + st.PublicBasePath() + st.McpPath
+	}
 	responses := make([]RPCResponse, 0, len(reqs))
 	hasInitialize := false
 	for _, req := range reqs {
 		if req.Method == "initialize" {
 			hasInitialize = true
 		}
-		resp, isNotification, sessionID := dispatchSingleRPC(req, handler, auth, authCtx, reqProto, reqUA)
+		resp, isNotification, sessionID := dispatchSingleRPCWithMedia(req, handler, auth, authCtx, reqProto, reqUA, media, baseMcpEndpoint)
 		if sessionID != "" {
 			headers["Mcp-Session-Id"] = sessionID
 		}
@@ -426,6 +450,10 @@ const (
 )
 
 func dispatchSingleRPC(req RPCRequest, handler MCPHandler, auth *AuthService, authCtx AuthContext, protocolVersion, userAgent string) (RPCResponse, bool, string) {
+	return dispatchSingleRPCWithMedia(req, handler, auth, authCtx, protocolVersion, userAgent, nil, "")
+}
+
+func dispatchSingleRPCWithMedia(req RPCRequest, handler MCPHandler, auth *AuthService, authCtx AuthContext, protocolVersion, userAgent string, media *EphemeralMediaCache, baseMcpEndpoint string) (RPCResponse, bool, string) {
 	isNotification := len(req.ID) == 0 || string(req.ID) == "null"
 	modern := isModernMCPProtocol(protocolVersion)
 	switch req.Method {
@@ -443,7 +471,7 @@ func dispatchSingleRPC(req RPCRequest, handler MCPHandler, auth *AuthService, au
 			proto = DefaultProtocolVersion
 		}
 		name, version := handler.ServerInfo()
-		sess := auth.CreateMCPSession(authCtx.Kind)
+		sess := auth.CreateMCPSessionWithClient(authCtx.Kind, params.ClientInfo.Name, userAgent)
 		res := map[string]any{
 			"protocolVersion": proto,
 			"capabilities": map[string]any{
@@ -515,6 +543,10 @@ func dispatchSingleRPC(req RPCRequest, handler MCPHandler, auth *AuthService, au
 			params.Arguments = map[string]any{}
 		}
 		result := handler.CallTool(params.Name, params.Arguments, authCtx)
+		result = SanitizeToolResultForWire(result)
+		if media != nil && baseMcpEndpoint != "" {
+			result = media.EnrichToolResultForHTTP(result, baseMcpEndpoint, isGeminiCloudClient(authCtx.ClientName, userAgent))
+		}
 		if modern && result.ResultType == "" {
 			result.ResultType = "complete"
 		}

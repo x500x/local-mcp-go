@@ -69,11 +69,13 @@ func (a *AuthService) LookupCallerClientName(ctx AuthContext) string {
 	return ""
 }
 
-// MCPSession tracks an active MCP session ID for SSE notifications.
+// MCPSession tracks an active MCP session ID for SSE notifications and client capability hints.
 type MCPSession struct {
-	ID        string
-	CreatedAt time.Time
-	AuthKind  string
+	ID         string
+	CreatedAt  time.Time
+	AuthKind   string
+	ClientName string
+	UserAgent  string
 }
 
 type oauthClient struct {
@@ -661,11 +663,18 @@ func (a *AuthService) ConsumeWSTicket(tok string) bool {
 
 // CreateMCPSession creates and registers a new MCP session ID, pruning stale entries.
 func (a *AuthService) CreateMCPSession(authKind string) MCPSession {
+	return a.CreateMCPSessionWithClient(authKind, "", "")
+}
+
+// CreateMCPSessionWithClient creates and registers an MCP session recording clientInfo.name and User-Agent.
+func (a *AuthService) CreateMCPSessionWithClient(authKind, clientName, userAgent string) MCPSession {
 	now := time.Now().UTC()
 	sess := MCPSession{
-		ID:        "lmcp_sid_" + randomBase64URL(9),
-		CreatedAt: now,
-		AuthKind:  authKind,
+		ID:         "lmcp_sid_" + randomBase64URL(9),
+		CreatedAt:  now,
+		AuthKind:   authKind,
+		ClientName: strings.TrimSpace(clientName),
+		UserAgent:  strings.TrimSpace(userAgent),
 	}
 	a.mu.Lock()
 	if len(a.mcpSessions) >= 64 {
