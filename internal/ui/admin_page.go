@@ -730,6 +730,10 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
         <span>隐私脱敏</span>
         <span class="nav-badge" id="navMaskBadge">关</span>
       </button>
+      <button class="nav-btn" data-sec="skydive">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/><circle cx="12" cy="10" r="2.5"/></svg>
+        <span>Skydive 桌面智控</span>
+      </button>
       <div class="nav-group">扩展与运维</div>
       <button class="nav-btn" data-sec="mcp">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><path d="M4.93 19.07l2.83-2.83"/><path d="M16.24 7.76l2.83-2.83"/><circle cx="12" cy="12" r="3"/></svg>
@@ -801,6 +805,7 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
       <button class="nav-btn" data-sec="permissions">权限</button>
       <button class="nav-btn" data-sec="roots">目录</button>
       <button class="nav-btn" data-sec="masking">脱敏</button>
+      <button class="nav-btn" data-sec="skydive">桌面智控</button>
       <button class="nav-btn" data-sec="mcp">外部 MCP</button>
       <button class="nav-btn" data-sec="skills">技能</button>
       <button class="nav-btn" data-sec="settings">安全</button>
@@ -1639,6 +1644,117 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
         </div>
       </section>
 
+      <!-- 4.4 Skydive Visual Desktop Computer-Use (Magpie port) -->
+      <section class="section" id="sec-skydive">
+        <div class="sec-head">
+          <div>
+            <h2>Skydive 桌面智控</h2>
+            <p>移植自 yetone/magpie 的开源视觉桌面操控子系统：支持直接连接本机 Magpie / OpenAI 兼容视觉模型（/v1/chat/completions 静止帧回合驱动）或实时 WebRTC（/realtime/sd），具备画面静止检测、多屏缩略条切换、透明屏幕墨迹标注、键鼠接管自动礼让与 30 天任务记忆。</p>
+          </div>
+          <div class="btn-group">
+            <span class="tag" id="skydiveStateTag">空闲 (idle)</span>
+            <span class="tag" id="skydiveMagpieTag">网关检测中...</span>
+            <button type="button" class="btn sm" onclick="loadSkydiveState(true)">刷新状态与模型</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <h3>发起视觉桌面任务与实时控制</h3>
+            <span class="sub mono" id="skydiveActiveMeta">支持紧急中止快捷键 Ctrl+Shift+. / Cmd+Shift+. 或连按两次 Esc</span>
+          </div>
+          <div class="card-b">
+            <div class="input-row" style="margin-bottom:10px">
+              <input id="skydivePromptInput" class="input" type="text" placeholder="输入桌面任务或追加指令，例如：打开记事本写一段 Go Hello World 并整理窗口..." autocomplete="off" />
+              <button type="button" class="btn primary" onclick="startSkydiveTask()">启动 / 发送任务</button>
+              <button type="button" class="btn" onclick="sendSkydiveSay()">追加对话</button>
+            </div>
+            <div class="btn-group" style="margin-bottom:12px">
+              <button type="button" class="btn sm" onclick="orderSkydive('pause')">暂停 (Pause)</button>
+              <button type="button" class="btn sm" onclick="orderSkydive('resume')">继续 (Resume)</button>
+              <button type="button" class="btn sm primary" id="skydiveApproveBtn" style="display:none" onclick="orderSkydive('approve')">批准敏感操作</button>
+              <button type="button" class="btn sm danger" id="skydiveRejectBtn" style="display:none" onclick="orderSkydive('reject')">拒绝操作</button>
+              <button type="button" class="btn sm" onclick="orderSkydive('clear')">清除屏幕标注</button>
+              <button type="button" class="btn sm danger" onclick="orderSkydive('stop')">停止当前回合</button>
+              <button type="button" class="btn sm danger" onclick="orderSkydive('end')">结束会话</button>
+            </div>
+            <div id="skydiveErrorBox" style="display:none;margin-bottom:10px;padding:10px 12px;border-radius:var(--radius-sm);border:1px solid var(--err-border);background:var(--err-bg);color:var(--err);font-size:13px"></div>
+            <div class="field-label">执行步骤与显示器状态</div>
+            <pre class="code-block" id="skydiveStepsBox" style="max-height:240px;overflow:auto">切换到此面板后自动加载显示器与步骤轨迹...</pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <h3>模型网关、传输模式与记忆设置</h3>
+            <span class="sub">保存后持久化至 .env 并供 MCP 工具 skydive 与 CLI 共用</span>
+          </div>
+          <div class="card-b">
+            <div class="form-grid">
+              <div>
+                <label class="field-label" for="skydiveBaseUrlInput">模型网关地址 (SKYDIVE_BASE_URL)</label>
+                <input id="skydiveBaseUrlInput" class="input mono" type="text" placeholder="默认 http://127.0.0.1:3425（自动兼容本机 Magpie 网关）" />
+              </div>
+              <div>
+                <label class="field-label" for="skydiveModelSelect">发现的视觉+工具模型（可直接选择或下方手填）</label>
+                <select id="skydiveModelSelect" class="input mono" onchange="if(this.value)document.getElementById('skydiveModelInput').value=this.value">
+                  <option value="">自动选择网关首个视觉模型</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="skydiveModelInput">指定模型 ID (SKYDIVE_MODEL)</label>
+                <input id="skydiveModelInput" class="input mono" type="text" placeholder="例如 auto/kimi-k3.1-pro、gpt-5.4 或 sd-fast" />
+              </div>
+              <div>
+                <label class="field-label" for="skydiveApiKeyInput">API Key (SKYDIVE_API_KEY) <span class="tag ok" id="skydiveKeySavedTag" style="display:none;margin-left:6px">已配置</span></label>
+                <input id="skydiveApiKeyInput" class="input mono" type="password" placeholder="本机 Magpie 网关可留空；外部 OpenAI 兼容网关填入密钥" autocomplete="off" />
+              </div>
+              <div>
+                <label class="field-label" for="skydiveModeSelect">传输驱动模式 (SKYDIVE_MODE)</label>
+                <select id="skydiveModeSelect" class="input">
+                  <option value="auto">自动 (auto · 视觉模型走 /v1 Direct，sd-* 走 WebRTC)</option>
+                  <option value="direct">静止帧回合驱动 (direct · OpenAI /v1/chat/completions)</option>
+                  <option value="webrtc">实时音视频流 (webrtc · Magpie /realtime/sd)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="skydiveSpeedSelect">键鼠动作节奏 (SKYDIVE_SPEED)</label>
+                <select id="skydiveSpeedSelect" class="input">
+                  <option value="balanced">均衡 (balanced)</option>
+                  <option value="deliberate">稳健慢速 (deliberate)</option>
+                  <option value="fast">极速 (fast)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="skydiveDisplaySelect">目标显示器 (SKYDIVE_DISPLAY)</label>
+                <select id="skydiveDisplaySelect" class="input">
+                  <option value="0">主显示器 (0)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="skydiveAccountInput">Magpie 账号头 (X-Magpie-Account，可选)</label>
+                <input id="skydiveAccountInput" class="input mono" type="text" placeholder="可选，多账号路由时指定" />
+              </div>
+              <div style="grid-column:1/-1">
+                <label class="field-label" for="skydiveInstructionsInput">附加系统指令 (SKYDIVE_INSTRUCTIONS，可选)</label>
+                <textarea id="skydiveInstructionsInput" class="textarea" style="min-height:68px" placeholder="例如：优先使用键盘快捷键，修改系统设置前先向我确认..."></textarea>
+              </div>
+            </div>
+            <div class="row" style="margin-top:10px">
+              <div>
+                <div class="row-title">保留 30 天任务经验记忆 (SKYDIVE_MEMORY)</div>
+                <div class="row-desc">在本地 .mcp-artifacts/skydive-memory 记录最近 30 天任务摘要以提升连续操作准确率（不含截图原图）</div>
+              </div>
+              <input id="skydiveRememberCheck" type="checkbox" checked style="width:18px;height:18px;cursor:pointer" />
+            </div>
+            <div class="btn-group" style="margin-top:14px">
+              <button type="button" class="btn primary" onclick="saveSkydiveConfig()">保存 Skydive 配置</button>
+              <button type="button" class="btn" onclick="forgetSkydiveMemory()">清空 30 天任务记忆</button>
+              <button type="button" class="btn" onclick="copySkydiveReport(this)">复制零隐私诊断报告</button>
+            </div>
+          </div>
+        </div>
+      </section>
       <!-- 4.5 Privacy Masking (Magpie port) -->
       <section class="section" id="sec-masking">
         <div class="sec-head">
@@ -2261,6 +2377,7 @@ const sectionTitles = {
   files: '文件传输',
   permissions: '权限控制',
   masking: '隐私脱敏',
+  skydive: 'Skydive 桌面智控',
   roots: '授权目录',
   mcp: '外部 MCP 聚合',
   skills: '技能与规则',
@@ -5797,6 +5914,7 @@ function buildCmdkCatalog() {
     { label: t('权限控制'), sub: t('页面 · 只读 / 开发 / 完全控制预设'), kw: 'permissions readonly dev full shell gui', run: () => switchSection('permissions') },
     { label: t('授权目录'), sub: t('页面 · 白名单路径与磁盘管理'), kw: 'roots folder directory path whitelist', run: () => switchSection('roots') },
     { label: t('隐私脱敏'), sub: t('页面 · 密钥、个人数据与截图 OCR 脱敏'), kw: 'masking privacy redact secret ocr magpie', run: () => switchSection('masking') },
+    { label: t('Skydive 桌面智控'), sub: t('页面 · 视觉桌面操控、Magpie 网关与 30 天记忆'), kw: 'skydive desktop vision gui computer magpie webrtc', run: () => switchSection('skydive') },
     { label: t('外部 MCP 聚合'), sub: t('页面 · stdio / HTTP / SSE 上游服务'), kw: 'mcp external stdio upstream aggregate', run: () => switchSection('mcp') },
     { label: t('技能与规则'), sub: t('页面 · 本地 Skills 与 GUIDE.md'), kw: 'skills guide rules mesh', run: () => switchSection('skills') },
     { label: t('服务与安全 · 基础与运行'), sub: t('设置 · 节点名称、端口、窗口与开机自启'), kw: 'settings basic port autostart hide window env', run: () => { switchSection('settings'); switchSettingsPane('basic'); } },
@@ -5890,6 +6008,9 @@ function switchSection(sec, skipHash) {
   if (activeMobile && activeMobile.scrollIntoView) activeMobile.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
   window.scrollTo({ top: 0 });
   document.getElementById('topTitle').textContent = t(sectionTitles[sec] || '控制台');
+  if (sec === 'skydive') {
+    loadSkydiveState(true);
+  }
   if (sec === 'files' && !fileState.loaded) {
     loadFileDir('');
     loadFileShares();
@@ -5955,6 +6076,245 @@ renderLangSelectors();
 applyI18n(document.body);
 renderTunnel();
 loadAll(false);
+var skydivePollTimer = null;
+var skydiveLoadedOnce = false;
+
+async function loadSkydiveState(loadModels) {
+  try {
+    var r = await api('/api/ui/skydive/state');
+    if (r && r.skydive) {
+      renderSkydiveSnapshot(r.skydive, !skydiveLoadedOnce);
+      skydiveLoadedOnce = true;
+    }
+    if (loadModels) {
+      var base = document.getElementById('skydiveBaseUrlInput')?.value || '';
+      var q = base ? ('?baseUrl=' + encodeURIComponent(base)) : '';
+      var mr = await api('/api/ui/skydive/models' + q);
+      renderSkydiveModels(mr);
+    }
+  } catch (e) {
+    toast(e.message || '加载 Skydive 状态失败', true);
+  }
+}
+
+function renderSkydiveModels(mr) {
+  var sel = document.getElementById('skydiveModelSelect');
+  var tag = document.getElementById('skydiveMagpieTag');
+  if (!sel || !mr) return;
+  if (tag) {
+    tag.textContent = mr.reachable ? ('网关在线 · ' + ((mr.models || []).length) + ' 个视觉模型') : '网关未连接';
+    tag.className = 'tag ' + (mr.reachable ? 'ok' : 'warn');
+  }
+  var cur = document.getElementById('skydiveModelInput')?.value || '';
+  var html = '<option value="">自动选择网关首个视觉模型</option>';
+  var list = mr.models || [];
+  for (var i = 0; i < list.length; i++) {
+    var m = list[i];
+    var selAttr = (m.id === cur) ? ' selected' : '';
+    html += '<option value="' + esc(m.id) + '"' + selAttr + '>' + esc(m.label || m.id) + ' [' + esc(m.mode || 'direct') + ']</option>';
+  }
+  sel.innerHTML = html;
+}
+
+function renderSkydiveSnapshot(snap, fillInputs) {
+  var stTag = document.getElementById('skydiveStateTag');
+  if (stTag) {
+    stTag.textContent = (snap.state || 'idle') + (snap.activeModel ? (' · ' + snap.activeModel) : '');
+    var cls = 'tag';
+    if (snap.state === 'working' || snap.state === 'ready' || snap.state === 'connecting') cls = 'tag ok';
+    else if (snap.state === 'reviewing' || snap.state === 'paused' || snap.state === 'yielding') cls = 'tag warn';
+    stTag.className = cls;
+  }
+  var mgTag = document.getElementById('skydiveMagpieTag');
+  if (mgTag && mgTag.textContent === '网关检测中...') {
+    mgTag.textContent = snap.magpieDetected ? '本机 Magpie 网关在线' : '等待配置模型网关';
+    mgTag.className = 'tag ' + (snap.magpieDetected ? 'ok' : '');
+  }
+  var approveBtn = document.getElementById('skydiveApproveBtn');
+  var rejectBtn = document.getElementById('skydiveRejectBtn');
+  var reviewing = snap.state === 'reviewing';
+  if (approveBtn) approveBtn.style.display = reviewing ? '' : 'none';
+  if (rejectBtn) rejectBtn.style.display = reviewing ? '' : 'none';
+
+  var errBox = document.getElementById('skydiveErrorBox');
+  if (errBox) {
+    if (snap.error) {
+      errBox.style.display = '';
+      errBox.textContent = snap.error;
+    } else {
+      errBox.style.display = 'none';
+    }
+  }
+
+  var dispSel = document.getElementById('skydiveDisplaySelect');
+  if (dispSel && Array.isArray(snap.displays) && snap.displays.length > 0) {
+    var wantedDisp = String((snap.settings && snap.settings.display) || 0);
+    var dhtml = '';
+    for (var i = 0; i < snap.displays.length; i++) {
+      var d = snap.displays[i];
+      var did = String(d.id || 0);
+      var rw = (d.w || (d.rect && d.rect.w) || 0);
+      var rh = (d.h || (d.rect && d.rect.h) || 0);
+      dhtml += '<option value="' + esc(did) + '"' + (did === wantedDisp ? ' selected' : '') + '>显示器 #' + esc(did) + ' (' + rw + 'x' + rh + (d.main ? ' · 主屏' : '') + ')</option>';
+    }
+    dispSel.innerHTML = dhtml;
+  }
+
+  if (fillInputs && snap.settings) {
+    var s = snap.settings;
+    var bu = document.getElementById('skydiveBaseUrlInput');
+    if (bu) bu.value = s.baseUrl || '';
+    var mi = document.getElementById('skydiveModelInput');
+    if (mi) mi.value = s.model || '';
+    var ms = document.getElementById('skydiveModeSelect');
+    if (ms) ms.value = s.mode || 'auto';
+    var sp = document.getElementById('skydiveSpeedSelect');
+    if (sp) sp.value = s.speed || 'balanced';
+    var ac = document.getElementById('skydiveAccountInput');
+    if (ac) ac.value = s.account || '';
+    var ins = document.getElementById('skydiveInstructionsInput');
+    if (ins) ins.value = s.instructions || '';
+    var rem = document.getElementById('skydiveRememberCheck');
+    if (rem) rem.checked = s.remember !== false;
+    var kt = document.getElementById('skydiveKeySavedTag');
+    if (kt) kt.style.display = s.hasApiKey ? '' : 'none';
+  }
+
+  var box = document.getElementById('skydiveStepsBox');
+  if (box) {
+    var lines = [];
+    lines.push('Platform: ' + (snap.platform || '-') + ' | WebRTC: ' + (snap.webrtcSupported ? 'supported' : 'direct-only') + ' | State: ' + (snap.state || 'idle') + (snap.reason ? (' (' + snap.reason + ')') : ''));
+    if (Array.isArray(snap.displays)) {
+      lines.push('Displays: ' + snap.displays.map(function(d) {
+        var rw = (d.w || (d.rect && d.rect.w) || 0);
+        var rh = (d.h || (d.rect && d.rect.h) || 0);
+        return '#' + d.id + ' ' + rw + 'x' + rh + (d.main ? '*' : '');
+      }).join(', '));
+    }
+    if (snap.prompt) lines.push('Task: ' + snap.prompt);
+    if (Array.isArray(snap.steps) && snap.steps.length > 0) {
+      lines.push('');
+      for (var j = 0; j < snap.steps.length; j++) {
+        var st = snap.steps[j];
+        lines.push('[Step ' + st.step + '] look=' + st.lookMs + 'ms think=' + st.thinkMs + 'ms act=' + st.actMs + 'ms | ' + ((st.did || []).join(', ') || 'observe'));
+        if (st.say) lines.push('  Model: ' + st.say);
+        if (st.error) lines.push('  Error: ' + st.error);
+      }
+    }
+    box.textContent = lines.join('\n');
+  }
+
+  var active = snap.state === 'connecting' || snap.state === 'working' || snap.state === 'yielding' || snap.state === 'reviewing';
+  if (active && !skydivePollTimer) {
+    skydivePollTimer = setInterval(function() {
+      var sec = document.getElementById('sec-skydive');
+      if (!sec || !sec.classList.contains('active')) {
+        clearInterval(skydivePollTimer);
+        skydivePollTimer = null;
+        return;
+      }
+      loadSkydiveState(false);
+    }, 1500);
+  } else if (!active && skydivePollTimer) {
+    clearInterval(skydivePollTimer);
+    skydivePollTimer = null;
+  }
+}
+
+async function saveSkydiveConfig() {
+  try {
+    var payload = {
+      baseUrl: document.getElementById('skydiveBaseUrlInput')?.value || '',
+      apiKey: document.getElementById('skydiveApiKeyInput')?.value || '',
+      account: document.getElementById('skydiveAccountInput')?.value || '',
+      model: document.getElementById('skydiveModelInput')?.value || '',
+      mode: document.getElementById('skydiveModeSelect')?.value || 'auto',
+      speed: document.getElementById('skydiveSpeedSelect')?.value || 'balanced',
+      display: parseInt(document.getElementById('skydiveDisplaySelect')?.value || '0', 10) || 0,
+      remember: !!document.getElementById('skydiveRememberCheck')?.checked,
+      instructions: document.getElementById('skydiveInstructionsInput')?.value || ''
+    };
+    var r = await api('/api/ui/skydive/config', { method: 'POST', body: JSON.stringify(payload) });
+    var keyEl = document.getElementById('skydiveApiKeyInput');
+    if (keyEl) keyEl.value = '';
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true);
+    await loadSkydiveState(true);
+    toast('已保存 Skydive 配置');
+  } catch (e) {
+    toast(e.message || '保存失败', true);
+  }
+}
+
+async function startSkydiveTask() {
+  var prompt = (document.getElementById('skydivePromptInput')?.value || '').trim();
+  if (!prompt) {
+    toast('请先输入桌面操控任务描述', true);
+    return;
+  }
+  try {
+    var disp = parseInt(document.getElementById('skydiveDisplaySelect')?.value || '0', 10) || 0;
+    var r = await api('/api/ui/skydive/start', {
+      method: 'POST',
+      body: JSON.stringify({
+        prompt: prompt,
+        model: document.getElementById('skydiveModelInput')?.value || '',
+        baseUrl: document.getElementById('skydiveBaseUrlInput')?.value || '',
+        account: document.getElementById('skydiveAccountInput')?.value || '',
+        mode: document.getElementById('skydiveModeSelect')?.value || 'auto',
+        speed: document.getElementById('skydiveSpeedSelect')?.value || 'balanced',
+        display: disp,
+        instructions: document.getElementById('skydiveInstructionsInput')?.value || ''
+      })
+    });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false);
+    toast('Skydive 任务已启动');
+  } catch (e) {
+    toast(e.message || '启动 Skydive 失败', true);
+  }
+}
+
+async function sendSkydiveSay() {
+  var txt = (document.getElementById('skydivePromptInput')?.value || '').trim();
+  if (!txt) {
+    toast('请输入要追加的指令', true);
+    return;
+  }
+  await orderSkydive('text', txt);
+}
+
+async function orderSkydive(doCmd, textVal) {
+  try {
+    var r = await api('/api/ui/skydive/order', {
+      method: 'POST',
+      body: JSON.stringify({ do: doCmd, text: textVal || '' })
+    });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false);
+    toast('已执行: ' + doCmd);
+  } catch (e) {
+    toast(e.message || '操作失败', true);
+  }
+}
+
+async function forgetSkydiveMemory() {
+  try {
+    var r = await api('/api/ui/skydive/forget', { method: 'POST', body: '{}' });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false);
+    toast('已清空 Skydive 30 天任务记忆');
+  } catch (e) {
+    toast(e.message || '清空记忆失败', true);
+  }
+}
+
+async function copySkydiveReport(btn) {
+  try {
+    var r = await api('/api/ui/skydive/report');
+    if (r && r.report) {
+      copyText(r.report, '已复制 Skydive 零隐私诊断报告', btn);
+    }
+  } catch (e) {
+    toast(e.message || '获取诊断报告失败', true);
+  }
+}
 </script>
 </body>
 </html>`

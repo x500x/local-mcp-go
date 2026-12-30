@@ -12,6 +12,7 @@ import (
 	"github.com/x500x/local-mcp-go/internal/core"
 	"github.com/x500x/local-mcp-go/internal/masking"
 	"github.com/x500x/local-mcp-go/internal/mcpclient"
+	"github.com/x500x/local-mcp-go/internal/skydive"
 )
 
 // ToolDef defines one registered MCP tool.
@@ -73,6 +74,7 @@ var (
 		"run_shell",
 		"run_command",
 		"computer",
+		"skydive",
 		"capture_audio",
 		"agent_list",
 		"agent_project",
@@ -89,6 +91,7 @@ type Registry struct {
 	audit     *core.AuditLogger
 	upstreams *mcpclient.Manager
 	masking   *masking.Manager
+	skydive   *skydive.Manager
 	byName    map[string]ToolDef
 	ordered   []ToolDef
 }
@@ -96,6 +99,11 @@ type Registry struct {
 // SetMasking attaches a privacy masking manager to the tool registry.
 func (r *Registry) SetMasking(m *masking.Manager) {
 	r.masking = m
+}
+
+// SetSkydive attaches the in-process Skydive desktop computer-use manager to the tool registry.
+func (r *Registry) SetSkydive(m *skydive.Manager) {
+	r.skydive = m
 }
 
 // NewRegistry constructs the MCP Registry.
@@ -107,12 +115,19 @@ func NewRegistry(
 	upstreams *mcpclient.Manager,
 	onToolsChanged func(),
 ) *Registry {
-	all := make([]ToolDef, 0, 33)
+	var reg *Registry
+	all := make([]ToolDef, 0, 34)
 	all = append(all, buildSystemTools(cfg, auth, audit, hub, onToolsChanged)...)
 	all = append(all, buildFilesystemTools(cfg, auth)...)
 	all = append(all, buildWindowsGuiTools(cfg, auth)...)
 	all = append(all, buildDesktopCuaTools(cfg, auth)...)
 	all = append(all, buildAgentTools(cfg, auth, hub)...)
+	all = append(all, buildSkydiveTool(cfg, auth, func() *skydive.Manager {
+		if reg == nil {
+			return nil
+		}
+		return reg.skydive
+	}))
 
 	byName := make(map[string]ToolDef, len(all)+1)
 	for _, t := range all {
@@ -138,13 +153,14 @@ func NewRegistry(
 			ordered = append(ordered, t)
 		}
 	}
-	return &Registry{
+	reg = &Registry{
 		config:    cfg,
 		audit:     audit,
 		upstreams: upstreams,
 		byName:    byName,
 		ordered:   ordered,
 	}
+	return reg
 }
 
 // ServerInfo returns MCP server name and version.
@@ -273,6 +289,8 @@ func IsReadOnlyToolCall(t ToolDef, args map[string]any) bool {
 	switch t.Name {
 	case "computer":
 		return IsReadOnlyComputerCall(args)
+	case "skydive":
+		return IsReadOnlySkydiveCall(args)
 	case "transfer_file":
 		action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
 		return action == "stat" || action == "read" || action == "read_chunk"

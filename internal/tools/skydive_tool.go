@@ -1,0 +1,333 @@
+package tools
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/x500x/local-mcp-go/internal/core"
+	"github.com/x500x/local-mcp-go/internal/skydive"
+)
+
+const maxSkydiveWaitMs = 25000
+
+// IsReadOnlySkydiveCall reports whether a skydive tool invocation is strictly read-only.
+func IsReadOnlySkydiveCall(args map[string]any) bool {
+	action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
+	if action == "" {
+		action = "status"
+	}
+	switch action {
+	case "status", "models", "diagnostics", "wait":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseSkydiveSpeed(raw string) (skydive.Speed, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case string(skydive.Deliberate):
+		return skydive.Deliberate, nil
+	case string(skydive.Balanced):
+		return skydive.Balanced, nil
+	case string(skydive.Fast):
+		return skydive.Fast, nil
+	default:
+		return "", fmt.Errorf("speed must be deliberate, balanced, or fast (got %q)", raw)
+	}
+}
+
+func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr func() *skydive.Manager) ToolDef {
+	return ToolDef{
+		Name:        "skydive",
+		Description: "Skydive visual desktop computer-use engine (yetone/magpie compatible): inspect status/displays/models, run autonomous vision-driven desktop tasks (Direct /v1/chat/completions or WebRTC /realtime/sd), control active sessions, execute Skydive computer.* commands (click/move/drag/type/hotkey/scroll/ink), manage 30-day task memory, and export zero-PII diagnostic reports.",
+		Destructive: true,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action": map[string]any{
+					"type": "string",
+					"enum": []string{
+						"status", "models", "start", "say", "wait",
+						"pause", "resume", "stop", "end",
+						"approve", "reject", "speed", "display",
+						"clear_drawings", "exec", "forget", "diagnostics",
+					},
+				},
+				"prompt":         map[string]any{"type": "string"},
+				"text":           map[string]any{"type": "string"},
+				"model":          map[string]any{"type": "string"},
+				"base_url":       map[string]any{"type": "string"},
+				"account":        map[string]any{"type": "string"},
+				"mode":           map[string]any{"type": "string", "enum": []string{"auto", "direct", "webrtc"}},
+				"speed":          map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
+				"display":        map[string]any{"type": "integer", "minimum": 0},
+				"instructions":   map[string]any{"type": "string"},
+				"folder":         map[string]any{"type": "string"},
+				"new_session":    map[string]any{"type": "boolean"},
+				"wait_ms":        map[string]any{"type": "integer", "minimum": 0, "maximum": maxSkydiveWaitMs},
+				"after_seq":      map[string]any{"type": "integer", "minimum": 0},
+				"wait_turn_done": map[string]any{"type": "boolean"},
+				"capture_still":  map[string]any{"type": "boolean"},
+				"commands": map[string]any{
+					"type":     "array",
+					"minItems": 1,
+					"maxItems": 32,
+					"items":    map[string]any{"type": "object"},
+				},
+				"control_pin": map[string]any{"type": "string"},
+			},
+		},
+		Handler: func(args map[string]any, authCtx core.AuthContext) core.ToolResult {
+			mgr := getMgr()
+			if mgr == nil {
+				return core.ErrorResult(fmt.Errorf("skydive manager is not initialized"))
+			}
+			action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
+			if action == "" {
+				action = "status"
+			}
+			st := cfg.State()
+
+			switch action {
+			case "status":
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				snap := mgr.Status(ctx)
+				return core.JSONResult(map[string]any{
+					"ok":       true,
+					"skydive":  snap,
+					"allowGui": st.AllowGui,
+				})
+
+			case "models":
+				baseURL := cmp.Or(strings.TrimSpace(strArg(args, "base_url")), st.SkydiveBaseURL, skydive.DefaultMagpieGateway)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				reachable, models, err := skydive.ProbeLocalMagpie(ctx, baseURL, st.SkydiveAPIKey)
+				errStr := ""
+				if err != nil {
+					errStr = err.Error()
+				}
+				if models == nil {
+					models = []skydive.ModelOption{}
+				}
+				return core.JSONResult(map[string]any{
+					"ok":        true,
+					"baseUrl":   baseURL,
+					"reachable": reachable,
+					"models":    models,
+					"count":     len(models),
+					"error":     errStr,
+				})
+
+			case "diagnostics":
+				return core.JSONResult(map[string]any{
+					"ok":     true,
+					"report": mgr.DiagnosticReport(st.Version),
+				})
+
+			case "wait":
+				waitMs := intArg(args, "wait_ms", 5000)
+				if waitMs < 0 {
+					waitMs = 0
+				}
+				if waitMs > maxSkydiveWaitMs {
+					waitMs = maxSkydiveWaitMs
+				}
+				afterSeq := int64(intArg(args, "after_seq", 0))
+				waitTurn := boolArg(args, "wait_turn_done", true)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(waitMs)*time.Millisecond)
+				defer cancel()
+				snap := mgr.Wait(ctx, afterSeq, waitTurn)
+				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
+			}
+
+			if err := auth.VerifyControlPin(authCtx, strArg(args, "control_pin")); err != nil {
+				return core.ErrorResult(err)
+			}
+
+			requireGuiAndScreen := func(needScreen bool) error {
+				if !st.AllowGui {
+					return fmt.Errorf("GUI automation is disabled (ALLOW_GUI=0)")
+				}
+				if needScreen && !st.AllowScreenshot {
+					return fmt.Errorf("screenshots are disabled (ALLOW_SCREENSHOT=0)")
+				}
+				return nil
+			}
+
+			switch action {
+			case "start":
+				if err := requireGuiAndScreen(true); err != nil {
+					return core.ErrorResult(err)
+				}
+				speed, err := parseSkydiveSpeed(strArg(args, "speed"))
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				var folder string
+				if rawFolder := strings.TrimSpace(strArg(args, "folder")); rawFolder != "" {
+					resolved, rerr := cfg.ResolveAllowedPath(rawFolder, true, "read")
+					if rerr != nil {
+						return core.ErrorResult(rerr)
+					}
+					folder = resolved
+				}
+				var dispPtr *uint32
+				if _, hasDisp := args["display"]; hasDisp {
+					d := intArg(args, "display", 0)
+					if d < 0 {
+						return core.ErrorResult(fmt.Errorf("display must be >= 0"))
+					}
+					u := uint32(d)
+					dispPtr = &u
+				}
+				prompt := cmp.Or(strings.TrimSpace(strArg(args, "prompt")), strings.TrimSpace(strArg(args, "text")))
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				snap, err := mgr.Start(ctx, skydive.StartRequest{
+					Prompt:       prompt,
+					Model:        strArg(args, "model"),
+					BaseURL:      strArg(args, "base_url"),
+					Account:      strArg(args, "account"),
+					Mode:         strArg(args, "mode"),
+					Speed:        speed,
+					Display:      dispPtr,
+					Instructions: strArg(args, "instructions"),
+					Folder:       folder,
+					NewSession:   boolArg(args, "new_session", false),
+				})
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				if waitMs := intArg(args, "wait_ms", 0); waitMs > 0 {
+					if waitMs > maxSkydiveWaitMs {
+						waitMs = maxSkydiveWaitMs
+					}
+					wctx, wcancel := context.WithTimeout(context.Background(), time.Duration(waitMs)*time.Millisecond)
+					snap = mgr.Wait(wctx, snap.Seq, boolArg(args, "wait_turn_done", true))
+					wcancel()
+				}
+				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
+
+			case "say":
+				if err := requireGuiAndScreen(true); err != nil {
+					return core.ErrorResult(err)
+				}
+				txt := cmp.Or(strings.TrimSpace(strArg(args, "text")), strings.TrimSpace(strArg(args, "prompt")))
+				if txt == "" {
+					return core.ErrorResult(fmt.Errorf("text or prompt is required for action=say"))
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				snap := mgr.Order(ctx, skydive.Order{Do: "text", Text: txt})
+				if waitMs := intArg(args, "wait_ms", 0); waitMs > 0 {
+					if waitMs > maxSkydiveWaitMs {
+						waitMs = maxSkydiveWaitMs
+					}
+					wctx, wcancel := context.WithTimeout(context.Background(), time.Duration(waitMs)*time.Millisecond)
+					snap = mgr.Wait(wctx, snap.Seq, boolArg(args, "wait_turn_done", true))
+					wcancel()
+				}
+				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
+
+			case "resume", "approve":
+				if err := requireGuiAndScreen(true); err != nil {
+					return core.ErrorResult(err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				snap := mgr.Order(ctx, skydive.Order{Do: action})
+				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
+
+			case "pause", "stop", "end", "reject":
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				snap := mgr.Order(ctx, skydive.Order{Do: action, Reason: strArg(args, "text")})
+				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
+
+			case "clear_drawings":
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				snap := mgr.Order(ctx, skydive.Order{Do: "clear"})
+				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
+
+			case "speed":
+				sp, err := parseSkydiveSpeed(strArg(args, "speed"))
+				if err != nil || sp == "" {
+					if err == nil {
+						err = fmt.Errorf("speed is required for action=speed")
+					}
+					return core.ErrorResult(err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				snap := mgr.Order(ctx, skydive.Order{Do: "speed", Speed: sp})
+				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
+
+			case "display":
+				d := intArg(args, "display", -1)
+				if d < 0 {
+					return core.ErrorResult(fmt.Errorf("display (>= 0) is required for action=display"))
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				snap := mgr.Order(ctx, skydive.Order{Do: "display", ID: uint32(d)})
+				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
+
+			case "exec":
+				captureStill := boolArg(args, "capture_still", false)
+				if err := requireGuiAndScreen(captureStill); err != nil {
+					return core.ErrorResult(err)
+				}
+				rawArr, ok := args["commands"].([]any)
+				if !ok || len(rawArr) == 0 || len(rawArr) > 32 {
+					return core.ErrorResult(fmt.Errorf("commands must be an array of 1-32 Skydive command objects"))
+				}
+				rawCmds := make([]json.RawMessage, 0, len(rawArr))
+				for i, item := range rawArr {
+					b, err := json.Marshal(item)
+					if err != nil {
+						return core.ErrorResult(fmt.Errorf("commands[%d]: %w", i, err))
+					}
+					rawCmds = append(rawCmds, b)
+				}
+				speed, err := parseSkydiveSpeed(strArg(args, "speed"))
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				disp := uint32(max(0, intArg(args, "display", 0)))
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				res, err := mgr.ExecCommands(ctx, rawCmds, speed, disp, captureStill)
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				if captureStill && res.StillBase64 != "" {
+					imgB64 := res.StillBase64
+					mime := res.MimeType
+					res.StillBase64 = ""
+					metaBytes, _ := json.Marshal(res)
+					return core.ImageResult(mime, imgB64, string(metaBytes))
+				}
+				return core.JSONResult(res)
+
+			case "forget":
+				if err := mgr.Forget(); err != nil {
+					return core.ErrorResult(err)
+				}
+				return core.JSONResult(map[string]any{"ok": true, "forgotten": true})
+
+			default:
+				return core.ErrorResult(fmt.Errorf("unsupported skydive action %q", action))
+			}
+		},
+	}
+}

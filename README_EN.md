@@ -19,7 +19,7 @@
 
 </div>
 
-**LocalMCP Go** is a pure-Go, single-binary rewrite and evolution of the open-source project [ssesweb/local-mcp](https://github.com/ssesweb/local-mcp). It turns any Windows, macOS, Linux machine, or Android phone into a securely authorized **standard MCP gateway and multi-agent orchestrator**—packaged as a **~11.3–12.9 MB, zero-CGo** native binary with minimal dependencies (and a **~27.4 MB** rootless Android APK), replacing the heavy Electron desktop app with a lightweight native system tray and an embedded browser console (`/admin`).
+**LocalMCP Go** is a pure-Go, single-binary rewrite and evolution of the open-source project [ssesweb/local-mcp](https://github.com/ssesweb/local-mcp). It turns any Windows, macOS, Linux machine, or Android phone into a securely authorized **standard MCP gateway and multi-agent orchestrator**—packaged as a **~13.8–18.3 MB, zero-CGo** native binary with minimal dependencies (and a **~27.4 MB** rootless Android APK), replacing the heavy Electron desktop app with a lightweight native system tray and an embedded browser console (`/admin`).
 
 <p align="center">
   <picture>
@@ -123,6 +123,7 @@ Open `http://127.0.0.1:8787/admin` (available in 7 languages: `zh`, `en`, `ja`, 
 | **Security & Scope** | **Roots** | Add or remove authorized root directories (multi-root supported; all file and command operations are strictly sandboxed to these roots) |
 | **Security & Scope** | **Permissions** | Toggle file writes, shell execution, desktop/mobile automation, screenshots, and multi-agent tools—or switch to read-only mode in one click |
 | **Security & Scope** | **Masking** | Enable automatic text and image redaction rules to prevent credentials, tokens, or sensitive content from leaking to cloud models |
+| **Security & Scope** | **Skydive Desktop** | Open-source visual desktop computer-use subsystem from [yetone/magpie](https://github.com/yetone/magpie): auto-discovers local Magpie (127.0.0.1:3425) or any OpenAI-compatible vision model (/v1 turn-based stills + /realtime/sd WebRTC) with multi-display strip, screen ink overlay, user-input yield, and 30-day task memory |
 | **Security & Scope** | **Security** | Rotate `SECRET_KEY`, set `CONTROL_PIN`, toggle hidden task windows, and configure `SENSITIVE_PATH_GUARD` |
 | **Extensions & Audit** | **External MCP** | Auto-discover upstream MCP servers from local Claude / Cursor / VS Code / CC-Switch configs, toggle them in bulk, and aggregate them under `/mcp` |
 | **Extensions & Audit** | **Skills** | Inspect and selectively enable local `SKILL.md` skills across AI tool ecosystems |
@@ -176,6 +177,25 @@ localmcp start --read-only --root E:\work
 # Explicit tunnel mode (auto | local | p2p_direct | tunnl_gg | localhost_run | cloudflare_quick | cloudflare_auth | frp_custom | tailscale_funnel)
 localmcp start --tunnel cloudflare_quick --full-control --root E:\work
 ```
+
+
+### 5. Skydive Visual Desktop Computer-Use (`yetone/magpie` Open-Source Port)
+
+LocalMCP Go embeds the open-source **Skydive** visual desktop computer-use subsystem from [yetone/magpie](https://github.com/yetone/magpie) (MIT License), enhanced with a pure-Go (`CGO_ENABLED=0`) native Windows Win32 backend (per-monitor DPI-aware GDI capture, 128px multi-display thumbnail strip compositor, `SendInput` virtual-desktop mouse/wheel/Unicode/VK synthesis, `WH_MOUSE_LL` + `WH_KEYBOARD_LL` human-takeover yield hooks, click-through layered ink overlay window, and SAPI speech), alongside macOS `ScreenCaptureKit`, Linux X11/Wayland, and Android backends:
+
+- **Dual Transport Modes**:
+  - **Direct Turn-Based Vision Driver (`direct`, auto-detected)**: Connects directly to a local Magpie gateway (`http://127.0.0.1:3425/v1`) or any OpenAI-compatible `/v1/chat/completions` vision+tool model, integrated with LocalMCP's privacy masking engine (outbound prompt/screenshot redaction + automatic local placeholder restoration before typing).
+  - **Real-Time WebRTC (`/realtime/sd`)**: Full `pion/webrtc/v4` `skydive_v1` data channel and H.264/Opus track negotiation.
+- **Four Ways to Use**:
+  1. **MCP Tool `skydive`**: Supports `status`, `models`, `start`, `say`, `wait`, `pause`, `resume`, `stop`, `end`, `approve`, `reject`, `exec` (`computer.click/move/drag/type/hotkey/scroll/ink`), `clear_drawings`, `forget`, and `diagnostics`, guarded by `ALLOW_GUI`, `ALLOW_SCREENSHOT`, OAuth `local.control`, and `CONTROL_PIN`.
+  2. **Multi-Agent Engine**: Dispatch `agent_dispatch(engine="skydive", prompt="...")` and stream step-by-step progress via `agent_result`.
+  3. **`/admin` Web Console**: Visual **Skydive Desktop** panel for model discovery, live session control, 30-day task memory, and zero-PII diagnostic reports.
+  4. **CLI Subcommand**:
+     ```powershell
+     localmcp skydive --models
+     localmcp skydive "Open Notepad, type Hello Skydive, and arrange the window"
+     ```
+     Press `Ctrl+Shift+.` (`Cmd+Shift+.` on macOS) or double-tap `Esc` anytime for an instant emergency stop.
 
 On **Android Termux**:
 

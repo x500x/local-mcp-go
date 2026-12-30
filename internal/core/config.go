@@ -28,7 +28,7 @@ const Version = "0.2.51-go"
 
 var (
 	privatePathSegmentRe = regexp.MustCompile(`(?i)^(?:\.env(?:\..*)?|\.mcp-(?:audit|artifacts|logs))$`)
-	stripEnvKeyRe        = regexp.MustCompile(`(?i)^(SECRET_KEY|LOCAL_CONTROL_PIN|MCP_GUIDE_FILE|DOTENV_CONFIG_PATH|ELECTRON_RUN_AS_NODE|NODE_CHANNEL_FD|NODE_CHANNEL_SERIALIZATION_MODE)$`)
+	stripEnvKeyRe        = regexp.MustCompile(`(?i)^(SECRET_KEY|LOCAL_CONTROL_PIN|SKYDIVE_API_KEY|MCP_GUIDE_FILE|DOTENV_CONFIG_PATH|ELECTRON_RUN_AS_NODE|NODE_CHANNEL_FD|NODE_CHANNEL_SERIALIZATION_MODE)$`)
 	defaultModelEnvRe    = regexp.MustCompile(`^(?:(?:LOCALMCP_)?DEFAULT_AGENT_(?:MODELS|EFFORTS)|(?:LOCALMCP_)?[A-Z0-9_]+_DEFAULT_(?:MODEL|EFFORT))$`)
 )
 
@@ -125,6 +125,15 @@ type ConfigState struct {
 	GeminiAutoReconnect     bool
 	GeminiCheckpointRelay   bool
 	SensitivePathGuard      bool
+	SkydiveBaseURL          string
+	SkydiveAPIKey           string
+	SkydiveAccount          string
+	SkydiveModel            string
+	SkydiveMode             string
+	SkydiveSpeed            string
+	SkydiveDisplay          int
+	SkydiveRemember         bool
+	SkydiveInstructions     string
 	ControlPin              string
 	RequireOAuthApprovalPin bool
 	OAuthTokenTTLSeconds    int
@@ -566,6 +575,15 @@ var (
 		"GEMINI_AUTO_RECONNECT":           {},
 		"GEMINI_CHECKPOINT_RELAY":         {},
 		"SENSITIVE_PATH_GUARD":            {},
+		"SKYDIVE_BASE_URL":                {},
+		"SKYDIVE_API_KEY":                 {},
+		"SKYDIVE_ACCOUNT":                 {},
+		"SKYDIVE_MODEL":                   {},
+		"SKYDIVE_MODE":                    {},
+		"SKYDIVE_SPEED":                   {},
+		"SKYDIVE_DISPLAY":                 {},
+		"SKYDIVE_MEMORY":                  {},
+		"SKYDIVE_INSTRUCTIONS":            {},
 		"LOCALMCP_INSTANCE_ID":            {},
 		"LOCALMCP_RUNTIME_DIR":            {},
 		"LOCALMCP_RELAX_TOOL_ANNOTATIONS": {},
@@ -1027,6 +1045,15 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			GeminiAutoReconnect:     geminiAutoReconnect,
 			GeminiCheckpointRelay:   geminiCheckpointRelay,
 			SensitivePathGuard:      sensitiveGuard,
+			SkydiveBaseURL:          strings.TrimSpace(merged["SKYDIVE_BASE_URL"]),
+			SkydiveAPIKey:           strings.TrimSpace(merged["SKYDIVE_API_KEY"]),
+			SkydiveAccount:          strings.TrimSpace(merged["SKYDIVE_ACCOUNT"]),
+			SkydiveModel:            strings.TrimSpace(merged["SKYDIVE_MODEL"]),
+			SkydiveMode:             normalizeSkydiveMode(merged["SKYDIVE_MODE"]),
+			SkydiveSpeed:            normalizeSkydiveSpeed(merged["SKYDIVE_SPEED"]),
+			SkydiveDisplay:          max(0, parseIntEnv(merged["SKYDIVE_DISPLAY"], 0)),
+			SkydiveRemember:         ParseEnvFlag(merged["SKYDIVE_MEMORY"], true),
+			SkydiveInstructions:     strings.TrimSpace(merged["SKYDIVE_INSTRUCTIONS"]),
 			ControlPin:              merged["LOCAL_CONTROL_PIN"],
 			RequireOAuthApprovalPin: ParseEnvFlag(merged["OAUTH_REQUIRE_APPROVAL_PIN"], false),
 			OAuthTokenTTLSeconds:    parseIntEnv(merged["OAUTH_TOKEN_TTL_SECONDS"], 2592000),
@@ -1215,6 +1242,15 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	rc.state.GeminiAutoReconnect = ParseEnvFlag(pickVal("GEMINI_AUTO_RECONNECT"), true)
 	rc.state.GeminiCheckpointRelay = ParseEnvFlag(pickVal("GEMINI_CHECKPOINT_RELAY"), true)
 	rc.state.SensitivePathGuard = ParseEnvFlag(pickVal("SENSITIVE_PATH_GUARD"), true)
+	rc.state.SkydiveBaseURL = strings.TrimSpace(pickVal("SKYDIVE_BASE_URL"))
+	rc.state.SkydiveAPIKey = strings.TrimSpace(pickVal("SKYDIVE_API_KEY"))
+	rc.state.SkydiveAccount = strings.TrimSpace(pickVal("SKYDIVE_ACCOUNT"))
+	rc.state.SkydiveModel = strings.TrimSpace(pickVal("SKYDIVE_MODEL"))
+	rc.state.SkydiveMode = normalizeSkydiveMode(pickVal("SKYDIVE_MODE"))
+	rc.state.SkydiveSpeed = normalizeSkydiveSpeed(pickVal("SKYDIVE_SPEED"))
+	rc.state.SkydiveDisplay = max(0, parseIntEnv(pickVal("SKYDIVE_DISPLAY"), 0))
+	rc.state.SkydiveRemember = ParseEnvFlag(pickVal("SKYDIVE_MEMORY"), true)
+	rc.state.SkydiveInstructions = strings.TrimSpace(pickVal("SKYDIVE_INSTRUCTIONS"))
 	rc.state.ControlPin = pickVal("LOCAL_CONTROL_PIN")
 	rc.state.RequireOAuthApprovalPin = ParseEnvFlag(pickVal("OAUTH_REQUIRE_APPROVAL_PIN"), false)
 	rc.state.CustomIconPath = ExpandHome(strings.TrimSpace(pickVal("LOCAL_MCP_CUSTOM_ICON")))
@@ -1628,6 +1664,38 @@ func (rc *RuntimeConfig) PersistToEnv() error {
 	existing["ALLOW_AGENTS"] = boolEnvStr(s.AllowAgents)
 	existing["GEMINI_AUTO_RECONNECT"] = boolEnvStr(s.GeminiAutoReconnect)
 	existing["GEMINI_CHECKPOINT_RELAY"] = boolEnvStr(s.GeminiCheckpointRelay)
+	setOrDel := func(k, v string) {
+		if strings.TrimSpace(v) != "" {
+			existing[k] = strings.TrimSpace(v)
+		} else {
+			delete(existing, k)
+		}
+	}
+	setOrDel("SKYDIVE_BASE_URL", s.SkydiveBaseURL)
+	setOrDel("SKYDIVE_API_KEY", s.SkydiveAPIKey)
+	setOrDel("SKYDIVE_ACCOUNT", s.SkydiveAccount)
+	setOrDel("SKYDIVE_MODEL", s.SkydiveModel)
+	if m := normalizeSkydiveMode(s.SkydiveMode); m != "auto" {
+		existing["SKYDIVE_MODE"] = m
+	} else {
+		delete(existing, "SKYDIVE_MODE")
+	}
+	if sp := normalizeSkydiveSpeed(s.SkydiveSpeed); sp != "balanced" {
+		existing["SKYDIVE_SPEED"] = sp
+	} else {
+		delete(existing, "SKYDIVE_SPEED")
+	}
+	if s.SkydiveDisplay > 0 {
+		existing["SKYDIVE_DISPLAY"] = strconv.Itoa(s.SkydiveDisplay)
+	} else {
+		delete(existing, "SKYDIVE_DISPLAY")
+	}
+	if !s.SkydiveRemember {
+		existing["SKYDIVE_MEMORY"] = "0"
+	} else if _, had := existing["SKYDIVE_MEMORY"]; had {
+		existing["SKYDIVE_MEMORY"] = "1"
+	}
+	setOrDel("SKYDIVE_INSTRUCTIONS", strings.TrimSpace(strings.ReplaceAll(s.SkydiveInstructions, "\n", " ")))
 	if !s.SensitivePathGuard {
 		existing["SENSITIVE_PATH_GUARD"] = "0"
 	} else if _, had := existing["SENSITIVE_PATH_GUARD"]; had {
@@ -1785,3 +1853,26 @@ func (rc *RuntimeConfig) PersistToEnv() error {
 	}
 	return nil
 }
+
+func normalizeSkydiveMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "direct":
+		return "direct"
+	case "webrtc":
+		return "webrtc"
+	default:
+		return "auto"
+	}
+}
+
+func normalizeSkydiveSpeed(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "deliberate":
+		return "deliberate"
+	case "fast":
+		return "fast"
+	default:
+		return "balanced"
+	}
+}
+

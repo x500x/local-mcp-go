@@ -19,7 +19,7 @@
 
 </div>
 
-**LocalMCP Go** 是开源项目 [ssesweb/local-mcp](https://github.com/ssesweb/local-mcp) 的纯 Go 单二进制重写与深度演进版本。它把你的 Windows、macOS、Linux 电脑或 Android 手机变成可安全授权、随时随地接入的 **标准 MCP 网关与多智能体编排中枢**——以约 **11.3–12.9 MB、零 CGo、极简外部依赖** 的原生可执行文件（以及约 **27.4 MB** 的免 Root Android APK），替代重型 Electron 桌面端，提供轻量系统托盘与内置浏览器管理控制台（`/admin`）。
+**LocalMCP Go** 是开源项目 [ssesweb/local-mcp](https://github.com/ssesweb/local-mcp) 的纯 Go 单二进制重写与深度演进版本。它把你的 Windows、macOS、Linux 电脑或 Android 手机变成可安全授权、随时随地接入的 **标准 MCP 网关与多智能体编排中枢**——以约 **13.8–18.3 MB、零 CGo、极简外部依赖** 的原生可执行文件（以及约 **27.4 MB** 的免 Root Android APK），替代重型 Electron 桌面端，提供轻量系统托盘与内置浏览器管理控制台（`/admin`）。
 
 <p align="center">
   <picture>
@@ -123,6 +123,7 @@ curl -fsSL https://raw.githubusercontent.com/x500x/local-mcp-go/main/scripts/ins
 | **安全与边界** | **目录** | 增删已授权根目录白名单（支持多根目录，所有文件与命令操作严格限制在白名单内） |
 | **安全与边界** | **权限** | 细粒度开关文件写入、Shell 执行、桌面/手机自动化、截屏与多智能体编排等能力，或一键切换只读模式 |
 | **安全与边界** | **脱敏** | 开关文本/图片敏感信息自动脱敏规则，避免凭据、密钥或隐私内容意外发送给云端模型 |
+| **安全与边界** | **Skydive 桌面智控** | 源自 [yetone/magpie](https://github.com/yetone/magpie) 的开源视觉桌面操控引擎：自动识别本机 Magpie（127.0.0.1:3425）或任意 OpenAI 兼容视觉模型（/v1 静止帧驱动 + /realtime/sd WebRTC），支持多屏缩略条、屏幕墨迹标注、键鼠自动礼让与 30 天任务记忆 |
 | **安全与边界** | **安全** | 轮换 `SECRET_KEY`、设置 `CONTROL_PIN`、开关隐藏任务窗口与敏感路径保护（`SENSITIVE_PATH_GUARD`） |
 | **扩展与监控** | **外部 MCP** | 自动扫描本机 Claude / Cursor / VS Code / CC-Switch 等配置中的上游 MCP 服务，批量启停并聚合到统一 `/mcp` 入口 |
 | **扩展与监控** | **技能** | 查看并按需启用跨生态本地 `SKILL.md` 技能 |
@@ -176,6 +177,25 @@ localmcp start --read-only --root E:\work
 # 指定公网隧道模式（auto / local / p2p_direct / tunnl_gg / localhost_run / cloudflare_quick / cloudflare_auth / frp_custom / tailscale_funnel）
 localmcp start --tunnel cloudflare_quick --full-control --root E:\work
 ```
+
+
+### 5. Skydive 视觉桌面操控（源自 `yetone/magpie` 开源实现）
+
+LocalMCP Go 完整内置了 [yetone/magpie](https://github.com/yetone/magpie) 的 **Skydive** 视觉桌面操控子系统（MIT License），并补齐了纯 Go（`CGO_ENABLED=0`）原生 Windows Win32 后端（Per-Monitor DPI 感知 GDI 截屏、多显示器左侧 128px 缩略条合成、`SendInput` 虚拟桌面键鼠/滚轮/Unicode 输入、`WH_MOUSE_LL` + `WH_KEYBOARD_LL` 人类操作实时接管礼让、分层透明置顶墨迹标注窗口与 SAPI 语音播报），同时保留 macOS 原生 `ScreenCaptureKit`、Linux X11/Wayland 与 Android 跨平台适配：
+
+- **双传输驱动**：
+  - **Direct 静止帧回合驱动（默认自动探测）**：直接连接本机运行的 Magpie 网关（`http://127.0.0.1:3425/v1`）或任意 OpenAI 兼容 `/v1/chat/completions` 视觉+工具模型（支持 1000 归一化网格与真实像素坐标自适应，并与内置隐私脱敏引擎联动：截图与提示词出站自动脱敏、模型键入占位符本地自动还原）。
+  - **WebRTC 实时流（`/realtime/sd`）**：基于 `pion/webrtc/v4` 支持 `skydive_v1` DataChannel 与 H.264/Opus 实时媒体协商。
+- **4 种调用入口**：
+  1. **MCP 工具 `skydive`**：支持 `status`、`models`、`start`、`say`、`wait`、`pause`、`resume`、`stop`、`end`、`approve`、`reject`、`exec`（直接执行 `computer.click/move/drag/type/hotkey/scroll/ink` 协议指令）、`clear_drawings`、`forget`、`diagnostics`，严格受 `ALLOW_GUI`、`ALLOW_SCREENSHOT`、OAuth `local.control` 作用域与 `CONTROL_PIN` 保护。
+  2. **多智能体编排引擎**：`agent_dispatch(engine="skydive", prompt="...")` 可将视觉桌面任务作为异步子智能体派发并通过 `agent_result` 流式追踪每步耗时与动作。
+  3. **`/admin` 控制台**：左侧 **「Skydive 桌面智控」** 面板支持一键探测视觉模型、发起/暂停/批准任务、管理 30 天任务记忆与复制零隐私诊断报告。
+  4. **命令行直跑**：
+     ```powershell
+     localmcp skydive --models
+     localmcp skydive "打开记事本输入 Hello Skydive 并整理窗口"
+     ```
+     运行期间随时按 `Ctrl+Shift+.`（macOS 为 `Cmd+Shift+.`）或连按两次 `Esc` 即可硬件级紧急中止并释放所有按键。
 
 在 **Android Termux** 中启动：
 

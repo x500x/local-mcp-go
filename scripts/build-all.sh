@@ -7,7 +7,7 @@ build() {
   local os="$1" arch="$2" out="$3"
   if [ "${os}" = "darwin" ] && [ "$(uname -s)" = "Darwin" ]; then
     echo "Building ${os}/${arch} (CGO_ENABLED=1) -> ${out}"
-    CGO_ENABLED=1 GOOS="${os}" GOARCH="${arch}" MACOSX_DEPLOYMENT_TARGET=12.0 \
+    CGO_ENABLED=1 GOOS="${os}" GOARCH="${arch}" MACOSX_DEPLOYMENT_TARGET=12.3 \
       go build -trimpath -ldflags="-s -w" -o "${out}" ./cmd/localmcp
   else
     echo "Building ${os}/${arch} -> ${out}"

@@ -38,14 +38,14 @@ type RegisteredAgent struct {
 
 // DispatchedTask tracks a background or synchronous task dispatched to an engine.
 type DispatchedTask struct {
-	TaskID     string `json:"taskId"`
-	Engine     string `json:"engine"`
-	Target     string `json:"target,omitempty"`
-	SessionID string `json:"sessionId,omitempty"`
-	Title     string `json:"title,omitempty"`
-	Cwd        string `json:"cwd"`
-	Prompt     string `json:"prompt"`
-	Status     string `json:"status"` // "queued", "running", "completed", "failed", "cancelled", "input_required"
+	TaskID     string            `json:"taskId"`
+	Engine     string            `json:"engine"`
+	Target     string            `json:"target,omitempty"`
+	SessionID  string            `json:"sessionId,omitempty"`
+	Title      string            `json:"title,omitempty"`
+	Cwd        string            `json:"cwd"`
+	Prompt     string            `json:"prompt"`
+	Status     string            `json:"status"` // "queued", "running", "completed", "failed", "cancelled", "input_required"
 	Output     string            `json:"output"`
 	Error      string            `json:"error,omitempty"`
 	QuotaError *QuotaErrorSignal `json:"quotaError,omitempty"`
@@ -104,12 +104,16 @@ type DispatchResult struct {
 	Events     []HubEvent      `json:"events,omitempty"`
 }
 
+// SkydiveRunFunc executes an in-process Skydive visual desktop task when engine="skydive" is dispatched.
+type SkydiveRunFunc func(ctx context.Context, prompt, model, folder string, newSession bool, onChunk func(string)) (output string, sessionID string, err error)
+
 // Hub coordinates multi-engine discovery, project registry, task dispatch, and cross-agent inbox.
 type Hub struct {
 	config       *core.RuntimeConfig
 	sessionIndex *sessions.Index
 
 	mu                 sync.RWMutex
+	skydiveRun         SkydiveRunFunc
 	registeredAgents   map[string]*RegisteredAgent
 	registeredProjects []string
 	tasks              map[string]*DispatchedTask
@@ -250,6 +254,13 @@ func newID(prefix string) string {
 	return prefix + "_" + hex.EncodeToString(b)
 }
 
+// SetSkydiveRunner registers the built-in Skydive visual desktop runner for engine="skydive".
+func (h *Hub) SetSkydiveRunner(fn SkydiveRunFunc) {
+	h.mu.Lock()
+	h.skydiveRun = fn
+	h.mu.Unlock()
+}
+
 // SessionIndex exposes the underlying session index.
 func (h *Hub) SessionIndex() *sessions.Index {
 	return h.sessionIndex
@@ -286,10 +297,10 @@ func (h *Hub) ListOverview(engineFilter, projectFilter string, limit int) map[st
 	recentTasks := make([]map[string]any, 0, len(h.tasks))
 	for _, t := range h.tasks {
 		recentTasks = append(recentTasks, map[string]any{
-			"taskId":     t.TaskID,
-			"engine":     t.Engine,
-			"title":      t.Title,
-			"cwd":        t.Cwd,
+			"taskId":    t.TaskID,
+			"engine":    t.Engine,
+			"title":     t.Title,
+			"cwd":       t.Cwd,
 			"status":    t.Status,
 			"updatedAt": t.UpdatedAt,
 		})
@@ -310,8 +321,8 @@ func (h *Hub) ListOverview(engineFilter, projectFilter string, limit int) map[st
 		"discoveredSessions": shownSessions,
 		"totalSessions":      totalSessions,
 		"sessionsTruncated":  totalSessions > len(shownSessions),
-		"recentTasks":       recentTasks,
-		"totalTasks":        len(recentTasks),
+		"recentTasks":        recentTasks,
+		"totalTasks":         len(recentTasks),
 	}
 }
 
@@ -414,6 +425,22 @@ func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) 
 	if engine == "" {
 		return nil, fmt.Errorf("no available local coding agent engine found")
 	}
+	var skydiveRunner SkydiveRunFunc
+	if engine == "skydive" {
+		st := h.config.State()
+		if !st.AllowGui {
+			return nil, fmt.Errorf("skydive engine requires ALLOW_GUI=1")
+		}
+		if !st.AllowScreenshot {
+			return nil, fmt.Errorf("skydive engine requires ALLOW_SCREENSHOT=1")
+		}
+		h.mu.RLock()
+		skydiveRunner = h.skydiveRun
+		h.mu.RUnlock()
+		if skydiveRunner == nil {
+			return nil, fmt.Errorf("skydive engine is not initialized")
+		}
+	}
 
 	cwd := core.NormalizeCrossPlatformPath(opts.Cwd)
 	if cwd != "" {
@@ -486,7 +513,7 @@ func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) 
 	go func() {
 		defer close(doneCh)
 		defer cancel()
-		out, capturedSID, err := runEngineCommand(ctx, engine, cwd, opts.Prompt, sessionID, opts.Model, opts.NewSession, hideTaskWindows, func(chunk string) {
+		onChunk := func(chunk string) {
 			if chunk == "" {
 				return
 			}
@@ -494,7 +521,17 @@ func (h *Hub) DispatchWithCursor(opts DispatchOptions) (*DispatchResult, error) 
 			task.Output = core.TrimUTF8TailBytes(task.Output+chunk, maxTaskOutputBytes)
 			task.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 			h.mu.Unlock()
-		})
+		}
+		var (
+			out         string
+			capturedSID string
+			err         error
+		)
+		if engine == "skydive" && skydiveRunner != nil {
+			out, capturedSID, err = skydiveRunner(ctx, opts.Prompt, opts.Model, cwd, opts.NewSession, onChunk)
+		} else {
+			out, capturedSID, err = runEngineCommand(ctx, engine, cwd, opts.Prompt, sessionID, opts.Model, opts.NewSession, hideTaskWindows, onChunk)
+		}
 		h.mu.Lock()
 		if capturedSID != "" {
 			task.SessionID = capturedSID

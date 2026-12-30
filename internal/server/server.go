@@ -19,6 +19,8 @@ import (
 	"github.com/x500x/local-mcp-go/internal/masking"
 	"github.com/x500x/local-mcp-go/internal/mcpclient"
 	"github.com/x500x/local-mcp-go/internal/sessions"
+	"github.com/x500x/local-mcp-go/internal/skydive"
+	"github.com/x500x/local-mcp-go/internal/skydive/turn"
 	"github.com/x500x/local-mcp-go/internal/tools"
 	"github.com/x500x/local-mcp-go/internal/ui"
 )
@@ -39,6 +41,7 @@ type Server struct {
 	Tunnel    *core.TunnelManager
 	LocalTLS  *core.LocalTLSManager
 	Masking   *masking.Manager
+	Skydive   *skydive.Manager
 	Upstreams *mcpclient.Manager
 	Registry  *tools.Registry
 	UIRouter  *ui.Router
@@ -62,6 +65,72 @@ func New(cfg *core.RuntimeConfig) *Server {
 		sseClients: make(map[*sseClient]struct{}),
 	}
 	s.Hub = agents.NewHub(cfg, s.Sessions)
+	s.Skydive = skydive.NewManager(cfg.State().ArtifactDir, func() skydive.Settings {
+		st := cfg.State()
+		return skydive.Settings{
+			BaseURL:      st.SkydiveBaseURL,
+			APIKey:       st.SkydiveAPIKey,
+			Account:      st.SkydiveAccount,
+			Model:        st.SkydiveModel,
+			Mode:         st.SkydiveMode,
+			Speed:        skydive.Speed(st.SkydiveSpeed),
+			Display:      uint32(max(0, st.SkydiveDisplay)),
+			Remember:     st.SkydiveRemember,
+			Instructions: st.SkydiveInstructions,
+		}
+	}, &skydive.PrivacyHook{
+		Enabled: func() bool { return s.Masking != nil && s.Masking.Wanted() },
+		MaskText: func(txt string) string {
+			return s.Masking.MaskText("skydive", txt)
+		},
+		MaskJPEG: func(raw []byte) []byte {
+			return s.Masking.MaskImageBytes("skydive", turn.StillType, raw)
+		},
+		RestoreJSON: func(raw json.RawMessage) json.RawMessage {
+			return s.Masking.RestoreJSONBytes(raw)
+		},
+	})
+	s.Hub.SetSkydiveRunner(func(ctx context.Context, prompt, model, folder string, newSession bool, onChunk func(string)) (string, string, error) {
+		snap, err := s.Skydive.Start(ctx, skydive.StartRequest{
+			Prompt:     prompt,
+			Model:      model,
+			Folder:     folder,
+			NewSession: newSession,
+		})
+		if err != nil {
+			return "", "", err
+		}
+		var summary strings.Builder
+		printed := 0
+		afterSeq := snap.Seq
+		for {
+			snap = s.Skydive.Wait(ctx, afterSeq, false)
+			afterSeq = snap.Seq
+			for printed < len(snap.Steps) {
+				st := snap.Steps[printed]
+				printed++
+				line := fmt.Sprintf("[step %d] look=%dms think=%dms act=%dms actions=%v\n", st.Step, st.LookMs, st.ThinkMs, st.ActMs, st.Did)
+				if strings.TrimSpace(st.Say) != "" {
+					line += st.Say + "\n"
+				}
+				onChunk(line)
+				summary.WriteString(line)
+			}
+			if snap.Error != "" {
+				return summary.String(), snap.SessionID, fmt.Errorf("%s", snap.Error)
+			}
+			if snap.State == skydive.Ended || snap.State == skydive.Paused || (snap.State == skydive.Ready && printed > 0) {
+				if summary.Len() == 0 {
+					summary.WriteString(fmt.Sprintf("Skydive session %s finished (%s).\n", snap.SessionID, snap.State))
+				}
+				return summary.String(), snap.SessionID, nil
+			}
+			if ctx.Err() != nil {
+				s.Skydive.Order(context.Background(), skydive.Order{Do: "stop", Reason: "cancelled"})
+				return summary.String(), snap.SessionID, ctx.Err()
+			}
+		}
+	})
 	s.Upstreams = mcpclient.NewManager(cfg, func() {
 		s.BroadcastToolsListChanged()
 	})
@@ -69,10 +138,12 @@ func New(cfg *core.RuntimeConfig) *Server {
 		s.BroadcastToolsListChanged()
 	})
 	s.Registry.SetMasking(s.Masking)
+	s.Registry.SetSkydive(s.Skydive)
 	s.UIRouter = ui.NewRouter(cfg, s.Auth, s.Audit, s.Hub, s.Tunnel, s.Shares, s.Upstreams, func() {
 		s.BroadcastToolsListChanged()
 	})
 	s.UIRouter.SetMasking(s.Masking)
+	s.UIRouter.SetSkydive(s.Skydive)
 	s.UIRouter.SetLocalTLS(s.LocalTLS)
 	s.Upstreams.StartAll()
 	time.AfterFunc(2500*time.Millisecond, core.ReclaimOSMemory)
@@ -81,6 +152,9 @@ func New(cfg *core.RuntimeConfig) *Server {
 
 // Close releases background upstream MCP child processes and resources.
 func (s *Server) Close() {
+	if s.Skydive != nil {
+		s.Skydive.Close()
+	}
 	if s.UIRouter != nil {
 		s.UIRouter.Close()
 	}
@@ -270,7 +344,6 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleLocalAdmin(w, r)
 		return
 	}
-
 
 	// Temporary shared file download links (/f/<token>/<filename>)
 	if strings.HasPrefix(p, "/f/") {

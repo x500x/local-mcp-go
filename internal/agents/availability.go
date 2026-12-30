@@ -366,9 +366,9 @@ func findWindowsDshBinary(home string) string {
 }
 
 var (
-	engineProbeMu        sync.RWMutex
-	engineProbeCache     []EngineStatus
-	engineProbeCachedAt  time.Time
+	engineProbeMu         sync.RWMutex
+	engineProbeCache      []EngineStatus
+	engineProbeCachedAt   time.Time
 	engineProbeRefreshing bool
 )
 
@@ -377,16 +377,16 @@ func probeEnginesFresh() []EngineStatus {
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	specs := []struct {
-		id         string
-		label      string
-		bins       []string
-		acpBins    []string
-		acpArgs    string
-		acpRegID   string
-		dataRel    []string
-		transport  string
-		fgPush     bool
-		queue      bool
+		id        string
+		label     string
+		bins      []string
+		acpBins   []string
+		acpArgs   string
+		acpRegID  string
+		dataRel   []string
+		transport string
+		fgPush    bool
+		queue     bool
 	}{
 		{"antigravity", "Antigravity", []string{"agy"}, nil, "", "antigravity-acp", []string{".gemini", "antigravity", "daemon"}, "antigravity", false, false},
 		{"codex", "Codex", []string{"codex"}, []string{"codex-acp"}, "", "codex-acp", []string{".codex"}, "codex_queue", true, true},
@@ -410,16 +410,16 @@ func probeEnginesFresh() []EngineStatus {
 	for i, sp := range specs {
 		wg.Add(1)
 		go func(idx int, sp struct {
-			id         string
-			label      string
-			bins       []string
-			acpBins    []string
-			acpArgs    string
-			acpRegID   string
-			dataRel    []string
-			transport  string
-			fgPush     bool
-			queue      bool
+			id        string
+			label     string
+			bins      []string
+			acpBins   []string
+			acpArgs   string
+			acpRegID  string
+			dataRel   []string
+			transport string
+			fgPush    bool
+			queue     bool
 		}) {
 			defer wg.Done()
 			exe := lookBinary(sp.bins...)
@@ -482,6 +482,29 @@ func probeEnginesFresh() []EngineStatus {
 		}(i, sp)
 	}
 	wg.Wait()
+	selfExe, _ := os.Executable()
+	out = append(out, EngineStatus{
+		Engine:         "skydive",
+		Label:          "Skydive Desktop",
+		Available:      true,
+		Installed:      true,
+		CLIInstalled:   true,
+		CLIReady:       true,
+		SupportsPush:   false,
+		ForegroundPush: false,
+		QueueSupported: false,
+		Executable:     selfExe,
+		Transport:      "skydive_gui",
+		Detail:         "Built-in Skydive visual desktop engine (/v1 + /realtime/sd)",
+		ActivationMode: "builtin",
+		Quota: EngineQuota{
+			Status:    "unavailable",
+			UpdatedAt: now,
+			Tiers:     []any{},
+			Providers: []any{},
+			Observed:  map[string]any{"sessionCount": 0},
+		},
+	})
 	return out
 }
 
@@ -564,6 +587,11 @@ func GetModelCatalog() map[string][]ModelInfo {
 		"mimo": {
 			{ID: "xiaomimimo/mimo-v2.6-pro", Label: "MiMo v2.6 Pro", Default: true},
 			{ID: "xiaomimimo/mimo-v2-pro", Label: "MiMo v2 Pro"},
+		},
+		"skydive": {
+			{ID: "", Label: "Auto (Magpie / Configured Vision Model)", Default: true},
+			{ID: "sd-fast", Label: "ChatGPT Skydive (sd-fast · WebRTC /realtime/sd)"},
+			{ID: "sd-ultrafast", Label: "ChatGPT Skydive Fastest (sd-ultrafast · WebRTC /realtime/sd)"},
 		},
 	}
 	home, _ := os.UserHomeDir()

@@ -32,6 +32,7 @@ Commands:
   start                       Start LocalMCP HTTP server (default)
   stdio                       Run LocalMCP as a local stdio MCP server (stdin/stdout JSON-RPC)
   tray                        Start LocalMCP with lightweight system tray & open browser console
+  skydive "<task>"            Run autonomous Skydive visual desktop computer-use task
   p2p connect | probe         Connect to a remote Host via P2P UDP hole punching or probe NAT
   signal                      Run lightweight P2P signaling + RFC 5389 UDP STUN rendezvous server
   status | url | stop         Inspect status, print MCP URL, or stop running instance
@@ -118,6 +119,12 @@ func main() {
 		switch args[0] {
 		case "p2p":
 			runP2PCmd(args[1:])
+			return
+		case "skydive":
+			runSkydiveCmd(args[1:])
+			return
+		case "skydive-engine":
+			runSkydiveEngineCmd()
 			return
 		case "signal":
 			runSignalCmd(args[1:])
@@ -589,8 +596,13 @@ func main() {
 			SecretKey:    cs.SecretKey,
 			PublicMcpURL: cs.PublicMcpURL,
 			AdminURL:     adminURL,
-			TunnelMode:   func() string { if cs.ConnectionMode == "local" { return "local" }; return cs.TunnelMode }(),
-			StartedAt:    time.Now().UTC().Format(time.RFC3339),
+			TunnelMode: func() string {
+				if cs.ConnectionMode == "local" {
+					return "local"
+				}
+				return cs.TunnelMode
+			}(),
+			StartedAt: time.Now().UTC().Format(time.RFC3339),
 		})
 	}
 	printBanner := func() {

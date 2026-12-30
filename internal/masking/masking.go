@@ -7,6 +7,7 @@
 package masking
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -258,6 +259,75 @@ func (m *Manager) RestoreArgs(args map[string]any) map[string]any {
 		out[k] = restoreValue(v)
 	}
 	return out
+}
+
+// MaskText masks s according to active privacy settings and logs any hits under toolName.
+func (m *Manager) MaskText(toolName, s string) string {
+	if m == nil || s == "" || !m.Wanted() {
+		return s
+	}
+	o := m.Options()
+	var hits []Hit
+	o.Seen = func(h redact.Hit) {
+		hits = append(hits, Hit{
+			Kind:        h.Kind,
+			By:          h.By,
+			Placeholder: h.Placeholder,
+			Action:      h.Action,
+			Head:        h.Head,
+			Len:         h.Len,
+		})
+	}
+	out, _ := redact.Mask(s, o)
+	if len(hits) > 0 {
+		m.record(toolName, hits, false)
+	}
+	return out
+}
+
+// MaskImageBytes masks visible sensitive text on an image byte slice when image OCR masking is active.
+func (m *Manager) MaskImageBytes(toolName, mimeType string, raw []byte) []byte {
+	if m == nil || len(raw) == 0 {
+		return raw
+	}
+	st := m.Settings()
+	if !st.Wanted() || st.RedactImagesOff {
+		return raw
+	}
+	o := m.Options()
+	b64 := base64.StdEncoding.EncodeToString(raw)
+	res := imgmask.Mask(mimeType, b64, o)
+	if res.Unread != nil || res.Data == "" || res.Data == b64 {
+		return raw
+	}
+	decoded, err := base64.StdEncoding.DecodeString(res.Data)
+	if err != nil || len(decoded) == 0 {
+		return raw
+	}
+	if len(res.Hits) > 0 {
+		hits := make([]Hit, 0, len(res.Hits))
+		for _, h := range res.Hits {
+			hits = append(hits, Hit{
+				Kind:        h.Kind,
+				By:          h.By,
+				Placeholder: h.Placeholder,
+				Action:      h.Action,
+				Head:        h.Head,
+				Len:         h.Len,
+				Image:       true,
+			})
+		}
+		m.record(toolName, hits, false)
+	}
+	return decoded
+}
+
+// RestoreJSONBytes restores {{...}} placeholders inside a JSON byte slice (such as Skydive computer.commands).
+func (m *Manager) RestoreJSONBytes(raw []byte) []byte {
+	if m == nil || len(raw) == 0 || !m.Wanted() {
+		return raw
+	}
+	return []byte(redact.Restore(string(raw), true))
 }
 
 func restoreValue(v any) any {

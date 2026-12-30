@@ -23,6 +23,7 @@ import (
 	"github.com/x500x/local-mcp-go/internal/i18n"
 	"github.com/x500x/local-mcp-go/internal/masking"
 	"github.com/x500x/local-mcp-go/internal/mcpclient"
+	"github.com/x500x/local-mcp-go/internal/skydive"
 	"github.com/x500x/local-mcp-go/internal/tools"
 )
 
@@ -45,6 +46,7 @@ type Router struct {
 	shares         *core.FileShareManager
 	upstreams      *mcpclient.Manager
 	masking        *masking.Manager
+	skydive        *skydive.Manager
 	localTLS       *core.LocalTLSManager
 	onToolsChanged func()
 
@@ -329,6 +331,9 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 	if u.handleMaskingAPI(w, r) {
 		return
 	}
+	if u.handleSkydiveAPI(w, r) {
+		return
+	}
 	switch {
 	case r.Method == http.MethodGet && p == "/api/ui/ping":
 		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "ts": time.Now().UnixMilli()}, nil)
@@ -417,58 +422,58 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		exePath, _ := os.Executable()
 		core.SendJSON(w, http.StatusOK, map[string]any{
-			"ok":             true,
-			"deviceId":       s.DeviceID,
-			"deviceName":     s.DeviceName,
+			"ok":               true,
+			"deviceId":         s.DeviceID,
+			"deviceName":       s.DeviceName,
 			"serverName":       s.ServerName,
 			"uiLanguage":       s.UILanguage,
 			"resolvedLanguage": lang,
 			"languages":        i18n.Languages(),
 			"version":          s.Version,
-			"platform":       s.Platform,
-			"platformLabel":  core.PlatformLabel(s.Platform),
-			"executablePath": exePath,
-			"port":           s.Port,
-			"host":           s.Host,
-			"mcpPath":        s.McpPath,
-			"connectionMode":  s.ConnectionMode,
-			"tunnelMode":      s.TunnelMode,
-			"localHttps":      s.LocalHTTPS,
-			"localTlsCert":    s.LocalTLSCert,
-			"localTlsKey":     s.LocalTLSKey,
-			"localTlsHosts":   strings.Join(s.LocalTLSHosts, ","),
-			"localTls":        localTLSStatus,
-			"autoOpenBrowser": s.AutoOpenBrowser,
-			"hideWindow":      s.HideWindow,
-			"hideTaskWindows": s.HideTaskWindows,
-			"debugMode":       s.DebugMode,
-			"publicMcpUrl":    s.PublicMcpURL,
-			"startedAt":      s.StartedAt.Format(time.RFC3339),
-			"uptimeSeconds":  int(time.Since(s.StartedAt).Seconds()),
-			"hasControlPin":  u.config.HasConfiguredControlPin(),
-			"envFilePath":    s.EnvFilePath,
-			"mcpUrl":         mcpURL,
-			"secretKey":      s.SecretKey,
-			"allowedRoots":   s.AllowedRoots,
-			"rootStatus":     rootStatus,
-			"localDrives":    core.DetectLocalDrives(),
-			"engines":        slow.engines,
-			"slowReady":      !slow.updatedAt.IsZero(),
-			"tunnel":         u.tunnel.Snapshot(),
-			"quota":          slow.quota,
-			"autostart":      slow.autostart,
-			"skills":         slow.skills,
-			"skillSources":   slow.skillSources,
-			"enabledSkills":  s.EnabledSkills,
-			"disabledSkills": s.DisabledSkills,
-			"pinnedSkills":   s.PinnedSkills,
-			"fileShares":     u.shares.List(),
-			"guidePath":      s.GuideFilePath,
-			"guideContent":   guideContent,
-			"iconPreset":     s.CustomIconPath,
-			"collabNodes":    core.ListCollabNodes(s.ArtifactDir),
-			"upstreamMcp":    u.upstreams.Summary(),
-			"masking":        u.maskingStatePayload(),
+			"platform":         s.Platform,
+			"platformLabel":    core.PlatformLabel(s.Platform),
+			"executablePath":   exePath,
+			"port":             s.Port,
+			"host":             s.Host,
+			"mcpPath":          s.McpPath,
+			"connectionMode":   s.ConnectionMode,
+			"tunnelMode":       s.TunnelMode,
+			"localHttps":       s.LocalHTTPS,
+			"localTlsCert":     s.LocalTLSCert,
+			"localTlsKey":      s.LocalTLSKey,
+			"localTlsHosts":    strings.Join(s.LocalTLSHosts, ","),
+			"localTls":         localTLSStatus,
+			"autoOpenBrowser":  s.AutoOpenBrowser,
+			"hideWindow":       s.HideWindow,
+			"hideTaskWindows":  s.HideTaskWindows,
+			"debugMode":        s.DebugMode,
+			"publicMcpUrl":     s.PublicMcpURL,
+			"startedAt":        s.StartedAt.Format(time.RFC3339),
+			"uptimeSeconds":    int(time.Since(s.StartedAt).Seconds()),
+			"hasControlPin":    u.config.HasConfiguredControlPin(),
+			"envFilePath":      s.EnvFilePath,
+			"mcpUrl":           mcpURL,
+			"secretKey":        s.SecretKey,
+			"allowedRoots":     s.AllowedRoots,
+			"rootStatus":       rootStatus,
+			"localDrives":      core.DetectLocalDrives(),
+			"engines":          slow.engines,
+			"slowReady":        !slow.updatedAt.IsZero(),
+			"tunnel":           u.tunnel.Snapshot(),
+			"quota":            slow.quota,
+			"autostart":        slow.autostart,
+			"skills":           slow.skills,
+			"skillSources":     slow.skillSources,
+			"enabledSkills":    s.EnabledSkills,
+			"disabledSkills":   s.DisabledSkills,
+			"pinnedSkills":     s.PinnedSkills,
+			"fileShares":       u.shares.List(),
+			"guidePath":        s.GuideFilePath,
+			"guideContent":     guideContent,
+			"iconPreset":       s.CustomIconPath,
+			"collabNodes":      core.ListCollabNodes(s.ArtifactDir),
+			"upstreamMcp":      u.upstreams.Summary(),
+			"masking":          u.maskingStatePayload(),
 			"permissions": map[string]bool{
 				"allowWrites":      s.AllowWrites,
 				"allowShell":       s.AllowShell,
