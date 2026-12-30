@@ -1665,10 +1665,22 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
           </div>
           <div class="card-b">
             <div class="input-row" style="margin-bottom:10px">
-              <input id="skydivePromptInput" class="input" type="text" placeholder="输入桌面任务或追加指令，例如：打开记事本写一段 Go Hello World 并整理窗口..." autocomplete="off" />
+              <input id="skydivePromptInput" class="input" type="text" placeholder="输入桌面任务或直接开启下方「实时语音对话」开口说话，例如：打开记事本写一段 Go Hello World..." autocomplete="off" />
               <button type="button" class="btn primary" onclick="startSkydiveTask()">启动 / 发送任务</button>
               <button type="button" class="btn" onclick="sendSkydiveSay()">追加对话</button>
             </div>
+            <div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
+              <button type="button" class="btn sm primary" id="skydiveVoiceBtn" onclick="toggleSkydiveLiveVoice()">开启实时语音对话</button>
+              <button type="button" class="btn sm" id="skydiveMuteBtn" style="display:none" onclick="toggleSkydiveMute()">静音麦克风</button>
+              <div style="display:flex;align-items:center;gap:8px;min-width:160px">
+                <span class="sub mono" style="font-size:12px">MIC</span>
+                <div style="width:110px;height:8px;border-radius:999px;background:var(--border);overflow:hidden">
+                  <div id="skydiveMicMeterFill" style="width:0%;height:100%;background:var(--ok,#22c55e);transition:width 0.12s ease"></div>
+                </div>
+              </div>
+              <span class="sub" id="skydiveVoiceStatusText" style="font-size:12px">未开启实时语音（开启后可直接用宿主机麦克风连续对话、自动朗读回复并支持开口即打断）</span>
+            </div>
+            <div id="skydiveLastHeardBox" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg);font-size:13px"></div>
             <div class="btn-group" style="margin-bottom:12px">
               <button type="button" class="btn sm" onclick="orderSkydive('pause')">暂停 (Pause)</button>
               <button type="button" class="btn sm" onclick="orderSkydive('resume')">继续 (Resume)</button>
@@ -1735,12 +1747,23 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
                 <label class="field-label" for="skydiveAccountInput">Magpie 账号头 (X-Magpie-Account，可选)</label>
                 <input id="skydiveAccountInput" class="input mono" type="text" placeholder="可选，多账号路由时指定" />
               </div>
+              <div>
+                <label class="field-label" for="skydiveTranscribeModelInput">语音转写模型 (SKYDIVE_TRANSCRIBE_MODEL，可选)</label>
+                <input id="skydiveTranscribeModelInput" class="input mono" type="text" placeholder="留空自动发现网关转写模型（如 Magpie workbuddy-transcribe）或回退本机离线识别" />
+              </div>
               <div style="grid-column:1/-1">
                 <label class="field-label" for="skydiveInstructionsInput">附加系统指令 (SKYDIVE_INSTRUCTIONS，可选)</label>
                 <textarea id="skydiveInstructionsInput" class="textarea" style="min-height:68px" placeholder="例如：优先使用键盘快捷键，修改系统设置前先向我确认..."></textarea>
               </div>
             </div>
             <div class="row" style="margin-top:10px">
+              <div>
+                <div class="row-title">默认开启实时双向语音对话与朗读 (SKYDIVE_VOICE)</div>
+                <div class="row-desc">开启后像原生 GPT Skydive 一样使用宿主机麦克风实时连续对话（WebRTC 直推 Opus 流，Direct 模式自动 VAD 断句转写），自动朗读模型回复并支持开口即打断（Barge-in）</div>
+              </div>
+              <input id="skydiveVoiceCheck" type="checkbox" style="width:18px;height:18px;cursor:pointer" />
+            </div>
+            <div class="row" style="margin-top:6px">
               <div>
                 <div class="row-title">隐藏 Skydive 过程中的窗口 (SKYDIVE_HIDE_WINDOWS)</div>
                 <div class="row-desc">独立于全局「隐藏任务过程中的窗口」设置，默认关闭（不隐藏），确保启动的应用与窗口在当前真实桌面正常显示供 Skydive 视觉识别与人机同屏观察</div>
@@ -6085,6 +6108,7 @@ renderTunnel();
 loadAll(false);
 var skydivePollTimer = null;
 var skydiveLoadedOnce = false;
+var skydiveLastSnap = null;
 
 async function loadSkydiveState(loadModels) {
   try {
@@ -6124,6 +6148,7 @@ function renderSkydiveModels(mr) {
 }
 
 function renderSkydiveSnapshot(snap, fillInputs) {
+  skydiveLastSnap = snap;
   var stTag = document.getElementById('skydiveStateTag');
   if (stTag) {
     stTag.textContent = (snap.state || 'idle') + (snap.activeModel ? (' · ' + snap.activeModel) : '');
@@ -6142,6 +6167,49 @@ function renderSkydiveSnapshot(snap, fillInputs) {
   var reviewing = snap.state === 'reviewing';
   if (approveBtn) approveBtn.style.display = reviewing ? '' : 'none';
   if (rejectBtn) rejectBtn.style.display = reviewing ? '' : 'none';
+
+  var sessionLive = snap.state && snap.state !== 'idle' && snap.state !== 'ended';
+  var voiceBtn = document.getElementById('skydiveVoiceBtn');
+  var muteBtn = document.getElementById('skydiveMuteBtn');
+  var micFill = document.getElementById('skydiveMicMeterFill');
+  var voiceTxt = document.getElementById('skydiveVoiceStatusText');
+  var heardBox = document.getElementById('skydiveLastHeardBox');
+  if (voiceBtn) {
+    if (sessionLive && snap.voice) {
+      voiceBtn.textContent = '关闭实时语音';
+      voiceBtn.className = 'btn sm danger';
+    } else {
+      voiceBtn.textContent = sessionLive ? '开启实时语音' : '一键启动语音对话';
+      voiceBtn.className = 'btn sm primary';
+    }
+  }
+  if (muteBtn) {
+    if (sessionLive && snap.voice) {
+      muteBtn.style.display = '';
+      muteBtn.textContent = snap.muted ? '取消静音' : '静音麦克风';
+    } else {
+      muteBtn.style.display = 'none';
+    }
+  }
+  if (micFill) {
+    var pct = (sessionLive && snap.voice && !snap.muted) ? Math.min(100, Math.max(4, Math.round((snap.micLevel || 0) * 100))) : 0;
+    micFill.style.width = pct + '%';
+  }
+  if (voiceTxt) {
+    if (sessionLive && snap.voice) {
+      voiceTxt.textContent = snap.muted ? '麦克风已静音（点击「取消静音」继续说话）' : '正在聆听宿主机麦克风 · 可直接开口下达指令或随时打断语音播报';
+    } else {
+      voiceTxt.textContent = '未开启实时语音（开启后可直接用宿主机麦克风连续对话、自动朗读回复并支持开口即打断）';
+    }
+  }
+  if (heardBox) {
+    if (snap.lastHeard) {
+      heardBox.style.display = '';
+      heardBox.textContent = '最近语音指令：“' + snap.lastHeard + '”';
+    } else {
+      heardBox.style.display = 'none';
+    }
+  }
 
   var errBox = document.getElementById('skydiveErrorBox');
   if (errBox) {
@@ -6179,8 +6247,12 @@ function renderSkydiveSnapshot(snap, fillInputs) {
     if (sp) sp.value = s.speed || 'balanced';
     var ac = document.getElementById('skydiveAccountInput');
     if (ac) ac.value = s.account || '';
+    var tmi = document.getElementById('skydiveTranscribeModelInput');
+    if (tmi) tmi.value = s.transcribeModel || '';
     var ins = document.getElementById('skydiveInstructionsInput');
     if (ins) ins.value = s.instructions || '';
+    var vc = document.getElementById('skydiveVoiceCheck');
+    if (vc) vc.checked = !!s.voice;
     var rem = document.getElementById('skydiveRememberCheck');
     if (rem) rem.checked = s.remember !== false;
     var hwc = document.getElementById('skydiveHideWindowsCheck');
@@ -6192,7 +6264,7 @@ function renderSkydiveSnapshot(snap, fillInputs) {
   var box = document.getElementById('skydiveStepsBox');
   if (box) {
     var lines = [];
-    lines.push('Platform: ' + (snap.platform || '-') + ' | WebRTC: ' + (snap.webrtcSupported ? 'supported' : 'direct-only') + ' | HideWindows: ' + (snap.hideWindows ? 'on' : 'off (default)') + ' | State: ' + (snap.state || 'idle') + (snap.reason ? (' (' + snap.reason + ')') : ''));
+    lines.push('Platform: ' + (snap.platform || '-') + ' | WebRTC: ' + (snap.webrtcSupported ? 'supported' : 'direct-only') + ' | Voice: ' + (snap.voice ? (snap.muted ? 'muted' : 'listening') : 'off') + ' | HideWindows: ' + (snap.hideWindows ? 'on' : 'off (default)') + ' | State: ' + (snap.state || 'idle') + (snap.reason ? (' (' + snap.reason + ')') : ''));
     if (Array.isArray(snap.displays)) {
       lines.push('Displays: ' + snap.displays.map(function(d) {
         var rw = (d.w || (d.rect && d.rect.w) || 0);
@@ -6213,7 +6285,7 @@ function renderSkydiveSnapshot(snap, fillInputs) {
     box.textContent = lines.join('\n');
   }
 
-  var active = snap.state === 'connecting' || snap.state === 'working' || snap.state === 'yielding' || snap.state === 'reviewing';
+  var active = snap.state === 'connecting' || snap.state === 'working' || snap.state === 'yielding' || snap.state === 'reviewing' || (sessionLive && snap.voice);
   if (active && !skydivePollTimer) {
     skydivePollTimer = setInterval(function() {
       var sec = document.getElementById('sec-skydive');
@@ -6223,7 +6295,7 @@ function renderSkydiveSnapshot(snap, fillInputs) {
         return;
       }
       loadSkydiveState(false);
-    }, 1500);
+    }, 900);
   } else if (!active && skydivePollTimer) {
     clearInterval(skydivePollTimer);
     skydivePollTimer = null;
@@ -6237,9 +6309,11 @@ async function saveSkydiveConfig() {
       apiKey: document.getElementById('skydiveApiKeyInput')?.value || '',
       account: document.getElementById('skydiveAccountInput')?.value || '',
       model: document.getElementById('skydiveModelInput')?.value || '',
+      transcribeModel: document.getElementById('skydiveTranscribeModelInput')?.value || '',
       mode: document.getElementById('skydiveModeSelect')?.value || 'auto',
       speed: document.getElementById('skydiveSpeedSelect')?.value || 'balanced',
       display: parseInt(document.getElementById('skydiveDisplaySelect')?.value || '0', 10) || 0,
+      voice: !!document.getElementById('skydiveVoiceCheck')?.checked,
       remember: !!document.getElementById('skydiveRememberCheck')?.checked,
       hideWindows: !!document.getElementById('skydiveHideWindowsCheck')?.checked,
       instructions: document.getElementById('skydiveInstructionsInput')?.value || ''
@@ -6255,10 +6329,11 @@ async function saveSkydiveConfig() {
   }
 }
 
-async function startSkydiveTask() {
+async function startSkydiveTask(forceVoice) {
   var prompt = (document.getElementById('skydivePromptInput')?.value || '').trim();
-  if (!prompt) {
-    toast('请先输入桌面操控任务描述', true);
+  var wantVoice = forceVoice === true || !!document.getElementById('skydiveVoiceCheck')?.checked;
+  if (!prompt && !wantVoice) {
+    toast('请先输入桌面操控任务描述，或开启实时语音对话直接开口说话', true);
     return;
   }
   try {
@@ -6268,20 +6343,38 @@ async function startSkydiveTask() {
       body: JSON.stringify({
         prompt: prompt,
         model: document.getElementById('skydiveModelInput')?.value || '',
+        transcribeModel: document.getElementById('skydiveTranscribeModelInput')?.value || '',
         baseUrl: document.getElementById('skydiveBaseUrlInput')?.value || '',
         account: document.getElementById('skydiveAccountInput')?.value || '',
         mode: document.getElementById('skydiveModeSelect')?.value || 'auto',
         speed: document.getElementById('skydiveSpeedSelect')?.value || 'balanced',
         display: disp,
+        voice: wantVoice,
         hideWindows: !!document.getElementById('skydiveHideWindowsCheck')?.checked,
         instructions: document.getElementById('skydiveInstructionsInput')?.value || ''
       })
     });
     if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false);
-    toast('Skydive 任务已启动');
+    toast(wantVoice && !prompt ? '实时语音会话已启动，请直接说话' : 'Skydive 任务已启动');
   } catch (e) {
     toast(e.message || '启动 Skydive 失败', true);
   }
+}
+
+async function toggleSkydiveLiveVoice() {
+  var snap = skydiveLastSnap;
+  var live = snap && snap.state && snap.state !== 'idle' && snap.state !== 'ended';
+  if (!live) {
+    await startSkydiveTask(true);
+    return;
+  }
+  await orderSkydive('voice', '', !snap.voice);
+}
+
+async function toggleSkydiveMute() {
+  var snap = skydiveLastSnap;
+  if (!snap || !snap.voice) return;
+  await orderSkydive('mute', '', !snap.muted);
 }
 
 async function sendSkydiveSay() {
@@ -6293,11 +6386,13 @@ async function sendSkydiveSay() {
   await orderSkydive('text', txt);
 }
 
-async function orderSkydive(doCmd, textVal) {
+async function orderSkydive(doCmd, textVal, onVal) {
   try {
+    var payload = { do: doCmd, text: textVal || '' };
+    if (typeof onVal === 'boolean') payload.on = onVal;
     var r = await api('/api/ui/skydive/order', {
       method: 'POST',
-      body: JSON.stringify({ do: doCmd, text: textVal || '' })
+      body: JSON.stringify(payload)
     });
     if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false);
     toast('已执行: ' + doCmd);

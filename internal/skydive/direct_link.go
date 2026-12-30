@@ -28,16 +28,19 @@ type PrivacyHook struct {
 
 // DirectLinkOptions configures an in-process turn-based Skydive Link backed by driver.Driver.
 type DirectLinkOptions struct {
-	BaseURL  string // e.g. http://127.0.0.1:3425/v1
-	APIKey   string
-	Account  string // optional X-Magpie-Account header
-	Model    string
-	Platform string
-	Memory   *memory.Tasks
-	Keeps    func() bool
-	Privacy  *PrivacyHook
-	OnStep   func(driver.Step)
-	Client   *http.Client
+	BaseURL         string // e.g. http://127.0.0.1:3425/v1
+	APIKey          string
+	Account         string // optional X-Magpie-Account header
+	Model           string
+	TranscribeModel string // optional /v1/audio/transcriptions model override
+	Language        string // optional BCP-47 / ISO-639-1 hint (e.g. "zh-CN")
+	Platform        string
+	Memory          *memory.Tasks
+	Keeps           func() bool
+	Privacy         *PrivacyHook
+	OnStep          func(driver.Step)
+	OnHeard         func(text string)
+	Client          *http.Client
 }
 
 const inactiveAudioSDP = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n"
@@ -51,6 +54,7 @@ type directLink struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	drv    *driver.Driver
+	vt     *voiceTranscriber
 	closed bool
 }
 
@@ -83,8 +87,9 @@ func (l *directLink) Offer(_ context.Context) (string, error) {
 func (l *directLink) BindOffer(offerBody string) (statusCode int, answerBody string) {
 	var parsed struct {
 		Session struct {
-			Model   string `json:"model"`
-			Context string `json:"context"`
+			Model   string      `json:"model"`
+			Context string      `json:"context"`
+			Speech  turn.Speech `json:"speech"`
 		} `json:"session"`
 	}
 	_ = json.Unmarshal([]byte(offerBody), &parsed)
@@ -98,6 +103,9 @@ func (l *directLink) BindOffer(offerBody string) (statusCode int, answerBody str
 		return http.StatusGone, `{"error":{"message":"session closed"}}`
 	}
 	l.opts.Model = model
+	if l.opts.Language == "" && strings.TrimSpace(parsed.Session.Speech.Language) != "" {
+		l.opts.Language = strings.TrimSpace(parsed.Session.Speech.Language)
+	}
 	l.drv = driver.New(l.ctx, driver.Options{
 		Context:  parsed.Session.Context,
 		Platform: l.opts.Platform,
@@ -172,7 +180,52 @@ func (l *directLink) tellEngine(b []byte) error {
 }
 
 func (l *directLink) Video(_ []byte, _ time.Time) bool { return true }
-func (l *directLink) Audio(_ []byte, _ time.Time)      {}
+
+func (l *directLink) Audio(pcm16k []byte, _ time.Time) {
+	if len(pcm16k) == 0 {
+		return
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	vt := l.vt
+	if vt == nil {
+		vt = newVoiceTranscriber(
+			l.ctx,
+			l.opts.BaseURL,
+			l.opts.APIKey,
+			l.opts.Account,
+			l.opts.TranscribeModel,
+			l.opts.Language,
+			l.opts.Client,
+			l.handleSpokenTranscript,
+		)
+		l.vt = vt
+	}
+	l.mu.Unlock()
+	vt.PushPCM16K(pcm16k)
+}
+
+func (l *directLink) handleSpokenTranscript(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	l.mu.Lock()
+	closed := l.closed
+	drv := l.drv
+	l.mu.Unlock()
+	if closed || drv == nil {
+		return
+	}
+	if l.opts.OnHeard != nil {
+		l.opts.OnHeard(text)
+	}
+	_ = l.tellEngine(buildHeardEventJSON(text))
+	drv.Hear(buildSpokenAppendJSON(text))
+}
 
 func (l *directLink) Close() {
 	l.mu.Lock()
@@ -182,9 +235,14 @@ func (l *directLink) Close() {
 	}
 	l.closed = true
 	drv := l.drv
+	vt := l.vt
 	l.drv = nil
+	l.vt = nil
 	l.cancel()
 	l.mu.Unlock()
+	if vt != nil {
+		vt.Close()
+	}
 	if drv != nil {
 		drv.Close()
 	}

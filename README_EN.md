@@ -186,14 +186,18 @@ LocalMCP Go embeds the open-source **Skydive** visual desktop computer-use subsy
 - **Dual Transport Modes**:
   - **Direct Turn-Based Vision Driver (`direct`, auto-detected)**: Connects directly to a local Magpie gateway (`http://127.0.0.1:3425/v1`) or any OpenAI-compatible `/v1/chat/completions` vision+tool model, integrated with LocalMCP's privacy masking engine (outbound prompt/screenshot redaction + automatic local placeholder restoration before typing).
   - **Real-Time WebRTC (`/realtime/sd`)**: Full `pion/webrtc/v4` `skydive_v1` data channel and H.264/Opus track negotiation.
+- **Real-Time Two-Way Voice Conversation (Talk Hands-Free Like Native GPT Skydive)**:
+  - **Zero-CGo Native Audio (`CGO_ENABLED=0`)**: Low-latency Windows `winmm.dll` (`waveInOpen` / `waveOutOpen`) microphone capture and real-time RMS-tracked TTS playback, driving adaptive acoustic echo suppression and **<5ms speech barge-in** (speaking over TTS immediately interrupts playback and forwards your full utterance).
+  - **Works Across Both Transports**: Streams live `48kHz Opus` frames over **WebRTC (`/realtime/sd`)**, and in **Direct (`/v1/chat/completions`)** mode automatically runs pure-Go VAD utterance segmentation + gateway `/v1/audio/transcriptions` (auto-discovering `/v1/models?kind=transcription` such as Magpie's `workbuddy/workbuddy-transcribe`, with offline Windows `System.Speech.Recognition` fallback) while reading model replies aloud automatically.
 - **Four Ways to Use**:
-  1. **MCP Tool `skydive`**: Supports `status`, `models`, `start`, `say`, `wait`, `pause`, `resume`, `stop`, `end`, `approve`, `reject`, `exec` (`computer.click/move/drag/type/hotkey/scroll/ink`), `clear_drawings`, `forget`, and `diagnostics`, guarded by `ALLOW_GUI`, `ALLOW_SCREENSHOT`, OAuth `local.control`, and `CONTROL_PIN`.
+  1. **MCP Tool `skydive`**: Supports `status`, `models`, `start`, `say`, `voice`, `mute`, `wait`, `pause`, `resume`, `stop`, `end`, `approve`, `reject`, `exec` (`computer.click/move/drag/type/hotkey/scroll/ink`), `clear_drawings`, `forget`, and `diagnostics`, guarded by `ALLOW_GUI`, `ALLOW_SCREENSHOT`, OAuth `local.control`, and `CONTROL_PIN`.
   2. **Multi-Agent Engine**: Dispatch `agent_dispatch(engine="skydive", prompt="...")` and stream step-by-step progress via `agent_result`.
-  3. **`/admin` Web Console**: Visual **Skydive Desktop** panel for model discovery, live session control, an independent **`SKYDIVE_HIDE_WINDOWS` toggle (off / visible by default, decoupled from global `HIDE_TASK_WINDOWS` so windows appear normally on the interactive desktop for visual recognition and human collaboration)**, 30-day task memory, and zero-PII diagnostic reports.
+  3. **`/admin` Web Console**: Visual **Skydive Desktop** panel for model discovery, **one-click hands-free live voice conversation (with real-time MIC meter & mute toggle)**, live session control, an independent **`SKYDIVE_HIDE_WINDOWS` toggle (off / visible by default, decoupled from global `HIDE_TASK_WINDOWS` so windows appear normally on the interactive desktop for visual recognition and human collaboration)**, 30-day task memory, and zero-PII diagnostic reports.
   4. **CLI Subcommand**:
      ```powershell
      localmcp skydive --models
      localmcp skydive "Open Notepad, type Hello Skydive, and arrange the window"
+     localmcp skydive --voice
      ```
      Press `Ctrl+Shift+.` (`Cmd+Shift+.` on macOS) or double-tap `Esc` anytime for an instant emergency stop.
 

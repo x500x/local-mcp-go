@@ -57,25 +57,29 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 						"status", "models", "start", "say", "wait",
 						"pause", "resume", "stop", "end",
 						"approve", "reject", "speed", "display", "hide_windows",
+						"voice", "mute",
 						"clear_drawings", "exec", "forget", "diagnostics",
 					},
 				},
-				"prompt":         map[string]any{"type": "string"},
-				"text":           map[string]any{"type": "string"},
-				"model":          map[string]any{"type": "string"},
-				"base_url":       map[string]any{"type": "string"},
-				"account":        map[string]any{"type": "string"},
-				"mode":           map[string]any{"type": "string", "enum": []string{"auto", "direct", "webrtc"}},
-				"speed":          map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
-				"display":        map[string]any{"type": "integer", "minimum": 0},
-				"instructions":   map[string]any{"type": "string"},
-				"folder":         map[string]any{"type": "string"},
-				"hide_windows":   map[string]any{"type": "boolean", "description": "Dedicated Skydive window-hiding toggle (defaults to SKYDIVE_HIDE_WINDOWS=false / not hidden)."},
-				"new_session":    map[string]any{"type": "boolean"},
-				"wait_ms":        map[string]any{"type": "integer", "minimum": 0, "maximum": maxSkydiveWaitMs},
-				"after_seq":      map[string]any{"type": "integer", "minimum": 0},
-				"wait_turn_done": map[string]any{"type": "boolean"},
-				"capture_still":  map[string]any{"type": "boolean"},
+				"prompt":           map[string]any{"type": "string"},
+				"text":             map[string]any{"type": "string"},
+				"model":            map[string]any{"type": "string"},
+				"transcribe_model": map[string]any{"type": "string", "description": "Optional /v1/audio/transcriptions model override for Direct-mode voice conversation."},
+				"base_url":         map[string]any{"type": "string"},
+				"account":          map[string]any{"type": "string"},
+				"mode":             map[string]any{"type": "string", "enum": []string{"auto", "direct", "webrtc"}},
+				"speed":            map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
+				"display":          map[string]any{"type": "integer", "minimum": 0},
+				"voice":            map[string]any{"type": "boolean", "description": "Enable two-way live voice conversation (host microphone + TTS read-aloud with barge-in)."},
+				"muted":            map[string]any{"type": "boolean", "description": "Mute or unmute microphone while voice mode is active."},
+				"instructions":     map[string]any{"type": "string"},
+				"folder":           map[string]any{"type": "string"},
+				"hide_windows":     map[string]any{"type": "boolean", "description": "Dedicated Skydive window-hiding toggle (defaults to SKYDIVE_HIDE_WINDOWS=false / not hidden)."},
+				"new_session":      map[string]any{"type": "boolean"},
+				"wait_ms":          map[string]any{"type": "integer", "minimum": 0, "maximum": maxSkydiveWaitMs},
+				"after_seq":        map[string]any{"type": "integer", "minimum": 0},
+				"wait_turn_done":   map[string]any{"type": "boolean"},
+				"capture_still":    map[string]any{"type": "boolean"},
 				"commands": map[string]any{
 					"type":     "array",
 					"minItems": 1,
@@ -195,21 +199,29 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 					hw := boolArg(args, "hide_windows", false)
 					hideWinPtr = &hw
 				}
+				var voicePtr *bool
+				if _, hasV := args["voice"]; hasV {
+					vv := boolArg(args, "voice", false)
+					voicePtr = &vv
+				}
 				prompt := cmp.Or(strings.TrimSpace(strArg(args, "prompt")), strings.TrimSpace(strArg(args, "text")))
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 				snap, err := mgr.Start(ctx, skydive.StartRequest{
-					Prompt:       prompt,
-					Model:        strArg(args, "model"),
-					BaseURL:      strArg(args, "base_url"),
-					Account:      strArg(args, "account"),
-					Mode:         strArg(args, "mode"),
-					Speed:        speed,
-					Display:      dispPtr,
-					Instructions: strArg(args, "instructions"),
-					Folder:       folder,
-					HideWindows:  hideWinPtr,
-					NewSession:   boolArg(args, "new_session", false),
+					Prompt:          prompt,
+					Model:           strArg(args, "model"),
+					TranscribeModel: strArg(args, "transcribe_model"),
+					BaseURL:         strArg(args, "base_url"),
+					Account:         strArg(args, "account"),
+					Mode:            strArg(args, "mode"),
+					Speed:           speed,
+					Display:         dispPtr,
+					Voice:           voicePtr,
+					Muted:           boolArg(args, "muted", false),
+					Instructions:    strArg(args, "instructions"),
+					Folder:          folder,
+					HideWindows:     hideWinPtr,
+					NewSession:      boolArg(args, "new_session", false),
 				})
 				if err != nil {
 					return core.ErrorResult(err)
@@ -285,6 +297,25 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				return core.JSONResult(map[string]any{"ok": true, "hideWindows": hw, "skydive": mgr.Status(ctx)})
+
+			case "voice":
+				on := boolArg(args, "voice", true)
+				if on {
+					if err := requireGuiAndScreen(true); err != nil {
+						return core.ErrorResult(err)
+					}
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				snap := mgr.Order(ctx, skydive.Order{Do: "voice", On: on})
+				return core.JSONResult(map[string]any{"ok": true, "voice": on, "skydive": snap})
+
+			case "mute":
+				on := boolArg(args, "muted", true)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				snap := mgr.Order(ctx, skydive.Order{Do: "mute", On: on})
+				return core.JSONResult(map[string]any{"ok": true, "muted": on, "skydive": snap})
 
 			case "display":
 				d := intArg(args, "display", -1)

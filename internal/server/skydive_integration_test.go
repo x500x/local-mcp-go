@@ -110,14 +110,16 @@ func TestSkydiveMCPGuardsModelsAndUIConfig(t *testing.T) {
 	cookie := loginRec.Result().Cookies()[0]
 
 	cfgPayload, _ := json.Marshal(map[string]any{
-		"baseUrl":      mockMagpie.URL,
-		"model":        "auto/qwen4-vl-test",
-		"mode":         "direct",
-		"speed":        "fast",
-		"display":      0,
-		"remember":     false,
-		"hideWindows":  true,
-		"instructions": "Prefer keyboard shortcuts",
+		"baseUrl":         mockMagpie.URL,
+		"model":           "auto/qwen4-vl-test",
+		"transcribeModel": "workbuddy/workbuddy-transcribe",
+		"mode":            "direct",
+		"speed":           "fast",
+		"display":         0,
+		"voice":           true,
+		"remember":        false,
+		"hideWindows":     true,
+		"instructions":    "Prefer keyboard shortcuts",
 	})
 	cfgReq := httptest.NewRequest(http.MethodPost, "/api/ui/skydive/config", bytes.NewReader(cfgPayload))
 	cfgReq.Header.Set("Content-Type", "application/json")
@@ -127,8 +129,8 @@ func TestSkydiveMCPGuardsModelsAndUIConfig(t *testing.T) {
 	if cfgRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/ui/skydive/config failed: %d %s", cfgRec.Code, cfgRec.Body.String())
 	}
-	if !srv.Config.State().SkydiveHideWindows {
-		t.Fatalf("expected SkydiveHideWindows=true after config update")
+	if !srv.Config.State().SkydiveHideWindows || !srv.Config.State().SkydiveVoice || srv.Config.State().SkydiveTranscribeModel != "workbuddy/workbuddy-transcribe" {
+		t.Fatalf("expected SkydiveHideWindows=true, SkydiveVoice=true, SkydiveTranscribeModel set after config update")
 	}
 
 	envBytes, err := os.ReadFile(filepath.Join(tmp, ".env"))
@@ -138,9 +140,11 @@ func TestSkydiveMCPGuardsModelsAndUIConfig(t *testing.T) {
 	envText := string(envBytes)
 	for _, want := range []string{
 		"SKYDIVE_MODEL=auto/qwen4-vl-test",
+		"SKYDIVE_TRANSCRIBE_MODEL=workbuddy/workbuddy-transcribe",
 		"SKYDIVE_MODE=direct",
 		"SKYDIVE_SPEED=fast",
 		"SKYDIVE_MEMORY=0",
+		"SKYDIVE_VOICE=1",
 		"SKYDIVE_HIDE_WINDOWS=1",
 	} {
 		if !strings.Contains(envText, want) {
@@ -148,8 +152,8 @@ func TestSkydiveMCPGuardsModelsAndUIConfig(t *testing.T) {
 		}
 	}
 
-	// Reset hideWindows back to default false and verify SKYDIVE_HIDE_WINDOWS=0 persists
-	resetPayload, _ := json.Marshal(map[string]any{"hideWindows": false})
+	// Reset hideWindows & voice back to default false and verify SKYDIVE_HIDE_WINDOWS=0 / SKYDIVE_VOICE=0 persist
+	resetPayload, _ := json.Marshal(map[string]any{"hideWindows": false, "voice": false})
 	resetReq := httptest.NewRequest(http.MethodPost, "/api/ui/skydive/config", bytes.NewReader(resetPayload))
 	resetReq.Header.Set("Content-Type", "application/json")
 	resetReq.AddCookie(cookie)

@@ -53,18 +53,20 @@ type StepLog struct {
 
 // Settings holds runtime-configurable Skydive preferences.
 type Settings struct {
-	BaseURL      string `json:"baseUrl"`
-	APIKey       string `json:"-"`
-	HasAPIKey    bool   `json:"hasApiKey"`
-	Account      string `json:"account,omitempty"`
-	Model        string `json:"model"`
-	Mode         string `json:"mode"`  // "auto", "direct", "webrtc"
-	Speed        Speed  `json:"speed"` // "deliberate", "balanced", "fast"
-	Display      uint32 `json:"display"`
-	Remember     bool   `json:"remember"`
-	HideWindows  bool   `json:"hideWindows"`
-	Instructions string `json:"instructions,omitempty"`
-	Folder       string `json:"folder,omitempty"`
+	BaseURL         string `json:"baseUrl"`
+	APIKey          string `json:"-"`
+	HasAPIKey       bool   `json:"hasApiKey"`
+	Account         string `json:"account,omitempty"`
+	Model           string `json:"model"`
+	TranscribeModel string `json:"transcribeModel,omitempty"`
+	Mode            string `json:"mode"`  // "auto", "direct", "webrtc"
+	Speed           Speed  `json:"speed"` // "deliberate", "balanced", "fast"
+	Display         uint32 `json:"display"`
+	Voice           bool   `json:"voice"`
+	Remember        bool   `json:"remember"`
+	HideWindows     bool   `json:"hideWindows"`
+	Instructions    string `json:"instructions,omitempty"`
+	Folder          string `json:"folder,omitempty"`
 }
 
 // Snapshot represents the full observable state of the Skydive manager.
@@ -79,6 +81,10 @@ type Snapshot struct {
 	Error           string    `json:"error,omitempty"`
 	Label           string    `json:"label,omitempty"`
 	Prompt          string    `json:"prompt,omitempty"`
+	LastHeard       string    `json:"lastHeard,omitempty"`
+	Voice           bool      `json:"voice"`
+	Muted           bool      `json:"muted"`
+	MicLevel        float64   `json:"micLevel"`
 	ActiveModel     string    `json:"activeModel,omitempty"`
 	ActiveMode      string    `json:"activeMode,omitempty"`
 	ActiveGateway   string    `json:"activeGateway,omitempty"`
@@ -97,18 +103,21 @@ type Snapshot struct {
 
 // StartRequest specifies parameters for starting or continuing a Skydive task.
 type StartRequest struct {
-	Prompt       string
-	Model        string
-	BaseURL      string
-	APIKey       string
-	Account      string
-	Mode         string // "auto" | "direct" | "webrtc"
-	Speed        Speed
-	Display      *uint32
-	Instructions string
-	Folder       string
-	HideWindows  *bool
-	NewSession   bool
+	Prompt          string
+	Model           string
+	TranscribeModel string
+	BaseURL         string
+	APIKey          string
+	Account         string
+	Mode            string // "auto" | "direct" | "webrtc"
+	Speed           Speed
+	Display         *uint32
+	Voice           *bool
+	Muted           bool
+	Instructions    string
+	Folder          string
+	HideWindows     *bool
+	NewSession      bool
 }
 
 // Manager coordinates the in-process Skydive Engine, Host, Direct/WebRTC links, memory, and diagnostics.
@@ -119,25 +128,30 @@ type Manager struct {
 	book       memory.Book
 	record     record.Log
 
-	mu          sync.Mutex
-	eng         *Engine
-	host        Host
-	seq         int64
-	sessionID   string
-	state       string
-	reason      string
-	errText     string
-	label       string
-	prompt      string
-	activeModel string
-	activeMode  string
-	activeGW      string
-	activeHideWin bool
-	shows       bool
-	reviewMs    float64
-	steps       []StepLog
-	updatedAt   time.Time
-	waiters     map[chan struct{}]struct{}
+	mu               sync.Mutex
+	eng              *Engine
+	host             Host
+	seq              int64
+	sessionID        string
+	state            string
+	reason           string
+	errText          string
+	label            string
+	prompt           string
+	lastHeard        string
+	voice            bool
+	muted            bool
+	micLevel         float64
+	activeModel      string
+	activeTransModel string
+	activeMode       string
+	activeGW         string
+	activeHideWin    bool
+	shows            bool
+	reviewMs         float64
+	steps            []StepLog
+	updatedAt        time.Time
+	waiters          map[chan struct{}]struct{}
 
 	pendingDirect *directLink
 }
@@ -373,6 +387,7 @@ func (m *Manager) newSessionLink(on LinkEvents) (Link, error) {
 	m.mu.Lock()
 	mode := m.activeMode
 	model := m.activeModel
+	transModel := m.activeTransModel
 	gw := m.activeGW
 	m.mu.Unlock()
 
@@ -390,21 +405,40 @@ func (m *Manager) newSessionLink(on LinkEvents) (Link, error) {
 		past = m.book.Tasks(gw, model)
 	}
 	dl, sid := NewDirectLink(DirectLinkOptions{
-		BaseURL:  gw,
-		APIKey:   apiKey,
-		Account:  cfg.Account,
-		Model:    model,
-		Platform: PlatformName(),
-		Memory:   past,
-		Keeps:    func() bool { return m.currentSettings().Remember },
-		Privacy:  m.privacy,
-		OnStep:   m.onDriverStep,
+		BaseURL:         gw,
+		APIKey:          apiKey,
+		Account:         cfg.Account,
+		Model:           model,
+		TranscribeModel: cmp.Or(strings.TrimSpace(transModel), strings.TrimSpace(cfg.TranscribeModel)),
+		Platform:        PlatformName(),
+		Memory:          past,
+		Keeps:           func() bool { return m.currentSettings().Remember },
+		Privacy:         m.privacy,
+		OnStep:          m.onDriverStep,
+		OnHeard:         m.onHeardTranscript,
 	}, on)
 	m.mu.Lock()
 	m.pendingDirect = dl.(*directLink)
 	m.sessionID = sid
 	m.mu.Unlock()
 	return dl, nil
+}
+
+func (m *Manager) onHeardTranscript(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	m.record.Add("voice transcript received (%d bytes)", len(text))
+	m.mu.Lock()
+	m.lastHeard = text
+	m.prompt = text
+	m.errText = ""
+	m.notifyLocked()
+	m.mu.Unlock()
+	if m.currentSettings().Remember {
+		_ = memory.AddTypedIn(m.memoryDir, text, time.Now())
+	}
 }
 
 func (m *Manager) onDriverStep(st driver.Step) {
@@ -440,10 +474,21 @@ func (m *Manager) onEngineNote(n Note) {
 	case "offer":
 		go m.handleSessionOffer(n.Body)
 		return
+	case "loud":
+		m.mu.Lock()
+		m.micLevel = n.Level
+		m.notifyLocked()
+		m.mu.Unlock()
+		return
 	case "state":
 		m.mu.Lock()
 		m.state = n.State
 		m.reason = n.Reason
+		m.voice = n.Voice
+		m.muted = n.Muted
+		if !n.Voice || n.Muted || n.State == Ended || n.State == Idle {
+			m.micLevel = 0
+		}
 		if n.Error != "" {
 			m.errText = n.Error
 		} else if n.State == Ready || n.State == Working || n.State == Connecting {
@@ -541,6 +586,11 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 	if req.HideWindows != nil {
 		hideWin = *req.HideWindows
 	}
+	voice := cfg.Voice
+	if req.Voice != nil {
+		voice = *req.Voice
+	}
+	transModel := cmp.Or(strings.TrimSpace(req.TranscribeModel), strings.TrimSpace(cfg.TranscribeModel))
 
 	// Auto-select first vision+tool model from gateway when model is unspecified and mode != "webrtc".
 	if model == "" && strings.ToLower(reqMode) != "webrtc" {
@@ -594,9 +644,14 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 	if !sameSession {
 		m.mu.Lock()
 		m.activeModel = model
+		m.activeTransModel = transModel
 		m.activeMode = effMode
 		m.activeGW = baseURL
 		m.activeHideWin = hideWin
+		m.voice = voice
+		m.muted = req.Muted
+		m.micLevel = 0
+		m.lastHeard = ""
 		m.errText = ""
 		m.reason = ""
 		m.label = ""
@@ -612,9 +667,12 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 				Model:        model,
 				Speed:        speed,
 				Display:      display,
+				Voice:        voice,
+				Muted:        req.Muted,
 				Instructions: cmp.Or(strings.TrimSpace(req.Instructions), cfg.Instructions),
 				Folder:       cmp.Or(strings.TrimSpace(req.Folder), cfg.Folder),
 				Drawing:      DrawingNames(),
+				Speech:       turn.Speech{Known: []string{"zh-CN", "en-US"}},
 			},
 		})
 	} else {
@@ -623,6 +681,12 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 			m.activeHideWin = hideWin
 			m.notifyLocked()
 			m.mu.Unlock()
+		}
+		if req.Voice != nil {
+			eng.Do(Order{Do: "voice", On: voice})
+			if voice && req.Muted {
+				eng.Do(Order{Do: "mute", On: true})
+			}
 		}
 		if strings.TrimSpace(req.Prompt) != "" {
 			m.mu.Lock()
@@ -715,6 +779,10 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 		Error:           m.errText,
 		Label:           m.label,
 		Prompt:          m.prompt,
+		LastHeard:       m.lastHeard,
+		Voice:           m.voice,
+		Muted:           m.muted,
+		MicLevel:        m.micLevel,
 		ActiveModel:     m.activeModel,
 		ActiveMode:      m.activeMode,
 		ActiveGateway:   m.activeGW,

@@ -62,17 +62,19 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 
 	case r.Method == http.MethodPost && p == "/api/ui/skydive/config":
 		var body struct {
-			BaseURL      *string `json:"baseUrl"`
-			APIKey       *string `json:"apiKey"`
-			ClearAPIKey  bool    `json:"clearApiKey"`
-			Account      *string `json:"account"`
-			Model        *string `json:"model"`
-			Mode         *string `json:"mode"`
-			Speed        *string `json:"speed"`
-			Display      *int    `json:"display"`
-			Remember     *bool   `json:"remember"`
-			HideWindows  *bool   `json:"hideWindows"`
-			Instructions *string `json:"instructions"`
+			BaseURL         *string `json:"baseUrl"`
+			APIKey          *string `json:"apiKey"`
+			ClearAPIKey     bool    `json:"clearApiKey"`
+			Account         *string `json:"account"`
+			Model           *string `json:"model"`
+			TranscribeModel *string `json:"transcribeModel"`
+			Mode            *string `json:"mode"`
+			Speed           *string `json:"speed"`
+			Display         *int    `json:"display"`
+			Voice           *bool   `json:"voice"`
+			Remember        *bool   `json:"remember"`
+			HideWindows     *bool   `json:"hideWindows"`
+			Instructions    *string `json:"instructions"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
@@ -93,6 +95,9 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			if body.Model != nil {
 				cs.SkydiveModel = strings.TrimSpace(*body.Model)
 			}
+			if body.TranscribeModel != nil {
+				cs.SkydiveTranscribeModel = strings.TrimSpace(*body.TranscribeModel)
+			}
 			if body.Mode != nil {
 				m := strings.ToLower(strings.TrimSpace(*body.Mode))
 				if m == "auto" || m == "direct" || m == "webrtc" {
@@ -108,6 +113,9 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			if body.Display != nil && *body.Display >= 0 {
 				cs.SkydiveDisplay = *body.Display
 			}
+			if body.Voice != nil {
+				cs.SkydiveVoice = *body.Voice
+			}
 			if body.Remember != nil {
 				cs.SkydiveRemember = *body.Remember
 			}
@@ -120,6 +128,11 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 		})
 		if body.HideWindows != nil {
 			u.skydive.SetActiveHideWindows(*body.HideWindows)
+		}
+		if body.Voice != nil && u.skydive.IsActive() {
+			vctx, vcancel := context.WithTimeout(r.Context(), 2*time.Second)
+			u.skydive.Order(vctx, skydive.Order{Do: "voice", On: *body.Voice})
+			vcancel()
 		}
 		if err := u.config.PersistToEnv(); err != nil {
 			core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
@@ -144,17 +157,20 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		var body struct {
-			Prompt       string  `json:"prompt"`
-			Model        string  `json:"model"`
-			BaseURL      string  `json:"baseUrl"`
-			Account      string  `json:"account"`
-			Mode         string  `json:"mode"`
-			Speed        string  `json:"speed"`
-			Display      *uint32 `json:"display"`
-			Instructions string  `json:"instructions"`
-			Folder       string  `json:"folder"`
-			HideWindows  *bool   `json:"hideWindows"`
-			NewSession   bool    `json:"newSession"`
+			Prompt          string  `json:"prompt"`
+			Model           string  `json:"model"`
+			TranscribeModel string  `json:"transcribeModel"`
+			BaseURL         string  `json:"baseUrl"`
+			Account         string  `json:"account"`
+			Mode            string  `json:"mode"`
+			Speed           string  `json:"speed"`
+			Display         *uint32 `json:"display"`
+			Voice           *bool   `json:"voice"`
+			Muted           bool    `json:"muted"`
+			Instructions    string  `json:"instructions"`
+			Folder          string  `json:"folder"`
+			HideWindows     *bool   `json:"hideWindows"`
+			NewSession      bool    `json:"newSession"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
@@ -172,17 +188,20 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
 		snap, err := u.skydive.Start(ctx, skydive.StartRequest{
-			Prompt:       body.Prompt,
-			Model:        body.Model,
-			BaseURL:      body.BaseURL,
-			Account:      body.Account,
-			Mode:         body.Mode,
-			Speed:        skydive.Speed(strings.ToLower(strings.TrimSpace(body.Speed))),
-			Display:      body.Display,
-			Instructions: body.Instructions,
-			Folder:       folder,
-			HideWindows:  body.HideWindows,
-			NewSession:   body.NewSession,
+			Prompt:          body.Prompt,
+			Model:           body.Model,
+			TranscribeModel: body.TranscribeModel,
+			BaseURL:         body.BaseURL,
+			Account:         body.Account,
+			Mode:            body.Mode,
+			Speed:           skydive.Speed(strings.ToLower(strings.TrimSpace(body.Speed))),
+			Display:         body.Display,
+			Voice:           body.Voice,
+			Muted:           body.Muted,
+			Instructions:    body.Instructions,
+			Folder:          folder,
+			HideWindows:     body.HideWindows,
+			NewSession:      body.NewSession,
 		})
 		if err != nil {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "skydive": snap}, nil)
@@ -204,7 +223,12 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 				core.SendJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "ALLOW_GUI=1 and ALLOW_SCREENSHOT=1 are required"}, nil)
 				return true
 			}
-		case "pause", "stop", "end", "reject", "clear", "speed", "display", "letgo":
+		case "voice":
+			if body.On && (!st.AllowGui || !st.AllowScreenshot) {
+				core.SendJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "ALLOW_GUI=1 and ALLOW_SCREENSHOT=1 are required"}, nil)
+				return true
+			}
+		case "mute", "pause", "stop", "end", "reject", "clear", "speed", "display", "letgo":
 		default:
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "unsupported order"}, nil)
 			return true

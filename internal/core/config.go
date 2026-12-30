@@ -42,17 +42,17 @@ var defaultSafeExecutables = []string{
 
 // Capabilities exposes enabled permission flags.
 type Capabilities struct {
-	Writes               bool `json:"writes"`
-	Shell                bool `json:"shell"`
-	UnsafeShell          bool `json:"unsafeShell"`
-	Screenshot           bool `json:"screenshot"`
-	Open                 bool `json:"open"`
-	AppleScript          bool `json:"appleScript"`
-	Gui                  bool `json:"gui"`
-	Agents               bool `json:"agents"`
-	PowerShell           bool `json:"powerShell"`
-	ReadToolsRequireAuth bool `json:"readToolsRequireAuth"`
-	OAuth                bool `json:"oauth"`
+	Writes                bool `json:"writes"`
+	Shell                 bool `json:"shell"`
+	UnsafeShell           bool `json:"unsafeShell"`
+	Screenshot            bool `json:"screenshot"`
+	Open                  bool `json:"open"`
+	AppleScript           bool `json:"appleScript"`
+	Gui                   bool `json:"gui"`
+	Agents                bool `json:"agents"`
+	PowerShell            bool `json:"powerShell"`
+	ReadToolsRequireAuth  bool `json:"readToolsRequireAuth"`
+	OAuth                 bool `json:"oauth"`
 	PinFallbackForControl bool `json:"pinFallbackForControl"`
 }
 
@@ -129,9 +129,11 @@ type ConfigState struct {
 	SkydiveAPIKey           string
 	SkydiveAccount          string
 	SkydiveModel            string
+	SkydiveTranscribeModel  string
 	SkydiveMode             string
 	SkydiveSpeed            string
 	SkydiveDisplay          int
+	SkydiveVoice            bool
 	SkydiveRemember         bool
 	SkydiveHideWindows      bool
 	SkydiveInstructions     string
@@ -580,6 +582,8 @@ var (
 		"SKYDIVE_API_KEY":                 {},
 		"SKYDIVE_ACCOUNT":                 {},
 		"SKYDIVE_HIDE_WINDOWS":            {},
+		"SKYDIVE_VOICE":                   {},
+		"SKYDIVE_TRANSCRIBE_MODEL":        {},
 		"SKYDIVE_MODEL":                   {},
 		"SKYDIVE_MODE":                    {},
 		"SKYDIVE_SPEED":                   {},
@@ -1051,9 +1055,11 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			SkydiveAPIKey:           strings.TrimSpace(merged["SKYDIVE_API_KEY"]),
 			SkydiveAccount:          strings.TrimSpace(merged["SKYDIVE_ACCOUNT"]),
 			SkydiveModel:            strings.TrimSpace(merged["SKYDIVE_MODEL"]),
+			SkydiveTranscribeModel:  strings.TrimSpace(merged["SKYDIVE_TRANSCRIBE_MODEL"]),
 			SkydiveMode:             normalizeSkydiveMode(merged["SKYDIVE_MODE"]),
 			SkydiveSpeed:            normalizeSkydiveSpeed(merged["SKYDIVE_SPEED"]),
 			SkydiveDisplay:          max(0, parseIntEnv(merged["SKYDIVE_DISPLAY"], 0)),
+			SkydiveVoice:            ParseEnvFlag(merged["SKYDIVE_VOICE"], false),
 			SkydiveRemember:         ParseEnvFlag(merged["SKYDIVE_MEMORY"], true),
 			SkydiveHideWindows:      ParseEnvFlag(merged["SKYDIVE_HIDE_WINDOWS"], false),
 			SkydiveInstructions:     strings.TrimSpace(merged["SKYDIVE_INSTRUCTIONS"]),
@@ -1249,9 +1255,11 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	rc.state.SkydiveAPIKey = strings.TrimSpace(pickVal("SKYDIVE_API_KEY"))
 	rc.state.SkydiveAccount = strings.TrimSpace(pickVal("SKYDIVE_ACCOUNT"))
 	rc.state.SkydiveModel = strings.TrimSpace(pickVal("SKYDIVE_MODEL"))
+	rc.state.SkydiveTranscribeModel = strings.TrimSpace(pickVal("SKYDIVE_TRANSCRIBE_MODEL"))
 	rc.state.SkydiveMode = normalizeSkydiveMode(pickVal("SKYDIVE_MODE"))
 	rc.state.SkydiveSpeed = normalizeSkydiveSpeed(pickVal("SKYDIVE_SPEED"))
 	rc.state.SkydiveDisplay = max(0, parseIntEnv(pickVal("SKYDIVE_DISPLAY"), 0))
+	rc.state.SkydiveVoice = ParseEnvFlag(pickVal("SKYDIVE_VOICE"), false)
 	rc.state.SkydiveRemember = ParseEnvFlag(pickVal("SKYDIVE_MEMORY"), true)
 	rc.state.SkydiveHideWindows = ParseEnvFlag(pickVal("SKYDIVE_HIDE_WINDOWS"), false)
 	rc.state.SkydiveInstructions = strings.TrimSpace(pickVal("SKYDIVE_INSTRUCTIONS"))
@@ -1679,6 +1687,7 @@ func (rc *RuntimeConfig) PersistToEnv() error {
 	setOrDel("SKYDIVE_API_KEY", s.SkydiveAPIKey)
 	setOrDel("SKYDIVE_ACCOUNT", s.SkydiveAccount)
 	setOrDel("SKYDIVE_MODEL", s.SkydiveModel)
+	setOrDel("SKYDIVE_TRANSCRIBE_MODEL", s.SkydiveTranscribeModel)
 	if m := normalizeSkydiveMode(s.SkydiveMode); m != "auto" {
 		existing["SKYDIVE_MODE"] = m
 	} else {
@@ -1698,6 +1707,11 @@ func (rc *RuntimeConfig) PersistToEnv() error {
 		existing["SKYDIVE_MEMORY"] = "0"
 	} else if _, had := existing["SKYDIVE_MEMORY"]; had {
 		existing["SKYDIVE_MEMORY"] = "1"
+	}
+	if s.SkydiveVoice {
+		existing["SKYDIVE_VOICE"] = "1"
+	} else if _, had := existing["SKYDIVE_VOICE"]; had {
+		existing["SKYDIVE_VOICE"] = "0"
 	}
 	if s.SkydiveHideWindows {
 		existing["SKYDIVE_HIDE_WINDOWS"] = "1"
@@ -1884,4 +1898,3 @@ func normalizeSkydiveSpeed(raw string) string {
 		return "balanced"
 	}
 }
-

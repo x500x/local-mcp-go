@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"image"
 	_ "image/png"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -48,6 +49,13 @@ type unixHost struct {
 	still     stillness
 	cursorX   float64
 	cursorY   float64
+
+	micMu     sync.Mutex
+	micCancel context.CancelFunc
+	micDone   chan struct{}
+
+	ttsMu     sync.Mutex
+	ttsCancel context.CancelFunc
 }
 
 // NewHost creates a pure-Go Unix (Linux X11/Wayland or non-CGo macOS) Skydive Host.
@@ -254,11 +262,177 @@ func (h *unixHost) Keyframe()       {}
 func (h *unixHost) Bitrate(_ int)   {}
 func (h *unixHost) Hide(_ []uint32) {}
 func (h *unixHost) StartMic() error {
-	return errors.New("microphone capture unavailable in pure-Go Unix mode")
+	h.StopMic()
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return errors.New("ffmpeg is required for microphone capture in pure-Go Unix mode")
+	}
+	var inArgs []string
+	if runtime.GOOS == "darwin" {
+		inArgs = []string{"-f", "avfoundation", "-i", ":0"}
+	} else {
+		inArgs = []string{"-f", "pulse", "-i", "default"}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	args := append([]string{"-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"}, inArgs...)
+	args = append(args, "-f", "s16le", "-ar", "48000", "-ac", "1", "pipe:1")
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	outPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return err
+	}
+	done := make(chan struct{})
+	h.micMu.Lock()
+	h.micCancel = cancel
+	h.micDone = done
+	h.micMu.Unlock()
+
+	go func() {
+		defer close(done)
+		defer func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+		}()
+		var opusIn io.WriteCloser
+		var opusCmd *exec.Cmd
+		defer func() {
+			if opusIn != nil {
+				_ = opusIn.Close()
+			}
+			if opusCmd != nil && opusCmd.Process != nil {
+				_ = opusCmd.Process.Kill()
+				_ = opusCmd.Wait()
+			}
+		}()
+		buf := make([]byte, 960*2) // 20ms @ 48 kHz mono s16le
+		for ctx.Err() == nil {
+			if _, rerr := io.ReadFull(outPipe, buf); rerr != nil {
+				return
+			}
+			at := time.Now()
+			rms := pcm16RMS(buf)
+			if h.eng == nil {
+				continue
+			}
+			h.eng.Loud(rms)
+			if h.eng.IsStills() {
+				if pcm16k := downsample48kTo16kS16LE(buf); len(pcm16k) > 0 {
+					h.eng.Sound(pcm16k, at)
+				}
+				continue
+			}
+			if opusIn == nil {
+				ec := exec.CommandContext(ctx, ffmpegPath,
+					"-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay",
+					"-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "pipe:0",
+					"-c:a", "libopus", "-b:a", "32k", "-application", "voip",
+					"-frame_duration", "20", "-page_duration", "20000", "-flush_packets", "1",
+					"-f", "ogg", "pipe:1",
+				)
+				ip, ierr := ec.StdinPipe()
+				op, oerr := ec.StdoutPipe()
+				if ierr == nil && oerr == nil && ec.Start() == nil {
+					opusCmd, opusIn = ec, ip
+					go func() {
+						_ = readOggOpusPackets(op, func(pkt []byte) {
+							if ctx.Err() == nil && h.eng != nil {
+								h.eng.Sound(pkt, time.Now())
+							}
+						})
+					}()
+				}
+			}
+			if opusIn != nil {
+				_, _ = opusIn.Write(buf)
+			}
+		}
+	}()
+	return nil
 }
-func (h *unixHost) StopMic()                            {}
-func (h *unixHost) Speak(_ int, _ string) error         { return errors.New("speech unavailable") }
-func (h *unixHost) Hush()                               {}
+
+func (h *unixHost) StopMic() {
+	h.micMu.Lock()
+	cancel, done := h.micCancel, h.micDone
+	h.micCancel, h.micDone = nil, nil
+	h.micMu.Unlock()
+	if cancel != nil {
+		cancel()
+		if done != nil {
+			<-done
+		}
+	}
+}
+
+func (h *unixHost) Speak(n int, text string) error {
+	h.Hush()
+	text = strings.TrimSpace(text)
+	if text == "" {
+		if h.eng != nil {
+			go h.eng.Spoken(n)
+		}
+		return nil
+	}
+	var bin string
+	var args []string
+	if runtime.GOOS == "darwin" {
+		if p, err := exec.LookPath("say"); err == nil {
+			bin, args = p, []string{text}
+		}
+	} else {
+		if p, err := exec.LookPath("spd-say"); err == nil {
+			bin, args = p, []string{"--wait", text}
+		} else if p, err := exec.LookPath("espeak-ng"); err == nil {
+			bin, args = p, []string{text}
+		}
+	}
+	if bin == "" {
+		return errors.New("no system TTS binary (say / spd-say / espeak-ng) found")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h.ttsMu.Lock()
+	h.ttsCancel = cancel
+	h.ttsMu.Unlock()
+	go func() {
+		cmd := exec.CommandContext(ctx, bin, args...)
+		done := make(chan error, 1)
+		go func() { done <- cmd.Run() }()
+		tk := time.NewTicker(100 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				if h.eng != nil {
+					h.eng.Played(0.08)
+				}
+			case <-done:
+				if ctx.Err() == nil && h.eng != nil {
+					h.eng.Spoken(n)
+				}
+				return
+			}
+		}
+	}()
+	return nil
+}
+
+func (h *unixHost) Hush() {
+	h.ttsMu.Lock()
+	cancel := h.ttsCancel
+	h.ttsCancel = nil
+	h.ttsMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
 func (h *unixHost) StartTap() error                     { return nil }
 func (h *unixHost) StopTap()                            {}
 func (h *unixHost) Over(_, _ float64, _ []uint32) bool  { return false }

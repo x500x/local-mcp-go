@@ -284,8 +284,16 @@ type winHost struct {
 	ovTID  uint32
 	ovHWND uintptr
 
-	ttsMu  sync.Mutex
-	ttsCmd *exec.Cmd
+	micMu     sync.Mutex
+	micCancel context.CancelFunc
+	micDone   chan struct{}
+	micEvent  uintptr
+
+	ttsMu     sync.Mutex
+	ttsCancel context.CancelFunc
+	ttsHWO    uintptr
+	ttsEvent  uintptr
+	ttsGen    uint64
 }
 
 // NewHost creates the native pure-Go Windows Skydive Host bound to eng.
@@ -297,8 +305,8 @@ func NewHost(eng *Engine) Host {
 	}
 }
 
-func (h *winHost) Permission(_ Permission, _ bool) Grant {
-	return Granted
+func (h *winHost) Permission(p Permission, _ bool) Grant {
+	return h.permissionWin(p)
 }
 
 func (h *winHost) Displays() []Display {
@@ -804,50 +812,19 @@ func (h *winHost) Inspect(f Frame, beside []Thumb) ([]byte, time.Time, error) {
 }
 
 func (h *winHost) StartMic() error {
-	return errors.New("live Opus microphone stream is unavailable in zero-CGo Windows builds")
+	return h.startWinMic()
 }
 
-func (h *winHost) StopMic() {}
+func (h *winHost) StopMic() {
+	h.stopWinMic()
+}
 
 func (h *winHost) Speak(n int, text string) error {
-	h.Hush()
-	// Non-blocking SAPI speech via hidden PowerShell if available
-	ps, err := exec.LookPath("powershell.exe")
-	if err != nil {
-		return err
-	}
-	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command",
-		"Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak([Console]::In.ReadToEnd())")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	cmd.Stdin = bytes.NewBufferString(text)
-	h.ttsMu.Lock()
-	h.ttsCmd = cmd
-	if err := cmd.Start(); err != nil {
-		h.ttsCmd = nil
-		h.ttsMu.Unlock()
-		return err
-	}
-	h.ttsMu.Unlock()
-	err = cmd.Wait()
-	h.ttsMu.Lock()
-	if h.ttsCmd == cmd {
-		h.ttsCmd = nil
-	}
-	h.ttsMu.Unlock()
-	if h.eng != nil {
-		h.eng.Spoken(n)
-	}
-	return err
+	return h.speakWin(n, text)
 }
 
 func (h *winHost) Hush() {
-	h.ttsMu.Lock()
-	cmd := h.ttsCmd
-	h.ttsCmd = nil
-	h.ttsMu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
+	h.hushWin()
 }
 
 func (h *winHost) Cursor() (float64, float64) {

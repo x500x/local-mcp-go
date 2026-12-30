@@ -25,6 +25,7 @@ func runSkydiveEngineCmd() {
 func runSkydiveCmd(args []string) {
 	fs := flag.NewFlagSet("localmcp skydive", flag.ExitOnError)
 	modelFlag := fs.String("model", "", "Vision model ID (auto-discovers from local Magpie gateway when omitted)")
+	transcribeFlag := fs.String("transcribe-model", "", "Optional /v1/audio/transcriptions model ID for Direct-mode voice")
 	gatewayFlag := fs.String("gateway", "", "OpenAI-compatible /v1 or Magpie gateway URL (default: http://127.0.0.1:3425)")
 	apiKeyFlag := fs.String("api-key", "", "API key (optional for local Magpie gateway)")
 	accountFlag := fs.String("account", "", "Optional X-Magpie-Account header")
@@ -36,6 +37,7 @@ func runSkydiveCmd(args []string) {
 	timeoutFlag := fs.Duration("timeout", 10*time.Minute, "Maximum session runtime")
 	listModels := fs.Bool("models", false, "Probe gateway and list vision+tool models")
 	showStatus := fs.Bool("status", false, "Print Skydive displays, grants, and gateway status as JSON")
+	voiceFlag := fs.Bool("voice", false, "Enable two-way real-time voice conversation (host mic + TTS read-aloud with barge-in)")
 	hideWinFlag := fs.Bool("hide-windows", false, "Hide task windows during Skydive (default: false / visible on desktop)")
 	showWinFlag := fs.Bool("show-windows", false, "Keep windows visible on desktop during Skydive (default)")
 	forgetMem := fs.Bool("forget", false, "Clear 30-day Skydive task memory and exit")
@@ -59,16 +61,18 @@ func runSkydiveCmd(args []string) {
 	mgr := skydive.NewManager(cfg.State().ArtifactDir, func() skydive.Settings {
 		s := cfg.State()
 		return skydive.Settings{
-			BaseURL:      s.SkydiveBaseURL,
-			APIKey:       s.SkydiveAPIKey,
-			Account:      s.SkydiveAccount,
-			Model:        s.SkydiveModel,
-			Mode:         s.SkydiveMode,
-			Speed:        skydive.Speed(s.SkydiveSpeed),
-			Display:      uint32(max(0, s.SkydiveDisplay)),
-			Remember:     s.SkydiveRemember,
-			HideWindows:  s.SkydiveHideWindows,
-			Instructions: s.SkydiveInstructions,
+			BaseURL:         s.SkydiveBaseURL,
+			APIKey:          s.SkydiveAPIKey,
+			Account:         s.SkydiveAccount,
+			Model:           s.SkydiveModel,
+			TranscribeModel: s.SkydiveTranscribeModel,
+			Mode:            s.SkydiveMode,
+			Speed:           skydive.Speed(s.SkydiveSpeed),
+			Display:         uint32(max(0, s.SkydiveDisplay)),
+			Voice:           s.SkydiveVoice,
+			Remember:        s.SkydiveRemember,
+			HideWindows:     s.SkydiveHideWindows,
+			Instructions:    s.SkydiveInstructions,
 		}
 	}, privacy)
 	defer mgr.Close()
@@ -110,10 +114,17 @@ func runSkydiveCmd(args []string) {
 		return
 	}
 
+	wantVoice := *voiceFlag || st.SkydiveVoice
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
-	if prompt == "" {
-		fmt.Fprintln(os.Stderr, "Usage: localmcp skydive [flags] \"<desktop task prompt>\"\n       localmcp skydive --status | --models | --forget")
+	if prompt == "" && !wantVoice {
+		fmt.Fprintln(os.Stderr, "Usage: localmcp skydive [flags] \"<desktop task prompt>\"\n       localmcp skydive --voice [optional initial prompt]\n       localmcp skydive --status | --models | --forget")
 		os.Exit(2)
+	}
+
+	var voicePtr *bool
+	if *voiceFlag {
+		v := true
+		voicePtr = &v
 	}
 
 	var hideWinPtr *bool
@@ -134,30 +145,40 @@ func runSkydiveCmd(args []string) {
 	defer cancel()
 
 	snap, err := mgr.Start(runCtx, skydive.StartRequest{
-		Prompt:       prompt,
-		Model:        *modelFlag,
-		BaseURL:      *gatewayFlag,
-		APIKey:       *apiKeyFlag,
-		Account:      *accountFlag,
-		Mode:         *modeFlag,
-		Speed:        skydive.Speed(strings.ToLower(strings.TrimSpace(*speedFlag))),
-		Display:      dispPtr,
-		Instructions: *instrFlag,
-		Folder:       *folderFlag,
-		HideWindows:  hideWinPtr,
-		NewSession:   true,
+		Prompt:          prompt,
+		Model:           *modelFlag,
+		TranscribeModel: *transcribeFlag,
+		BaseURL:         *gatewayFlag,
+		APIKey:          *apiKeyFlag,
+		Account:         *accountFlag,
+		Mode:            *modeFlag,
+		Speed:           skydive.Speed(strings.ToLower(strings.TrimSpace(*speedFlag))),
+		Display:         dispPtr,
+		Voice:           voicePtr,
+		Instructions:    *instrFlag,
+		Folder:          *folderFlag,
+		HideWindows:     hideWinPtr,
+		NewSession:      true,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Skydive start failed:", err)
 		os.Exit(1)
 	}
-	fmt.Fprintf(os.Stderr, "[skydive] session=%s model=%s mode=%s gateway=%s\n", snap.SessionID, snap.ActiveModel, snap.ActiveMode, snap.ActiveGateway)
+	fmt.Fprintf(os.Stderr, "[skydive] session=%s model=%s mode=%s voice=%v gateway=%s\n", snap.SessionID, snap.ActiveModel, snap.ActiveMode, snap.Voice, snap.ActiveGateway)
+	if snap.Voice {
+		fmt.Fprintln(os.Stderr, "[skydive] Live microphone active — speak anytime (press Ctrl+C to end session).")
+	}
 
 	printedSteps := 0
+	lastHeard := ""
 	afterSeq := snap.Seq
 	for {
 		snap = mgr.Wait(runCtx, afterSeq, false)
 		afterSeq = snap.Seq
+		if snap.LastHeard != "" && snap.LastHeard != lastHeard {
+			lastHeard = snap.LastHeard
+			fmt.Fprintf(os.Stderr, "[heard] %s\n", lastHeard)
+		}
 		for printedSteps < len(snap.Steps) {
 			st := snap.Steps[printedSteps]
 			printedSteps++
@@ -177,7 +198,7 @@ func runSkydiveCmd(args []string) {
 			fmt.Fprintf(os.Stderr, "[skydive] %s (%s)\n", snap.State, snap.Reason)
 			return
 		}
-		if snap.State == skydive.Ready && printedSteps > 0 {
+		if snap.State == skydive.Ready && printedSteps > 0 && !snap.Voice {
 			return
 		}
 		if runCtx.Err() != nil {

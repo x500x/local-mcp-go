@@ -68,16 +68,18 @@ func New(cfg *core.RuntimeConfig) *Server {
 	s.Skydive = skydive.NewManager(cfg.State().ArtifactDir, func() skydive.Settings {
 		st := cfg.State()
 		return skydive.Settings{
-			BaseURL:      st.SkydiveBaseURL,
-			APIKey:       st.SkydiveAPIKey,
-			Account:      st.SkydiveAccount,
-			Model:        st.SkydiveModel,
-			Mode:         st.SkydiveMode,
-			Speed:        skydive.Speed(st.SkydiveSpeed),
-			Display:      uint32(max(0, st.SkydiveDisplay)),
-			Remember:     st.SkydiveRemember,
-			HideWindows:  st.SkydiveHideWindows,
-			Instructions: st.SkydiveInstructions,
+			BaseURL:         st.SkydiveBaseURL,
+			APIKey:          st.SkydiveAPIKey,
+			Account:         st.SkydiveAccount,
+			Model:           st.SkydiveModel,
+			TranscribeModel: st.SkydiveTranscribeModel,
+			Mode:            st.SkydiveMode,
+			Speed:           skydive.Speed(st.SkydiveSpeed),
+			Display:         uint32(max(0, st.SkydiveDisplay)),
+			Voice:           st.SkydiveVoice,
+			Remember:        st.SkydiveRemember,
+			HideWindows:     st.SkydiveHideWindows,
+			Instructions:    st.SkydiveInstructions,
 		}
 	}, &skydive.PrivacyHook{
 		Enabled: func() bool { return s.Masking != nil && s.Masking.Wanted() },
