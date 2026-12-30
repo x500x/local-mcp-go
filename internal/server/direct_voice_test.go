@@ -360,3 +360,74 @@ func TestSkydiveRealtimeWarmScreenAndNativeScreenshotLatency(t *testing.T) {
 	}
 }
 
+func TestSkydiveFloatingHUDModelRepliesAndRecordingToggle(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := core.NewRuntimeConfigWithOverrides(tmp, map[string]string{
+		"LOCAL_CONTROL_ROOTS": tmp,
+		"SECRET_KEY":          "hud-secret-123",
+		"ALLOW_GUI":           "0",
+		"ALLOW_SCREENSHOT":    "1",
+	})
+	if !cfg.State().SkydiveHUD {
+		t.Fatalf("expected SKYDIVE_HUD to default to true")
+	}
+	srv := server.New(cfg)
+	defer srv.Close()
+	secretCtx := core.AuthContext{Kind: "secret-key", CallerID: "hud-test"}
+
+	// 1. Push a model reply via computer(action="hud", text="...") — works even with ALLOW_GUI=0.
+	hudRes := srv.Registry.CallTool("computer", map[string]any{
+		"action": "hud",
+		"text":   "已为您检查完系统日志，未发现异常错误。",
+	}, secretCtx)
+	if hudRes.IsError {
+		t.Fatalf("computer(action=hud) failed: %+v", hudRes)
+	}
+	st1 := srv.Skydive.HUDStatus()
+	if !st1.Enabled || !st1.Visible || st1.ModelReply != "已为您检查完系统日志，未发现异常错误。" || st1.Recording {
+		t.Fatalf("unexpected HUD state after computer(hud): %+v", st1)
+	}
+
+	// 2. Piggyback hud_text onto another computer action (e.g. wait) and verify floating HUD reply updates in one call.
+	waitRes := srv.Registry.CallTool("computer", map[string]any{
+		"action":   "wait",
+		"wait_ms":  5,
+		"hud_text": "正在执行第二步：等待界面稳定…",
+	}, secretCtx)
+	if waitRes.IsError {
+		t.Fatalf("computer(wait + hud_text) failed: %+v", waitRes)
+	}
+	if got := srv.Skydive.HUDStatus().ModelReply; got != "正在执行第二步：等待界面稳定…" {
+		t.Fatalf("expected piggybacked hud_text to update HUD reply, got %q", got)
+	}
+
+	// 3. Simulate user clicking [○ 开启录音] -> [● 关闭录音] on the desktop floating window:
+	//    Turning recording OFF via HUD button MUST keep the floating window visible so the user can turn it back ON!
+	snapOn, errOn := srv.Skydive.ToggleHUDRecording()
+	if errOn == nil {
+		if !snapOn.HUD.Visible || !snapOn.HUD.Recording || !strings.Contains(snapOn.HUD.StatusLabel, "录音中") {
+			t.Fatalf("expected HUD recording ON and visible, got %+v", snapOn.HUD)
+		}
+		snapOff, errOff := srv.Skydive.ToggleHUDRecording()
+		if errOff != nil {
+			t.Fatalf("ToggleHUDRecording OFF failed: %v", errOff)
+		}
+		if !snapOff.HUD.Visible || snapOff.HUD.Recording || snapOff.HUD.StatusLabel != "录音已关闭" {
+			t.Fatalf("expected HUD to stay visible with status '录音已关闭' after toggling recording OFF, got %+v", snapOff.HUD)
+		}
+	}
+
+	// 4. Clicking [×] (HUDActionClose) dismisses the floating window until a new model reply / voice turn arrives.
+	srv.Skydive.HandleHUDAction(skydive.HUDActionClose)
+	if srv.Skydive.HUDStatus().Visible {
+		t.Fatalf("expected HUDActionClose to hide floating HUD")
+	}
+	skRes := srv.Registry.CallTool("skydive", map[string]any{
+		"action": "hud",
+		"text":   "新的模型回复已送达",
+	}, secretCtx)
+	if skRes.IsError || !srv.Skydive.HUDStatus().Visible || srv.Skydive.HUDStatus().ModelReply != "新的模型回复已送达" {
+		t.Fatalf("expected skydive(action=hud) to re-show HUD with new reply, got res=%+v hud=%+v", skRes, srv.Skydive.HUDStatus())
+	}
+}
+

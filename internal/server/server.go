@@ -91,6 +91,7 @@ func New(cfg *core.RuntimeConfig) *Server {
 			SystemAudioGuard: st.SkydiveSystemAudioGuard,
 			Remember:         st.SkydiveRemember,
 			HideWindows:      st.SkydiveHideWindows,
+			HUD:              st.SkydiveHUD,
 			Instructions:     st.SkydiveInstructions,
 		}
 	}, &skydive.PrivacyHook{

@@ -1418,7 +1418,7 @@ func getMouseHookCallback() uintptr {
 	mouseHookOnce.Do(func() {
 		mouseHookCB = syscall.NewCallback(func(nCode int, wParam uintptr, ms *wMsLLHookStruct) uintptr {
 			if nCode >= 0 && ms != nil {
-				if ms.DwExtraInfo != skydiveWinMagic && (ms.Flags&llmhfInjected) == 0 {
+				if ms.DwExtraInfo != skydiveWinMagic && (ms.Flags&llmhfInjected) == 0 && !isPointOnHUDWindow(ms.Pt.X, ms.Pt.Y) {
 					if h := activeTapHost.Load(); h != nil && h.eng != nil {
 						var kind UserKind
 						emit := true

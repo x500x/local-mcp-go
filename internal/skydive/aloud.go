@@ -253,6 +253,9 @@ func (e *Engine) readAloud(say string) {
 	e.readings++
 	n := e.readings
 	e.fact("what it says is read aloud")
+	if e.OnSpeech != nil {
+		go e.OnSpeech(true, say)
+	}
 	go func() {
 		e.reader.Lock()
 		defer e.reader.Unlock()
@@ -268,6 +271,9 @@ func (e *Engine) readAloud(say string) {
 			e.fact("it couldn't be read aloud")
 			if e.readings == n {
 				e.aloud.end(e.awake())
+				if e.OnSpeech != nil {
+					go e.OnSpeech(false, "")
+				}
 			}
 		}
 	}()
@@ -280,6 +286,9 @@ func (e *Engine) hush() {
 	e.aloud.end(e.awake())
 	e.mu.Unlock()
 	if on {
+		if e.OnSpeech != nil {
+			go e.OnSpeech(false, "")
+		}
 		e.stopReading()
 	}
 }
@@ -300,8 +309,13 @@ func (e *Engine) Played(rms float64) {
 // Spoken is reading n having come to its end by itself.
 func (e *Engine) Spoken(n int) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	ended := false
 	if e.readings == n {
 		e.aloud.end(e.awake())
+		ended = true
+	}
+	e.mu.Unlock()
+	if ended && e.OnSpeech != nil {
+		e.OnSpeech(false, "")
 	}
 }

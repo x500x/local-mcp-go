@@ -263,6 +263,7 @@ type Engine struct {
 	Tell        func(Note)
 	AudioGuard  *AudioGuard
 	OnUserInput func(UserInput)
+	OnSpeech    func(speaking bool, text string)
 
 	now  func() time.Time     // for tests
 	up   func() time.Duration // likewise
@@ -1233,6 +1234,9 @@ func (e *Engine) DirectSpeak(text string) error {
 		}
 		e.mu.Unlock()
 		return err
+	}
+	if e.OnSpeech != nil {
+		e.OnSpeech(true, text)
 	}
 	return nil
 }

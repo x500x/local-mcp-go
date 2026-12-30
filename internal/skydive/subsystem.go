@@ -65,6 +65,7 @@ type DisplaysTopology struct {
 	QueuedUtterances   int               `json:"queuedUtterances,omitempty"`
 	LatestUtteranceSeq int64             `json:"latestUtteranceSeq,omitempty"`
 	ModeHint           string            `json:"modeHint,omitempty"`
+	HUD                HUDState          `json:"hud"`
 	SubloopState       string            `json:"subloopState"`
 	SubloopReady       bool              `json:"subloopReady"`
 }
@@ -275,6 +276,8 @@ func (m *Manager) SetCircuitBreaker(tripped bool, reason string) Snapshot {
 		m.circuitReason = cmp.Or(strings.TrimSpace(reason), "manual_circuit_breaker")
 		m.circuitAt = time.Now()
 		m.directInkShown = false
+		m.hudVisible = false
+		m.hudSpeaking = false
 	} else {
 		m.circuitReason = ""
 		m.circuitAt = time.Time{}
@@ -298,6 +301,7 @@ func (m *Manager) SetCircuitBreaker(tripped bool, reason string) Snapshot {
 	} else {
 		m.record.Add("circuit breaker cleared")
 	}
+	m.syncHUD(false)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return m.Status(ctx)
@@ -406,6 +410,7 @@ func (m *Manager) SubsystemTopology(ctx context.Context) DisplaysTopology {
 		QueuedUtterances:   snap.QueuedUtterances,
 		LatestUtteranceSeq: snap.LatestUtteranceSeq,
 		ModeHint:           snap.ModeHint,
+		HUD:                snap.HUD,
 		SubloopState:       snap.State,
 		SubloopReady:       snap.MagpieDetected || strings.TrimSpace(snap.Settings.Model) != "",
 	}

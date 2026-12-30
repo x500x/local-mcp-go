@@ -1700,6 +1700,8 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
               <div class="btn-group">
                 <button type="button" class="btn sm danger-solid" id="skydiveCircuitBtn" onclick="toggleSkydiveCircuit()">一键紧急熔断 (阻断桌面注入)</button>
+                <button type="button" class="btn sm primary" id="skydiveHudToggleBtn" onclick="toggleSkydiveHUDWindow()">显示桌面悬浮窗</button>
+                <button type="button" class="btn sm" id="skydiveHudRecBtn" onclick="toggleSkydiveHUDRecording()">开启麦克风录音</button>
                 <button type="button" class="btn sm primary" id="skydiveHwUnmuteBtn" style="display:none" onclick="unmuteSkydiveMic()">解除系统麦克风静音</button>
                 <button type="button" class="btn sm" onclick="orderSkydive('clear')">清除屏幕墨迹</button>
                 <button type="button" class="btn sm" onclick="orderSkydive('letgo')">释放键鼠占用</button>
@@ -1784,6 +1786,14 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
                 <div class="row-desc">默认关闭（音频优先极速模式）：关闭时不执行本地 ASR 转写、不输出 transcript 字段，断句入队延迟 &lt;1ms，强制上游多模态大模型直接听取原生 16 kHz audio/wav 语音；仅在对接无原生音频理解能力的纯文本模型时开启</div>
               </div>
               <input id="skydiveVoiceTranscribeCheck" type="checkbox" onchange="applySkydiveGuardQuick()" style="width:18px;height:18px;cursor:pointer" />
+            </div>
+
+            <div class="row" style="margin-top:6px">
+              <div>
+                <div class="row-title">启用 Skydive 桌面交互悬浮窗 (SKYDIVE_HUD)</div>
+                <div class="row-desc">默认开启：在使用 Skydive 语音或桌面控制时自动在桌面右下角弹出置顶无焦点悬浮窗，实时显示模型回复与麦克风动态电平，并支持直接在桌面上点击开启/关闭录音（对截图自动隐身，且点击或拖动悬浮窗不会触发键鼠礼让中断）</div>
+              </div>
+              <input id="skydiveHudCheck" type="checkbox" checked onchange="applySkydiveGuardQuick()" style="width:18px;height:18px;cursor:pointer" />
             </div>
           </div>
         </div>
@@ -6466,10 +6476,23 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
       muteBtn.style.display = 'none';
     }
   }
+  var hud = snap.hud || {};
+  var hudToggleBtn = document.getElementById('skydiveHudToggleBtn');
+  if (hudToggleBtn) {
+    hudToggleBtn.textContent = hud.visible ? '隐藏桌面悬浮窗' : '显示桌面悬浮窗';
+  }
+  var hudRecBtn = document.getElementById('skydiveHudRecBtn');
+  if (hudRecBtn) {
+    hudRecBtn.textContent = hud.recording ? '● 关闭麦克风录音' : '○ 开启麦克风录音';
+    hudRecBtn.className = hud.recording ? 'btn sm primary' : 'btn sm';
+  }
   if (heardBox) {
-    if (snap.lastHeard) {
+    var msgParts = [];
+    if (snap.lastHeard) msgParts.push('最近声纹放行语音：“' + snap.lastHeard + '”');
+    if (hud.modelReply) msgParts.push('悬浮窗当前模型回复：“' + hud.modelReply + '”');
+    if (msgParts.length > 0) {
       heardBox.style.display = '';
-      heardBox.textContent = '最近声纹放行语音片段：“' + snap.lastHeard + '”';
+      heardBox.textContent = msgParts.join('  |  ');
     } else {
       heardBox.style.display = 'none';
     }
@@ -6586,6 +6609,8 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
     if (sag) sag.checked = s.systemAudioGuard !== false;
     var vtc = document.getElementById('skydiveVoiceTranscribeCheck');
     if (vtc) vtc.checked = !!s.voiceTranscribe;
+    var hudc = document.getElementById('skydiveHudCheck');
+    if (hudc) hudc.checked = s.hud !== false;
     var rem = document.getElementById('skydiveRememberCheck');
     if (rem) rem.checked = s.remember !== false;
     var hwc = document.getElementById('skydiveHideWindowsCheck');
@@ -6660,6 +6685,7 @@ async function saveSkydiveConfig() {
       systemAudioGuard: !!document.getElementById('skydiveSystemAudioGuardCheck')?.checked,
       remember: !!document.getElementById('skydiveRememberCheck')?.checked,
       hideWindows: !!document.getElementById('skydiveHideWindowsCheck')?.checked,
+      hud: !!document.getElementById('skydiveHudCheck')?.checked,
       instructions: document.getElementById('skydiveInstructionsInput')?.value || ''
     };
     var r = await api('/api/ui/skydive/config', {
@@ -6707,6 +6733,37 @@ async function toggleSkydiveCircuit() {
     toast(nextTrip ? '已触发桌面紧急熔断：所有桌面键鼠注入与子回路已阻断' : '已解除紧急熔断：恢复 MCP 桌面子系统控制');
   } catch (e) {
     toast(e.message || '切换紧急熔断状态失败', true);
+  }
+}
+
+async function toggleSkydiveHUDWindow() {
+  var snap = skydiveLastSnap;
+  var curVis = !!(snap && snap.hud && snap.hud.visible);
+  try {
+    var r = await api('/api/ui/skydive/hud', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visible: !curVis })
+    });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false, r.topology || null);
+    toast(!curVis ? '已在桌面显示 Skydive 交互悬浮窗' : '已隐藏 Skydive 桌面悬浮窗');
+  } catch (e) {
+    toast(e.message || '切换桌面悬浮窗失败', true);
+  }
+}
+
+async function toggleSkydiveHUDRecording() {
+  try {
+    var r = await api('/api/ui/skydive/hud', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ toggleRecording: true })
+    });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false, r.topology || null);
+    var recOn = !!(r && r.hud && r.hud.recording);
+    toast(recOn ? '已开启 Skydive 麦克风实时录音监听' : '已关闭 Skydive 麦克风录音');
+  } catch (e) {
+    toast(e.message || '切换录音状态失败', true);
   }
 }
 
@@ -6759,7 +6816,8 @@ async function applySkydiveGuardQuick() {
       voiceLock: !!document.getElementById('skydiveVoiceLockCheck')?.checked,
       voiceThreshold: parseFloat(document.getElementById('skydiveVoiceThresholdRange')?.value || '0.78') || 0.78,
       systemAudioGuard: !!document.getElementById('skydiveSystemAudioGuardCheck')?.checked,
-      voiceTranscribe: !!document.getElementById('skydiveVoiceTranscribeCheck')?.checked
+      voiceTranscribe: !!document.getElementById('skydiveVoiceTranscribeCheck')?.checked,
+      hud: !!document.getElementById('skydiveHudCheck')?.checked
     };
     var r = await api('/api/ui/skydive/config', {
       method: 'POST',

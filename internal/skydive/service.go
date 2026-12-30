@@ -70,6 +70,7 @@ type Settings struct {
 	SystemAudioGuard bool    `json:"systemAudioGuard"`
 	Remember         bool    `json:"remember"`
 	HideWindows      bool    `json:"hideWindows"`
+	HUD              bool    `json:"hud"`
 	Instructions     string  `json:"instructions,omitempty"`
 	Folder           string  `json:"folder,omitempty"`
 }
@@ -96,7 +97,8 @@ type Snapshot struct {
 	QueuedUtterances   int              `json:"queuedUtterances,omitempty"`
 	LatestUtteranceSeq int64            `json:"latestUtteranceSeq,omitempty"`
 	ModeHint           string           `json:"modeHint,omitempty"`
-	Voiceprint      VoiceprintStatus    `json:"voiceprint"`
+	HUD                HUDState         `json:"hud"`
+	Voiceprint         VoiceprintStatus `json:"voiceprint"`
 	AudioGuard      AudioGuardTelemetry `json:"audioGuard"`
 	MicHealth       MicHardwareHealth   `json:"micHealth"`
 	ActiveModel     string              `json:"activeModel,omitempty"`
@@ -211,6 +213,14 @@ type Manager struct {
 	micHealthMu     sync.Mutex
 	micHealthCached MicHardwareHealth
 	micHealthAt     time.Time
+
+	hudVisible       bool
+	hudDismissed     bool
+	hudSpeaking      bool
+	hudReply         string
+	hudCustomStatus  string
+	hudUpdatedAt     time.Time
+	hudLastLevelPush time.Time
 }
 
 // NewManager creates a Skydive Manager storing 30-day task memory under artifactDir/skydive-memory.
@@ -289,6 +299,7 @@ func (m *Manager) Close() {
 	m.StopHumanTap()
 	m.StopWarmScreen()
 	m.stopDirectVoiceAndHush()
+	hostCloseHUD()
 	closeOfflineLocalASR()
 	closeHostTTS()
 	m.mu.Lock()
@@ -312,6 +323,7 @@ func (m *Manager) ensureEngineLocked() *Engine {
 	eng := &Engine{
 		AudioGuard:  m.audioGuard,
 		OnUserInput: m.onDirectUserInput,
+		OnSpeech:    m.onEngineSpeechState,
 	}
 	host := NewHost(eng)
 	eng.Host = host
@@ -353,6 +365,7 @@ func (m *Manager) currentSettings() Settings {
 		VoiceThreshold:   DefaultVoiceThreshold,
 		SystemAudioGuard: true,
 		Remember:         true,
+		HUD:              true,
 	}
 }
 
@@ -705,6 +718,7 @@ func (m *Manager) onHeardTranscript(text string) {
 	m.errText = ""
 	m.notifyLocked()
 	m.mu.Unlock()
+	m.syncHUD(false)
 	if m.currentSettings().Remember {
 		_ = memory.AddTypedIn(m.memoryDir, text, time.Now())
 	}
@@ -727,12 +741,18 @@ func (m *Manager) onDriverStep(st driver.Step) {
 	}
 	m.record.Add("step %d: look %d ms, think %d ms, act %d ms, actions %d", st.N, entry.LookMs, entry.ThinkMs, entry.ActMs, len(st.Did))
 	m.mu.Lock()
+	if say := strings.TrimSpace(st.Say); say != "" {
+		m.hudReply = say
+		m.hudDismissed = false
+		m.hudVisible = true
+	}
 	m.steps = append(m.steps, entry)
 	if len(m.steps) > 120 {
 		m.steps = slices.Clone(m.steps[len(m.steps)-120:])
 	}
 	m.notifyLocked()
 	m.mu.Unlock()
+	m.syncHUD(false)
 }
 
 func (m *Manager) onEngineNote(n Note) {
@@ -748,6 +768,7 @@ func (m *Manager) onEngineNote(n Note) {
 		m.micLevel = n.Level
 		m.notifyLocked()
 		m.mu.Unlock()
+		m.syncHUD(true)
 		return
 	case "state":
 		m.mu.Lock()
@@ -755,6 +776,9 @@ func (m *Manager) onEngineNote(n Note) {
 		m.reason = n.Reason
 		m.voice = n.Voice
 		m.muted = n.Muted
+		if n.State == Ended || n.State == Idle {
+			m.hudSpeaking = false
+		}
 		if (!n.Voice || n.Muted || n.State == Ended || n.State == Idle) && (!m.directVoice || m.directMuted) {
 			m.micLevel = 0
 		}
@@ -770,18 +794,24 @@ func (m *Manager) onEngineNote(n Note) {
 		}
 		m.notifyLocked()
 		m.mu.Unlock()
+		m.syncHUD(false)
 		m.record.Add("state -> %s%s", record.Word(n.State), record.Because(n.Reason, n.Error))
 	case "review":
 		m.mu.Lock()
 		m.reviewMs = n.MS
 		m.notifyLocked()
 		m.mu.Unlock()
+		m.syncHUD(false)
 		m.record.Add("review requested for %.0f ms", n.MS)
 	case "error":
 		m.mu.Lock()
 		m.errText = cmp.Or(n.Error, n.Reason)
+		if m.errText != "" {
+			m.hudReply = "错误：" + m.errText
+		}
 		m.notifyLocked()
 		m.mu.Unlock()
+		m.syncHUD(false)
 		m.record.Add("error%s", record.Because(n.Reason, n.Error))
 	}
 }
@@ -930,10 +960,14 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 		m.reason = ""
 		m.label = ""
 		m.prompt = strings.TrimSpace(req.Prompt)
+		m.hudDismissed = false
+		m.hudVisible = true
+		m.hudCustomStatus = ""
 		m.steps = nil
 		m.sessionID = "sd_" + newID()
 		m.notifyLocked()
 		m.mu.Unlock()
+		m.syncHUD(false)
 
 		eng.Do(Order{
 			Do: "start",
@@ -1092,6 +1126,7 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 		QueuedUtterances:   len(m.directUtterances),
 		LatestUtteranceSeq: m.directUtteranceSeq,
 		ModeHint:           MCPDirectModeHint,
+		HUD:                m.computeHUDStateLocked(cfg),
 		Voiceprint:         vpStatus,
 		AudioGuard:      guardTele,
 		ActiveModel:     m.activeModel,
@@ -1262,7 +1297,7 @@ func (m *Manager) DiagnosticReport(appVersion string) string {
 	fmt.Fprintf(&b, "LocalMCP Skydive Diagnostic Report\n")
 	fmt.Fprintf(&b, "Version: %s (%s/%s)\n", appVersion, runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&b, "Platform: %s (WebRTC=%v)\n", PlatformName(), WebRTCSupported)
-	fmt.Fprintf(&b, "Mode: %s | Speed: %s | Memory: %v | HideWindows: %v\n", record.Word(cfg.Mode), record.Word(string(cfg.Speed)), cfg.Remember, cfg.HideWindows)
+	fmt.Fprintf(&b, "Mode: %s | Speed: %s | Memory: %v | HideWindows: %v | HUD: %v\n", record.Word(cfg.Mode), record.Word(string(cfg.Speed)), cfg.Remember, cfg.HideWindows, cfg.HUD)
 	fmt.Fprintf(&b, "VoiceTranscribe: %v | VoiceLock: %v (enrolled=%v, samples=%d, threshold=%.2f) | SystemAudioGuard: %v\n\n", cfg.VoiceTranscribe, cfg.VoiceLock, vp.Enrolled, vp.SampleCount, cfg.VoiceThreshold, cfg.SystemAudioGuard)
 	lines := m.record.Lines()
 	if len(lines) == 0 {

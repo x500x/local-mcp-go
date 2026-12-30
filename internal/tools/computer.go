@@ -52,6 +52,7 @@ var computerCoreFields = []string{
 	"restoreClipboard", "tool", "wait_ms",
 	"includeImage", "includeAudio", "includeBase64", "includeUiTree", "maxWidth", "savePath",
 	"voice", "muted", "after_seq", "keep_listening", "transcribe", "silence_ms",
+	"hud_text", "hud_visible", "hud_status",
 	"display", "include_strip", "wait_still", "still_quiet_ms", "still_timeout_ms", "capture", "capture_still",
 	"shape", "points", "color", "stroke", "fill", "line_width", "commands",
 	"speed", "yield_on_human",
@@ -592,6 +593,13 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 		if err := checkSubsystemGuard(action, merged); err != nil {
 			return core.ErrorResult(err)
 		}
+		if hudTxt := strings.TrimSpace(strArg(merged, "hud_text")); hudTxt != "" && action != "hud" && getSkydive != nil {
+			if auth.VerifyControlPin(authCtx, controlPin) == nil {
+				if mgr := getSkydive(); mgr != nil {
+					mgr.SetHUDModelReply(hudTxt, true)
+				}
+			}
+		}
 
 		switch action {
 		case "displays":
@@ -1112,6 +1120,47 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			mgr.HushDirectVoice()
 			return core.JSONResult(map[string]any{"ok": true, "action": "hush"})
 
+		case "hud":
+			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+				return core.ErrorResult(err)
+			}
+			mgr, err := requireDesktopSubsystem()
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			var upd skydive.HUDUpdate
+			if rawReply, hasText := merged["text"]; hasText && rawReply != nil {
+				txt := strArg(merged, "text")
+				upd.Reply = &txt
+			} else if hudTxt := strings.TrimSpace(strArg(merged, "hud_text")); hudTxt != "" {
+				upd.Reply = &hudTxt
+			} else if pr := strings.TrimSpace(strArg(merged, "prompt")); pr != "" {
+				upd.Reply = &pr
+			}
+			if _, hasSt := merged["hud_status"]; hasSt {
+				stTxt := strArg(merged, "hud_status")
+				upd.Status = &stTxt
+			}
+			if _, hasVis := merged["hud_visible"]; hasVis {
+				v := boolArg(merged, "hud_visible", true)
+				upd.Visible = &v
+			} else if upd.Reply != nil {
+				v := true
+				upd.Visible = &v
+			}
+			snap, err := mgr.SetHUD(upd)
+			if err != nil {
+				return core.ErrorResult(err)
+			}
+			return core.JSONResult(map[string]any{
+				"ok":          true,
+				"action":      "hud",
+				"hud":         snap.HUD,
+				"voice":       snap.Voice,
+				"directVoice": snap.DirectVoice,
+				"state":       snap.State,
+			})
+
 		default:
 			return core.ErrorResult(fmt.Errorf("unsupported computer action %q", action))
 		}
@@ -1119,7 +1168,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 
 	return ToolDef{
 		Name:        "computer",
-		Description: "Unified desktop/mobile computer-use tool powered by the Skydive subsystem: zero-config multi-display topology & thumbnail strip (displays / screenshot with include_strip), zero-config live voice I/O with enrolled voiceprint speaker lock & anti-echo guard (voice / listen / speak / hush / mute — no local VLM or API key required), visual stillness waiting (wait_still), transparent screen ink annotations (ink / clear_ink), human-takeover yield & circuit-breaker safety (yield_on_human), keyboard/mouse/drag/scroll/exec/CUA/batch actions, and optional local VLM sub-loop delegation (delegate).",
+		Description: "Unified desktop/mobile computer-use tool powered by the Skydive subsystem: zero-config multi-display topology & thumbnail strip (displays / screenshot with include_strip), zero-config live voice I/O with enrolled voiceprint speaker lock, anti-echo guard & desktop floating HUD showing model replies and interactive recording toggle (voice / listen / speak / hush / mute / hud), visual stillness waiting (wait_still), transparent screen ink annotations (ink / clear_ink), human-takeover yield & circuit-breaker safety (yield_on_human), keyboard/mouse/drag/scroll/exec/CUA/batch actions, and optional local VLM sub-loop delegation (delegate).",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -1129,7 +1178,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					"enum": []string{
 						"windows", "list_apps", "window_state", "ui_tree", "cua_tools", "cua_act",
 						"displays", "screenshot", "wait_still", "cursor", "open",
-						"listen", "speak", "hush", "voice", "mute",
+						"listen", "speak", "hush", "voice", "mute", "hud",
 						"click", "right_click", "double_click", "middle_click",
 						"move", "drag", "scroll", "type", "key",
 						"ink", "clear_ink", "exec", "delegate", "wait", "batch",
@@ -1169,6 +1218,9 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"keep_listening":   map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
 				"transcribe":       map[string]any{"type": "boolean", "description": "Run local/configured ASR speech transcription on action=listen (default false / SKYDIVE_VOICE_TRANSCRIBE=0 so multimodal models rely directly on native 16 kHz audio/wav with <1ms commit latency)."},
 				"silence_ms":       map[string]any{"type": "integer", "minimum": 120, "maximum": 3000, "description": "Optional trailing-silence threshold in ms before VAD commits a spoken utterance on action=listen (default adaptive 320-380ms)."},
+				"hud_text":         map[string]any{"type": "string", "description": "Optional model reply or live progress note to display in the desktop Skydive floating HUD window (usable on action=hud or piggybacked onto any computer action)."},
+				"hud_visible":      map[string]any{"type": "boolean", "description": "Show or hide the desktop Skydive floating HUD window on action=hud."},
+				"hud_status":       map[string]any{"type": "string", "description": "Optional short status subtitle for the desktop Skydive floating HUD header on action=hud."},
 				"display":          map[string]any{"type": "integer", "minimum": 0, "description": "Target display ID (0 = auto multi-display with right-edge thumbnail strip)."},
 				"include_strip":    map[string]any{"type": "boolean", "description": "Include Skydive's 128px right-edge multi-display thumbnail strip in screenshot/wait_still."},
 				"wait_still":       map[string]any{"type": "boolean", "description": "Wait for desktop frame stillness (ignoring cursor blink & spinners) before returning screenshot."},

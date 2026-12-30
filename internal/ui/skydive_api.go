@@ -80,6 +80,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			SystemAudioGuard *bool    `json:"systemAudioGuard"`
 			Remember         *bool    `json:"remember"`
 			HideWindows      *bool    `json:"hideWindows"`
+			HUD              *bool    `json:"hud"`
 			Instructions     *string  `json:"instructions"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
@@ -140,12 +141,18 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			if body.HideWindows != nil {
 				cs.SkydiveHideWindows = *body.HideWindows
 			}
+			if body.HUD != nil {
+				cs.SkydiveHUD = *body.HUD
+			}
 			if body.Instructions != nil {
 				cs.SkydiveInstructions = strings.TrimSpace(*body.Instructions)
 			}
 		})
 		if body.HideWindows != nil {
 			u.skydive.SetActiveHideWindows(*body.HideWindows)
+		}
+		if body.HUD != nil {
+			_, _ = u.skydive.SetHUD(skydive.HUDUpdate{})
 		}
 		if body.Voice != nil && u.skydive.IsActive() {
 			vctx, vcancel := context.WithTimeout(r.Context(), 2*time.Second)
@@ -162,6 +169,43 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			"ok":       true,
 			"savedAt":  time.Now().Format(time.RFC3339),
 			"skydive":  u.skydive.Status(ctx),
+			"topology": u.skydive.SubsystemTopology(ctx),
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/skydive/hud":
+		var body struct {
+			Visible         *bool   `json:"visible"`
+			Reply           *string `json:"reply"`
+			Status          *string `json:"status"`
+			ToggleRecording bool    `json:"toggleRecording"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		snap, err := u.skydive.SetHUD(skydive.HUDUpdate{
+			Visible:         body.Visible,
+			Reply:           body.Reply,
+			Status:          body.Status,
+			ToggleRecording: body.ToggleRecording,
+		})
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":       false,
+				"error":    err.Error(),
+				"hud":      snap.HUD,
+				"skydive":  snap,
+				"topology": u.skydive.SubsystemTopology(ctx),
+			}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"hud":      snap.HUD,
+			"skydive":  snap,
 			"topology": u.skydive.SubsystemTopology(ctx),
 		}, nil)
 		return true

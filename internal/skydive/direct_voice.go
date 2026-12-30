@@ -22,7 +22,7 @@ const (
 
 	// MCPDirectModeHint clarifies to upstream MCP models that zero local VLM/API-key configuration is needed
 	// and native 16 kHz audio/wav is delivered first without ASR blocking by default.
-	MCPDirectModeHint = "Zero-config MCP direct audio-first mode ready: upstream MCP model drives live voice (voice/listen/speak/hush with local voiceprint lock, anti-echo guard, and native 16 kHz audio/wav delivery; speech transcription off by default for <1ms utterance commit) and desktop vision/control (screenshot/wait_still/click/type/ink/exec) directly without configuring any local VLM model or API key."
+	MCPDirectModeHint = "Zero-config MCP direct audio-first mode ready: upstream MCP model drives live voice (voice/listen/speak/hush with local voiceprint lock, anti-echo guard, native 16 kHz audio/wav delivery, and desktop floating HUD showing model replies via speak/hud/hud_text plus interactive on-screen recording toggle) and desktop vision/control (screenshot/wait_still/click/type/ink/exec) directly without configuring any local VLM model or API key."
 )
 
 // DirectUtterance represents one VAD-segmented, anti-echo-filtered, voiceprint-verified spoken utterance
@@ -120,12 +120,14 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 		if !subloopLive {
 			m.micLevel = 0
 		}
+		m.hudCustomStatus = ""
 		m.notifyLocked()
 		m.mu.Unlock()
 		if wasOn && !subloopLive {
 			_ = eng.SetDirectMic(nil)
 			m.record.Add("MCP direct voice stopped")
 		}
+		m.syncHUD(false)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		return m.Status(ctx), nil
@@ -156,9 +158,13 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 	m.directVoicePersistent = true
 	m.directMuted = false
 	m.errText = ""
+	m.hudDismissed = false
+	m.hudVisible = true
+	m.hudCustomStatus = ""
 	m.touchDirectVoiceIdleLocked()
 	m.notifyLocked()
 	m.mu.Unlock()
+	m.syncHUD(false)
 	m.record.Add("MCP direct voice started (zero-config mode)")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -187,6 +193,7 @@ func (m *Manager) SetDirectMute(muted bool) (Snapshot, error) {
 	m.touchDirectVoiceIdleLocked()
 	m.notifyLocked()
 	m.mu.Unlock()
+	m.syncHUD(false)
 	m.record.Add("MCP direct voice muted=%v", muted)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -209,8 +216,10 @@ func (m *Manager) stopDirectVoiceAndHush() {
 		m.directVoiceTimer = nil
 	}
 	m.directVAD = nil
+	m.hudSpeaking = false
 	m.notifyLocked()
 	m.mu.Unlock()
+	m.syncHUD(false)
 
 	if eng != nil {
 		eng.DirectHush()
@@ -366,6 +375,7 @@ func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
 	}
 	m.notifyLocked()
 	m.mu.Unlock()
+	m.syncHUD(false)
 
 	m.record.Add("MCP direct voice utterance #%d captured (%d ms, verified=%v, audioPrimary=%v, transcript=%v)", utt.Seq, durMs, verified, utt.AudioPrimary, transcript != "")
 }
@@ -465,12 +475,15 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		go prewarmHostTTS()
 		m.mu.Lock()
 		m.directVoice = true
+		m.hudDismissed = false
+		m.hudVisible = true
 		if opts.KeepListening {
 			m.directVoicePersistent = true
 		}
 		m.touchDirectVoiceIdleLocked()
 		m.notifyLocked()
 		m.mu.Unlock()
+		m.syncHUD(false)
 	} else {
 		m.mu.Lock()
 		if opts.KeepListening {
@@ -586,9 +599,21 @@ func (m *Manager) SpeakDirectVoice(text string) error {
 	}
 	m.mu.Lock()
 	eng := m.ensureEngineLocked()
+	m.hudReply = clean
+	m.hudSpeaking = true
+	m.hudDismissed = false
+	m.hudVisible = true
+	m.hudCustomStatus = ""
 	m.touchDirectVoiceIdleLocked()
+	m.notifyLocked()
 	m.mu.Unlock()
+	m.syncHUD(false)
 	if err := eng.DirectSpeak(clean); err != nil {
+		m.mu.Lock()
+		m.hudSpeaking = false
+		m.notifyLocked()
+		m.mu.Unlock()
+		m.syncHUD(false)
 		m.record.Add("MCP direct speak failed: %v", err)
 		return err
 	}
@@ -603,8 +628,11 @@ func (m *Manager) HushDirectVoice() {
 	}
 	m.mu.Lock()
 	eng := m.eng
+	m.hudSpeaking = false
+	m.notifyLocked()
 	m.mu.Unlock()
 	if eng != nil {
 		eng.DirectHush()
 	}
+	m.syncHUD(false)
 }
