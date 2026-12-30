@@ -9,6 +9,17 @@ import (
 	"unicode"
 )
 
+// MicHardwareHealth reports real-time OS microphone device, privacy consent, and endpoint mute/gain health.
+type MicHardwareHealth struct {
+	Supported      bool    `json:"supported"`
+	DeviceCount    int     `json:"deviceCount"`
+	DeviceName     string  `json:"deviceName,omitempty"`
+	PrivacyAllowed bool    `json:"privacyAllowed"`
+	EndpointMuted  bool    `json:"endpointMuted"`
+	EndpointVolume float64 `json:"endpointVolume"`
+	Issue          string  `json:"issue,omitempty"`
+}
+
 // IsStills reports whether the current Engine session runs in turn-based stills mode (DirectLink)
 // rather than continuous H.264/Opus WebRTC mode.
 func (e *Engine) IsStills() bool {
@@ -43,6 +54,103 @@ func pcm16RMS(pcm []byte) float64 {
 		sum += v * v
 	}
 	return math.Sqrt(sum / float64(n))
+}
+
+// downmixChannelsPhaseSafe downmixes multi-channel s16le PCM to mono float64 samples [-32768, 32767]
+// while guarding against stereo DMIC phase inversion (R = -L, common on Intel SST / Realtek arrays)
+// and single-dead-channel -6 dB attenuation.
+func downmixChannelsPhaseSafe(pcm []byte, channels int) []float64 {
+	if channels <= 0 {
+		return nil
+	}
+	frameBytes := channels * 2
+	totalFrames := len(pcm) / frameBytes
+	if totalFrames <= 0 {
+		return nil
+	}
+	if channels == 1 {
+		out := make([]float64, totalFrames)
+		for i := 0; i < totalFrames; i++ {
+			out[i] = float64(int16(binary.LittleEndian.Uint16(pcm[i*2 : i*2+2])))
+		}
+		return out
+	}
+	if channels == 2 {
+		var sumL2, sumR2, sumPlus2, sumMinus2 float64
+		for i := 0; i < totalFrames; i++ {
+			off := i * 4
+			l := float64(int16(binary.LittleEndian.Uint16(pcm[off : off+2])))
+			r := float64(int16(binary.LittleEndian.Uint16(pcm[off+2 : off+4])))
+			p := 0.5 * (l + r)
+			m := 0.5 * (l - r)
+			sumL2 += l * l
+			sumR2 += r * r
+			sumPlus2 += p * p
+			sumMinus2 += m * m
+		}
+		rmsL := math.Sqrt(sumL2 / float64(totalFrames))
+		rmsR := math.Sqrt(sumR2 / float64(totalFrames))
+		rmsPlus := math.Sqrt(sumPlus2 / float64(totalFrames))
+		rmsMinus := math.Sqrt(sumMinus2 / float64(totalFrames))
+		maxCh := max(rmsL, rmsR)
+
+		out := make([]float64, totalFrames)
+		switch {
+		case maxCh > 0 && min(rmsL, rmsR) < 0.12*maxCh:
+			// One channel is silent/disconnected: take the active channel directly without halving gain.
+			pickRight := rmsR > rmsL
+			for i := 0; i < totalFrames; i++ {
+				off := i * 4
+				if pickRight {
+					off += 2
+				}
+				out[i] = float64(int16(binary.LittleEndian.Uint16(pcm[off : off+2])))
+			}
+		case maxCh > 0 && rmsPlus < 0.45*maxCh && rmsMinus > rmsPlus*1.5:
+			// Out-of-phase stereo DMIC array (R ≈ -L): use differential (L - R) / 2 so speech does not cancel to zero.
+			for i := 0; i < totalFrames; i++ {
+				off := i * 4
+				l := float64(int16(binary.LittleEndian.Uint16(pcm[off : off+2])))
+				r := float64(int16(binary.LittleEndian.Uint16(pcm[off+2 : off+4])))
+				out[i] = 0.5 * (l - r)
+			}
+		default:
+			for i := 0; i < totalFrames; i++ {
+				off := i * 4
+				l := float64(int16(binary.LittleEndian.Uint16(pcm[off : off+2])))
+				r := float64(int16(binary.LittleEndian.Uint16(pcm[off+2 : off+4])))
+				out[i] = 0.5 * (l + r)
+			}
+		}
+		return out
+	}
+
+	out := make([]float64, totalFrames)
+	for i := 0; i < totalFrames; i++ {
+		var acc float64
+		base := i * frameBytes
+		for c := 0; c < channels; c++ {
+			off := base + c*2
+			acc += float64(int16(binary.LittleEndian.Uint16(pcm[off : off+2])))
+		}
+		out[i] = acc / float64(channels)
+	}
+	return out
+}
+
+// downmixStereoS16LEPhaseSafe converts 2-channel stereo s16le PCM bytes to 1-channel mono s16le PCM bytes
+// without cancelling phase-inverted DMIC channels.
+func downmixStereoS16LEPhaseSafe(stereoPCM []byte) []byte {
+	mono := downmixChannelsPhaseSafe(stereoPCM, 2)
+	if len(mono) == 0 {
+		return nil
+	}
+	out := make([]byte, len(mono)*2)
+	for i, v := range mono {
+		s := int16(max(-32768.0, min(32767.0, math.Round(v))))
+		binary.LittleEndian.PutUint16(out[i*2:i*2+2], uint16(s))
+	}
+	return out
 }
 
 // downsample48kTo16kS16LE decimates mono 48 kHz s16le PCM to mono 16 kHz s16le PCM using a 3-tap box filter.

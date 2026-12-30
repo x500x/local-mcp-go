@@ -1700,6 +1700,7 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
               <div class="btn-group">
                 <button type="button" class="btn sm danger-solid" id="skydiveCircuitBtn" onclick="toggleSkydiveCircuit()">一键紧急熔断 (阻断桌面注入)</button>
+                <button type="button" class="btn sm primary" id="skydiveHwUnmuteBtn" style="display:none" onclick="unmuteSkydiveMic()">解除系统麦克风静音</button>
                 <button type="button" class="btn sm" onclick="orderSkydive('clear')">清除屏幕墨迹</button>
                 <button type="button" class="btn sm" onclick="orderSkydive('letgo')">释放键鼠占用</button>
               </div>
@@ -1732,9 +1733,13 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
             </div>
           </div>
           <div class="card-b">
+            <div id="skydiveMicIssueBanner" style="display:none;margin-bottom:10px;padding:10px 12px;border-radius:var(--radius-sm);border:1px solid var(--warn-border,var(--err-border));background:var(--warn-bg,var(--err-bg));font-size:13px;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <span id="skydiveMicIssueText">检测到 Windows 系统麦克风处于静音状态</span>
+              <button type="button" class="btn sm primary" id="skydiveBannerUnmuteBtn" onclick="unmuteSkydiveMic()">一键解除系统麦克风静音</button>
+            </div>
             <div style="padding:10px 12px;margin-bottom:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
               <div style="font-size:13px;margin-bottom:8px">
-                <strong>校准提示：</strong>点击下方录入按钮后，请对着麦克风自然连续说 4 秒话完成本地声纹建模（声纹数据仅保存在本机 <span class="mono">.mcp-artifacts</span>，绝不暴露为大模型可改写的 MCP 工具参数）。
+                <strong>校准提示：</strong>点击下方录入按钮后，请对着麦克风自然连续说 4 秒话完成本地声纹建模（若系统麦克风处于静音状态，点击录入时会自动尝试解除静音）。
               </div>
               <div class="btn-group">
                 <button type="button" class="btn sm primary" id="skydiveEnrollHostBtn" onclick="enrollSkydiveVoiceHost(false)">宿主机麦克风录入 (4秒)</button>
@@ -6378,9 +6383,30 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
   }
 
   var hwGrants = document.getElementById('skydiveHwGrants');
+  var mh = snap.micHealth || {};
+  var micNeedsUnmute = !!(mh.supported && (mh.endpointMuted || (typeof mh.endpointVolume === 'number' && mh.endpointVolume < 0.05)));
   if (hwGrants) {
     var gArr = Array.isArray(snap.grants) ? snap.grants : [];
-    hwGrants.textContent = '录屏: ' + (gArr[0] || '-') + ' · 辅助功能/键鼠: ' + (gArr[1] || '-') + ' · 麦克风: ' + (gArr[2] || '-');
+    var micDesc = gArr[2] || '-';
+    if (mh.deviceCount === 0) micDesc = '无录音设备';
+    else if (mh.privacyAllowed === false) micDesc = '系统隐私已禁用';
+    else if (mh.supported && mh.endpointMuted) micDesc = '系统已静音 (muted)';
+    else if (mh.supported && typeof mh.endpointVolume === 'number') micDesc = '就绪 (' + Math.round(mh.endpointVolume * 100) + '%' + (mh.deviceName ? (' · ' + mh.deviceName) : '') + ')';
+    hwGrants.textContent = '录屏: ' + (gArr[0] || '-') + ' · 辅助/键鼠: ' + (gArr[1] || '-') + ' · 麦克风: ' + micDesc;
+  }
+  var hwUnmuteBtn = document.getElementById('skydiveHwUnmuteBtn');
+  if (hwUnmuteBtn) hwUnmuteBtn.style.display = micNeedsUnmute ? '' : 'none';
+  var micBanner = document.getElementById('skydiveMicIssueBanner');
+  var micBannerTxt = document.getElementById('skydiveMicIssueText');
+  var bannerUnmuteBtn = document.getElementById('skydiveBannerUnmuteBtn');
+  if (micBanner) {
+    if (mh.issue) {
+      micBanner.style.display = 'flex';
+      if (micBannerTxt) micBannerTxt.textContent = mh.issue + (mh.deviceName ? (' [' + mh.deviceName + ']') : '');
+      if (bannerUnmuteBtn) bannerUnmuteBtn.style.display = micNeedsUnmute ? '' : 'none';
+    } else {
+      micBanner.style.display = 'none';
+    }
   }
 
   var hwGuards = document.getElementById('skydiveHwGuards');
@@ -6616,7 +6642,11 @@ async function saveSkydiveConfig() {
       hideWindows: !!document.getElementById('skydiveHideWindowsCheck')?.checked,
       instructions: document.getElementById('skydiveInstructionsInput')?.value || ''
     };
-    var r = await api('/api/ui/skydive/config', { method: 'POST', body: JSON.stringify(payload) });
+    var r = await api('/api/ui/skydive/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
     var keyEl = document.getElementById('skydiveApiKeyInput');
     if (keyEl) keyEl.value = '';
     if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true, r.topology || null);
@@ -6627,12 +6657,27 @@ async function saveSkydiveConfig() {
   }
 }
 
+async function unmuteSkydiveMic() {
+  try {
+    var r = await api('/api/ui/skydive/mic/unmute', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false, r.topology || null);
+    toast('已解除系统麦克风静音');
+  } catch (e) {
+    toast(e.message || '解除麦克风静音失败', true);
+  }
+}
+
 async function toggleSkydiveCircuit() {
   var snap = skydiveLastSnap;
   var nextTrip = !(snap && snap.circuitBreaker);
   try {
     var r = await api('/api/ui/skydive/circuit', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         tripped: nextTrip,
         reason: nextTrip ? 'admin_console_circuit_breaker' : ''
@@ -6657,6 +6702,7 @@ async function orderSkydive(doCmd, textVal, onVal) {
     if (typeof onVal === 'boolean') payload.on = onVal;
     var r = await api('/api/ui/skydive/order', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
     if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false, r.topology || null);
@@ -6668,7 +6714,11 @@ async function orderSkydive(doCmd, textVal, onVal) {
 
 async function forgetSkydiveMemory() {
   try {
-    var r = await api('/api/ui/skydive/forget', { method: 'POST', body: '{}' });
+    var r = await api('/api/ui/skydive/forget', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
     if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false);
     toast('已清空 Skydive 30 天任务记忆');
   } catch (e) {
@@ -6690,8 +6740,12 @@ async function applySkydiveGuardQuick() {
       voiceThreshold: parseFloat(document.getElementById('skydiveVoiceThresholdRange')?.value || '0.78') || 0.78,
       systemAudioGuard: !!document.getElementById('skydiveSystemAudioGuardCheck')?.checked
     };
-    var r = await api('/api/ui/skydive/config', { method: 'POST', body: JSON.stringify(payload) });
-    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true);
+    var r = await api('/api/ui/skydive/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true, r.topology || null);
   } catch (e) {
     toast(e.message || '更新声纹防误听配置失败', true);
   }
@@ -6714,6 +6768,7 @@ async function enrollSkydiveVoiceHost(appendSample) {
     }
     var r = await api('/api/ui/skydive/voiceprint/enroll', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         mode: 'host_mic',
         seconds: 4,
@@ -6721,10 +6776,11 @@ async function enrollSkydiveVoiceHost(appendSample) {
         enableLock: true
       })
     });
-    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true);
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true, r.topology || null);
     toast(appendSample ? '已追加声纹校准样本并更新模型' : '已录入本人音色并自动开启声纹锁');
   } catch (e) {
     toast(e.message || '宿主机麦克风录入失败', true);
+    loadSkydiveState(false);
   } finally {
     if (timer) clearInterval(timer);
     if (btn) {
@@ -6734,34 +6790,42 @@ async function enrollSkydiveVoiceHost(appendSample) {
   }
 }
 
-function encodeFloat32ToPCM16WAVBase64(chunks, sampleRate) {
-  var total = 0;
-  for (var i = 0; i < chunks.length; i++) total += chunks[i].length;
-  var buf = new ArrayBuffer(44 + total * 2);
+function encodeAudioChunksToPCM16WAVBase64(leftChunks, rightChunks, sampleRate) {
+  var channels = (rightChunks && rightChunks.length === leftChunks.length) ? 2 : 1;
+  var totalFrames = 0;
+  for (var i = 0; i < leftChunks.length; i++) totalFrames += leftChunks[i].length;
+  var dataBytes = totalFrames * channels * 2;
+  var buf = new ArrayBuffer(44 + dataBytes);
   var view = new DataView(buf);
   function writeStr(off, s) {
     for (var j = 0; j < s.length; j++) view.setUint8(off + j, s.charCodeAt(j));
   }
   writeStr(0, 'RIFF');
-  view.setUint32(4, 36 + total * 2, true);
+  view.setUint32(4, 36 + dataBytes, true);
   writeStr(8, 'WAVE');
   writeStr(12, 'fmt ');
   view.setUint32(16, 16, true);
   view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
+  view.setUint16(22, channels, true);
   view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
+  view.setUint32(28, sampleRate * channels * 2, true);
+  view.setUint16(32, channels * 2, true);
   view.setUint16(34, 16, true);
   writeStr(36, 'data');
-  view.setUint32(40, total * 2, true);
+  view.setUint32(40, dataBytes, true);
   var offset = 44;
-  for (var k = 0; k < chunks.length; k++) {
-    var ch = chunks[k];
-    for (var m = 0; m < ch.length; m++) {
-      var s = Math.max(-1, Math.min(1, ch[m]));
-      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  for (var k = 0; k < leftChunks.length; k++) {
+    var chL = leftChunks[k];
+    var chR = channels === 2 ? rightChunks[k] : null;
+    for (var m = 0; m < chL.length; m++) {
+      var sL = Math.max(-1, Math.min(1, chL[m]));
+      view.setInt16(offset, sL < 0 ? sL * 0x8000 : sL * 0x7FFF, true);
       offset += 2;
+      if (channels === 2) {
+        var sR = Math.max(-1, Math.min(1, chR[m]));
+        view.setInt16(offset, sR < 0 ? sR * 0x8000 : sR * 0x7FFF, true);
+        offset += 2;
+      }
     }
   }
   var bytes = new Uint8Array(buf);
@@ -6783,18 +6847,46 @@ async function enrollSkydiveVoiceBrowser(appendSample) {
   var audioCtx = null;
   var timer = null;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    var mh = skydiveLastSnap && skydiveLastSnap.micHealth;
+    if (mh && mh.supported && (mh.endpointMuted || (typeof mh.endpointVolume === 'number' && mh.endpointVolume < 0.05))) {
+      await api('/api/ui/skydive/mic/unmute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+    }
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: { ideal: 2 },
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: true
+      }
+    });
     var AC = window.AudioContext || window.webkitAudioContext;
     audioCtx = new AC();
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
     var src = audioCtx.createMediaStreamSource(stream);
-    var proc = audioCtx.createScriptProcessor(4096, 1, 1);
-    var chunks = [];
+    var inCh = Math.min(2, Math.max(1, src.channelCount || 2));
+    var proc = audioCtx.createScriptProcessor(4096, inCh, inCh);
+    var silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+    var leftChunks = [];
+    var rightChunks = inCh === 2 ? [] : null;
     proc.onaudioprocess = function(ev) {
-      var inp = ev.inputBuffer.getChannelData(0);
-      chunks.push(new Float32Array(inp));
+      leftChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+      if (inCh === 2 && ev.inputBuffer.numberOfChannels >= 2) {
+        rightChunks.push(new Float32Array(ev.inputBuffer.getChannelData(1)));
+      } else if (rightChunks) {
+        rightChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+      }
     };
     src.connect(proc);
-    proc.connect(audioCtx.destination);
+    proc.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
+    window._skydiveBrowserRec = { src: src, proc: proc, silentGain: silentGain };
 
     var left = 4;
     if (btn) {
@@ -6807,11 +6899,17 @@ async function enrollSkydiveVoiceBrowser(appendSample) {
     }
     await new Promise(function(res) { setTimeout(res, 4100); });
     proc.disconnect();
+    silentGain.disconnect();
     src.disconnect();
+    window._skydiveBrowserRec = null;
+    if (leftChunks.length === 0) {
+      throw new Error('浏览器未采集到麦克风音频帧，请检查浏览器麦克风权限或改用「宿主机麦克风录入」');
+    }
     var sr = Math.round(audioCtx.sampleRate || 48000);
-    var wavB64 = encodeFloat32ToPCM16WAVBase64(chunks, sr);
+    var wavB64 = encodeAudioChunksToPCM16WAVBase64(leftChunks, rightChunks, sr);
     var r = await api('/api/ui/skydive/voiceprint/enroll', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         mode: 'wav',
         wavBase64: wavB64,
@@ -6819,11 +6917,13 @@ async function enrollSkydiveVoiceBrowser(appendSample) {
         enableLock: true
       })
     });
-    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true);
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true, r.topology || null);
     toast('已通过浏览器录音完成音色录入并开启声纹锁');
   } catch (e) {
     toast(e.message || '浏览器麦克风录入失败', true);
+    loadSkydiveState(false);
   } finally {
+    window._skydiveBrowserRec = null;
     if (timer) clearInterval(timer);
     if (stream) stream.getTracks().forEach(function(t) { t.stop(); });
     if (audioCtx && audioCtx.close) { try { audioCtx.close(); } catch (_) {} }

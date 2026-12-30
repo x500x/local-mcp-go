@@ -93,7 +93,8 @@ func waveInDeviceCount() int {
 
 func (h *winHost) permissionWin(p Permission) Grant {
 	if p == Microphone {
-		if waveInDeviceCount() <= 0 {
+		mh := inspectHostMicHealth()
+		if mh.DeviceCount <= 0 || !mh.PrivacyAllowed {
 			return Denied
 		}
 		return Granted
@@ -103,8 +104,17 @@ func (h *winHost) permissionWin(p Permission) Grant {
 
 func (h *winHost) startWinMic() error {
 	h.stopWinMic()
-	if waveInDeviceCount() <= 0 {
+	mh := inspectHostMicHealth()
+	if mh.DeviceCount <= 0 {
 		return errors.New("no audio recording device (microphone) detected on Windows")
+	}
+	if !mh.PrivacyAllowed {
+		return errors.New("Windows microphone privacy permission is denied (Settings -> Privacy & security -> Microphone)")
+	}
+	if mh.Supported && (mh.EndpointMuted || mh.EndpointVolume < 0.05) {
+		if after, uerr := unmuteHostMicrophone(); uerr != nil && after.EndpointMuted {
+			return uerr
+		}
 	}
 
 	ev, _, err := pCreateEventW.Call(0, 0, 0, 0)
@@ -112,28 +122,49 @@ func (h *winHost) startWinMic() error {
 		return fmt.Errorf("CreateEventW failed: %v", err)
 	}
 
-	wfx := wWaveFormatEx{
-		WFormatTag:      winWaveFormatPCM,
-		NChannels:       1,
-		NSamplesPerSec:  winMicSampleRate,
-		NAvgBytesPerSec: winMicSampleRate * 2,
-		NBlockAlign:     2,
-		WBitsPerSample:  16,
-		CbSize:          0,
+	_, prefDevID, _ := listWaveInDevices()
+	tryDevs := []uintptr{prefDevID}
+	if prefDevID != winWaveMapper {
+		tryDevs = append(tryDevs, winWaveMapper)
 	}
 
 	var hwi uintptr
-	mmr, _, _ := pWaveInOpen.Call(
-		uintptr(unsafe.Pointer(&hwi)),
-		winWaveMapper,
-		uintptr(unsafe.Pointer(&wfx)),
-		ev,
-		0,
-		winCallbackEvent,
-	)
-	if mmr != 0 || hwi == 0 {
+	var openedCh uint16
+	var lastMMR uintptr
+	for _, devID := range tryDevs {
+		for _, ch := range []uint16{2, 1} {
+			blockAlign := ch * 2
+			wfx := wWaveFormatEx{
+				WFormatTag:      winWaveFormatPCM,
+				NChannels:       ch,
+				NSamplesPerSec:  winMicSampleRate,
+				NAvgBytesPerSec: winMicSampleRate * uint32(blockAlign),
+				NBlockAlign:     blockAlign,
+				WBitsPerSample:  16,
+				CbSize:          0,
+			}
+			mmr, _, _ := pWaveInOpen.Call(
+				uintptr(unsafe.Pointer(&hwi)),
+				devID,
+				uintptr(unsafe.Pointer(&wfx)),
+				ev,
+				0,
+				winCallbackEvent,
+			)
+			if mmr == 0 && hwi != 0 {
+				openedCh = ch
+				break
+			}
+			lastMMR = mmr
+			hwi = 0
+		}
+		if hwi != 0 {
+			break
+		}
+	}
+	if hwi == 0 {
 		_, _, _ = pCloseHandle.Call(ev)
-		return fmt.Errorf("waveInOpen failed (MMRESULT=%d); check Windows microphone privacy permissions", mmr)
+		return fmt.Errorf("waveInOpen failed (MMRESULT=%d); check Windows microphone privacy permissions", lastMMR)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -145,7 +176,7 @@ func (h *winHost) startWinMic() error {
 	h.micEvent = ev
 	h.micMu.Unlock()
 
-	go h.winMicCaptureLoop(ctx, done, hwi, ev)
+	go h.winMicCaptureLoop(ctx, done, hwi, ev, openedCh)
 	return nil
 }
 
@@ -170,10 +201,14 @@ func (h *winHost) stopWinMic() {
 	}
 }
 
-func (h *winHost) winMicCaptureLoop(ctx context.Context, done chan struct{}, hwi, ev uintptr) {
+func (h *winHost) winMicCaptureLoop(ctx context.Context, done chan struct{}, hwi, ev uintptr, channels uint16) {
 	defer close(done)
 	defer pCloseHandle.Call(ev)
 
+	if channels < 1 {
+		channels = 1
+	}
+	frameBytes := uint32(winMicFrameBytes) * uint32(channels)
 	bufs := make([][]byte, winMicRingCount)
 	hdrs := make([]wWaveHdr, winMicRingCount)
 	hdrSize := uintptr(unsafe.Sizeof(hdrs[0]))
@@ -192,10 +227,10 @@ func (h *winHost) winMicCaptureLoop(ctx context.Context, done chan struct{}, hwi
 	defer cleanupWaveIn()
 
 	for i := 0; i < winMicRingCount; i++ {
-		bufs[i] = make([]byte, winMicFrameBytes)
+		bufs[i] = make([]byte, frameBytes)
 		hdrs[i] = wWaveHdr{
 			LpData:         uintptr(unsafe.Pointer(&bufs[i][0])),
-			DwBufferLength: winMicFrameBytes,
+			DwBufferLength: frameBytes,
 		}
 		if mmr, _, _ := pWaveInPrepareHeader.Call(hwi, uintptr(unsafe.Pointer(&hdrs[i])), hdrSize); mmr != 0 {
 			if h.eng != nil {
@@ -292,6 +327,9 @@ func (h *winHost) winMicCaptureLoop(ctx context.Context, done chan struct{}, hwi
 			nBytes := int(hdr.DwBytesRecorded)
 			if nBytes > 0 && nBytes <= len(bufs[nextIdx]) {
 				pcm48k := bytes.Clone(bufs[nextIdx][:nBytes])
+				if channels == 2 {
+					pcm48k = downmixStereoS16LEPhaseSafe(pcm48k)
+				}
 				at := time.Now()
 				if h.eng != nil {
 					stills := h.eng.IsStills()

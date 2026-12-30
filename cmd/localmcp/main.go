@@ -781,6 +781,12 @@ func main() {
 		srv.Tunnel.Stop()
 		cli.ClearRuntimeState(workDir)
 		exe, err := os.Executable()
+		if runtime.GOOS == "windows" && err == nil && strings.HasSuffix(strings.ToLower(exe), ".old") {
+			cand := exe[:len(exe)-4]
+			if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
+				exe = cand
+			}
+		}
 		if runtime.GOOS == "linux" {
 			if appImg := strings.TrimSpace(os.Getenv("APPIMAGE")); appImg != "" {
 				if st, aerr := os.Stat(appImg); aerr == nil && !st.IsDir() {

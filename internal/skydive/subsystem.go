@@ -52,8 +52,9 @@ type DisplaysTopology struct {
 	Displays        []DisplayView `json:"displays"`
 	StripThumbs     []ThumbView   `json:"stripThumbs,omitempty"`
 	DisplaysSummary string        `json:"displaysSummary,omitempty"`
-	Grants          GrantsView    `json:"grants"`
-	ShowsDrawings   bool          `json:"showsDrawings"`
+	Grants          GrantsView        `json:"grants"`
+	MicHealth       MicHardwareHealth `json:"micHealth"`
+	ShowsDrawings   bool              `json:"showsDrawings"`
 	TapActive       bool          `json:"tapActive"`
 	HumanYielding   bool          `json:"humanYielding"`
 	CircuitBreaker  bool          `json:"circuitBreaker"`
@@ -387,6 +388,7 @@ func (m *Manager) SubsystemTopology(ctx context.Context) DisplaysTopology {
 		StripThumbs:     thumbs,
 		DisplaysSummary: summary,
 		Grants:          grants,
+		MicHealth:       snap.MicHealth,
 		ShowsDrawings:   snap.ShowsDrawings,
 		TapActive:       snap.TapActive,
 		HumanYielding:   snap.HumanYielding,

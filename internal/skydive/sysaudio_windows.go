@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 var (
@@ -21,10 +24,12 @@ var (
 	pCoInitializeEx   = wOle32.NewProc("CoInitializeEx")
 	pCoUninitialize   = wOle32.NewProc("CoUninitialize")
 	pCoCreateInstance = wOle32.NewProc("CoCreateInstance")
+	pWaveInGetDevCaps = wWinMM.NewProc("waveInGetDevCapsW")
 
 	clsidMMDeviceEnumerator = winGUID{0xBCDE0395, 0xE52F, 0x467C, [8]byte{0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}}
 	iidIMMDeviceEnumerator  = winGUID{0xA95664D2, 0x9614, 0x4F35, [8]byte{0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}}
 	iidIAudioMeterInfo      = winGUID{0xC02216F6, 0x8C67, 0x4B5B, [8]byte{0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64}}
+	iidIAudioEndpointVolume = winGUID{0x5CDF2C82, 0x841E, 0x4546, [8]byte{0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A}}
 
 	sysAudioPoller winRenderPeakPoller
 )
@@ -36,12 +41,24 @@ type winGUID struct {
 	Data4 [8]byte
 }
 
+type wWaveInCapsW struct {
+	Mid           uint16
+	Pid           uint16
+	DriverVersion uint32
+	Pname         [32]uint16
+	Formats       uint32
+	Channels      uint16
+	Reserved1     uint16
+}
+
 const (
-	coinitMultithreaded = 0x0
-	clsctxAll           = 0x17
-	eRenderDataFlow     = 0
-	eConsoleRole        = 0
-	eMultimediaRole     = 1
+	coinitMultithreaded   = 0x0
+	clsctxAll             = 0x17
+	eRenderDataFlow       = 0
+	eCaptureDataFlow      = 1
+	eConsoleRole          = 0
+	eMultimediaRole       = 1
+	eCommunicationsRole   = 2
 )
 
 type winRenderPeakPoller struct {
@@ -103,7 +120,7 @@ func (p *winRenderPeakPoller) ensureRunning(waitFirstSample bool) {
 }
 
 type comObject struct {
-	vtbl *[8]uintptr
+	vtbl *[24]uintptr
 }
 
 func comRelease(obj *comObject) {
@@ -117,7 +134,6 @@ func openDefaultRenderMeter(enumerator *comObject) *comObject {
 	if enumerator == nil || enumerator.vtbl == nil {
 		return nil
 	}
-	// IMMDeviceEnumerator::GetDefaultAudioEndpoint is slot 4
 	getDefFn := enumerator.vtbl[4]
 
 	var dev *comObject
@@ -131,7 +147,6 @@ func openDefaultRenderMeter(enumerator *comObject) *comObject {
 	}
 	defer comRelease(dev)
 
-	// IMMDevice::Activate is slot 3
 	activateFn := dev.vtbl[3]
 	var meter *comObject
 	hr, _, _ = syscall.SyscallN(
@@ -152,7 +167,6 @@ func readMeterPeak(meter *comObject) (float64, bool) {
 	if meter == nil || meter.vtbl == nil {
 		return 0, false
 	}
-	// IAudioMeterInformation::GetPeakValue is slot 3
 	getPeakFn := meter.vtbl[3]
 	var val float32
 	hr, _, _ := syscall.SyscallN(getPeakFn, uintptr(unsafe.Pointer(meter)), uintptr(unsafe.Pointer(&val)))
@@ -189,7 +203,6 @@ func (p *winRenderPeakPoller) loop(ready chan struct{}) {
 	}()
 
 	hr, _, _ := pCoInitializeEx.Call(0, coinitMultithreaded)
-	// S_OK (0), S_FALSE (1), or RPC_E_CHANGED_MODE (0x80010106)
 	needUninit := hr == 0 || hr == 1
 	if !needUninit && uint32(hr) != 0x80010106 {
 		return
@@ -231,7 +244,6 @@ func (p *winRenderPeakPoller) loop(ready chan struct{}) {
 	defer ticker.Stop()
 
 	for now := range ticker.C {
-		// Auto-park thread when nobody has polled systemRenderPeak for 4 seconds.
 		if now.UnixNano()-p.lastPollNs.Load() > int64(4*time.Second) {
 			return
 		}
@@ -257,49 +269,209 @@ func (p *winRenderPeakPoller) loop(ready chan struct{}) {
 	}
 }
 
-// captureStandaloneHostMicPCM16K records 16 kHz mono s16le PCM directly from Windows' default microphone
-// when no Skydive session is currently holding waveInOpen.
-func captureStandaloneHostMicPCM16K(ctx context.Context, duration time.Duration) ([]byte, error) {
-	if waveInDeviceCount() <= 0 {
-		return nil, errors.New("未检测到 Windows 麦克风录音设备")
+func isVirtualOrLoopbackMicName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	for _, kw := range []string{"todesk", "virtual", "vb-audio", "cable", "stereo mix", "立体声混音", "loopback", "spacedesk", "parsec", "steam streaming"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
 	}
-	if duration < 1500*time.Millisecond {
-		duration = 4 * time.Second
+	return false
+}
+
+// listWaveInDevices enumerates Windows waveIn recording devices and picks the preferred physical microphone ID.
+func listWaveInDevices() (count int, preferredID uintptr, preferredName string) {
+	count = waveInDeviceCount()
+	preferredID = winWaveMapper
+	if count <= 0 || pWaveInGetDevCaps.Find() != nil {
+		return count, preferredID, ""
 	}
-	if duration > 12*time.Second {
-		duration = 12 * time.Second
+	firstName := ""
+	for i := 0; i < count; i++ {
+		var caps wWaveInCapsW
+		mmr, _, _ := pWaveInGetDevCaps.Call(uintptr(i), uintptr(unsafe.Pointer(&caps)), unsafe.Sizeof(caps))
+		if mmr != 0 {
+			continue
+		}
+		name := strings.TrimSpace(syscall.UTF16ToString(caps.Pname[:]))
+		if firstName == "" {
+			firstName = name
+		}
+		if name != "" && !isVirtualOrLoopbackMicName(name) && preferredName == "" {
+			preferredID = uintptr(i)
+			preferredName = name
+		}
+	}
+	if preferredName == "" {
+		preferredName = firstName
+	}
+	return count, preferredID, preferredName
+}
+
+func isWindowsMicPrivacyAllowed() bool {
+	for _, root := range []registry.Key{registry.LOCAL_MACHINE, registry.CURRENT_USER} {
+		for _, sub := range []string{
+			`Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone`,
+			`Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged`,
+		} {
+			k, err := registry.OpenKey(root, sub, registry.QUERY_VALUE)
+			if err != nil {
+				continue
+			}
+			val, _, verr := k.GetStringValue("Value")
+			_ = k.Close()
+			if verr == nil && strings.EqualFold(strings.TrimSpace(val), "Deny") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func queryOrUnmuteCaptureEndpoint(unmute bool) (supported bool, muted bool, volume float64) {
+	if pCoInitializeEx.Find() != nil || pCoCreateInstance.Find() != nil {
+		return false, false, 1.0
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	hr, _, _ := pCoInitializeEx.Call(0, coinitMultithreaded)
+	needUninit := hr == 0 || hr == 1
+	if !needUninit && uint32(hr) != 0x80010106 {
+		return false, false, 1.0
+	}
+	if needUninit {
+		defer pCoUninitialize.Call()
 	}
 
+	var enumerator *comObject
+	hr, _, _ = pCoCreateInstance.Call(
+		uintptr(unsafe.Pointer(&clsidMMDeviceEnumerator)),
+		0,
+		clsctxAll,
+		uintptr(unsafe.Pointer(&iidIMMDeviceEnumerator)),
+		uintptr(unsafe.Pointer(&enumerator)),
+	)
+	if hr != 0 || enumerator == nil {
+		return false, false, 1.0
+	}
+	defer comRelease(enumerator)
+
+	roles := []uintptr{eConsoleRole, eMultimediaRole, eCommunicationsRole}
+	volume = 1.0
+	for idx, role := range roles {
+		var dev *comObject
+		hrD, _, _ := syscall.SyscallN(enumerator.vtbl[4], uintptr(unsafe.Pointer(enumerator)), eCaptureDataFlow, role, uintptr(unsafe.Pointer(&dev)))
+		if hrD != 0 || dev == nil {
+			continue
+		}
+		var epVol *comObject
+		hrV, _, _ := syscall.SyscallN(dev.vtbl[3], uintptr(unsafe.Pointer(dev)), uintptr(unsafe.Pointer(&iidIAudioEndpointVolume)), clsctxAll, 0, uintptr(unsafe.Pointer(&epVol)))
+		if hrV == 0 && epVol != nil {
+			var m int32
+			var sc float32
+			// IAudioEndpointVolume: SetMasterVolumeLevelScalar=slot 7, GetMasterVolumeLevelScalar=slot 9, SetMute=slot 14, GetMute=slot 15
+			_, _, _ = syscall.SyscallN(epVol.vtbl[15], uintptr(unsafe.Pointer(epVol)), uintptr(unsafe.Pointer(&m)))
+			_, _, _ = syscall.SyscallN(epVol.vtbl[9], uintptr(unsafe.Pointer(epVol)), uintptr(unsafe.Pointer(&sc)))
+			if unmute {
+				if m != 0 {
+					_, _, _ = syscall.SyscallN(epVol.vtbl[14], uintptr(unsafe.Pointer(epVol)), 0, 0)
+				}
+				if sc < 0.15 {
+					targetVol := float32(0.85)
+					_, _, _ = syscall.SyscallN(epVol.vtbl[7], uintptr(unsafe.Pointer(epVol)), uintptr(math.Float32bits(targetVol)), 0)
+				}
+				_, _, _ = syscall.SyscallN(epVol.vtbl[15], uintptr(unsafe.Pointer(epVol)), uintptr(unsafe.Pointer(&m)))
+				_, _, _ = syscall.SyscallN(epVol.vtbl[9], uintptr(unsafe.Pointer(epVol)), uintptr(unsafe.Pointer(&sc)))
+			}
+			if idx == 0 || !supported {
+				supported = true
+				muted = m != 0
+				volume = math.Round(float64(sc)*1000) / 1000
+			} else if m != 0 {
+				muted = true
+			}
+			comRelease(epVol)
+		}
+		comRelease(dev)
+	}
+	return supported, muted, volume
+}
+
+// inspectHostMicHealth inspects Windows microphone device count, privacy consent, and WASAPI endpoint mute/gain.
+func inspectHostMicHealth() MicHardwareHealth {
+	cnt, _, devName := listWaveInDevices()
+	priv := isWindowsMicPrivacyAllowed()
+	sup, muted, vol := queryOrUnmuteCaptureEndpoint(false)
+	h := MicHardwareHealth{
+		Supported:      sup,
+		DeviceCount:    cnt,
+		DeviceName:     devName,
+		PrivacyAllowed: priv,
+		EndpointMuted:  muted,
+		EndpointVolume: vol,
+	}
+	switch {
+	case cnt <= 0:
+		h.Issue = "未检测到 Windows 麦克风录音设备"
+	case !priv:
+		h.Issue = "Windows 麦克风隐私权限已关闭（系统设置 -> 隐私和安全性 -> 麦克风）"
+	case sup && muted:
+		h.Issue = "Windows 系统麦克风处于静音状态（点击「解除系统麦克风静音」或按键盘麦克风静音键恢复）"
+	case sup && vol < 0.05:
+		h.Issue = fmt.Sprintf("Windows 系统麦克风输入音量过低 (%.0f%%)", vol*100)
+	}
+	return h
+}
+
+// unmuteHostMicrophone unmutes Windows' default capture endpoints via WASAPI IAudioEndpointVolume and ensures usable input gain.
+func unmuteHostMicrophone() (MicHardwareHealth, error) {
+	cnt, _, _ := listWaveInDevices()
+	if cnt <= 0 {
+		return inspectHostMicHealth(), errors.New("未检测到 Windows 麦克风录音设备")
+	}
+	if !isWindowsMicPrivacyAllowed() {
+		return inspectHostMicHealth(), errors.New("Windows 麦克风隐私权限已关闭，请在「系统设置 -> 隐私和安全性 -> 麦克风」中允许桌面应用访问麦克风")
+	}
+	_, _, _ = queryOrUnmuteCaptureEndpoint(true)
+	after := inspectHostMicHealth()
+	if after.Supported && after.EndpointMuted {
+		return after, errors.New("Windows 系统麦克风仍处于硬件静音锁定状态，请按键盘麦克风静音键（如 Fn+F4）或在系统声音设置中取消静音")
+	}
+	return after, nil
+}
+
+func captureWaveInRawPCM(ctx context.Context, devID uintptr, sr uint32, channels uint16, duration time.Duration) ([]byte, error) {
 	ev, _, err := pCreateEventW.Call(0, 0, 0, 0)
 	if ev == 0 {
 		return nil, fmt.Errorf("CreateEventW failed: %v", err)
 	}
 	defer pCloseHandle.Call(ev)
 
-	const sr = 16000
-	const frameBytes = 320 * 2 // 20ms @ 16 kHz
+	blockAlign := channels * 2
+	frameBytes := uint32(sr/50) * uint32(blockAlign) // 20ms frame
 	const ringN = 8
 
 	wfx := wWaveFormatEx{
 		WFormatTag:      winWaveFormatPCM,
-		NChannels:       1,
+		NChannels:       channels,
 		NSamplesPerSec:  sr,
-		NAvgBytesPerSec: sr * 2,
-		NBlockAlign:     2,
+		NAvgBytesPerSec: sr * uint32(blockAlign),
+		NBlockAlign:     blockAlign,
 		WBitsPerSample:  16,
 	}
 
 	var hwi uintptr
 	mmr, _, _ := pWaveInOpen.Call(
 		uintptr(unsafe.Pointer(&hwi)),
-		winWaveMapper,
+		devID,
 		uintptr(unsafe.Pointer(&wfx)),
 		ev,
 		0,
 		winCallbackEvent,
 	)
 	if mmr != 0 || hwi == 0 {
-		return nil, fmt.Errorf("waveInOpen 失败 (MMRESULT=%d)，请检查 Windows 麦克风隐私权限", mmr)
+		return nil, fmt.Errorf("waveInOpen 失败 (MMRESULT=%d)，请检查 Windows 麦克风隐私权限与设备连接", mmr)
 	}
 
 	bufs := make([][]byte, ringN)
@@ -334,7 +506,7 @@ func captureStandaloneHostMicPCM16K(ctx context.Context, duration time.Duration)
 		return nil, fmt.Errorf("waveInStart failed (%d)", mmr)
 	}
 
-	targetBytes := int(duration.Seconds()*float64(sr)) * 2
+	targetBytes := int(duration.Seconds()*float64(sr)) * int(blockAlign)
 	var out bytes.Buffer
 	deadline := time.Now().Add(duration + 800*time.Millisecond)
 	nextIdx := 0
@@ -362,4 +534,60 @@ func captureStandaloneHostMicPCM16K(ctx context.Context, duration time.Duration)
 		}
 	}
 	return out.Bytes(), nil
+}
+
+// captureStandaloneHostMicPCM16K records 16 kHz mono s16le PCM directly from Windows' physical/default microphone
+// with automatic WASAPI endpoint unmute, virtual-audio device avoidance, and stereo DMIC phase-cancellation protection.
+func captureStandaloneHostMicPCM16K(ctx context.Context, duration time.Duration) ([]byte, error) {
+	health := inspectHostMicHealth()
+	if health.DeviceCount <= 0 {
+		return nil, errors.New("未检测到 Windows 麦克风录音设备")
+	}
+	if !health.PrivacyAllowed {
+		return nil, errors.New("Windows 麦克风隐私权限已关闭，请在「系统设置 -> 隐私和安全性 -> 麦克风」中允许桌面应用访问麦克风")
+	}
+	if health.Supported && (health.EndpointMuted || health.EndpointVolume < 0.05) {
+		var uerr error
+		health, uerr = unmuteHostMicrophone()
+		if uerr != nil {
+			return nil, uerr
+		}
+	}
+
+	if duration < 1500*time.Millisecond {
+		duration = 4 * time.Second
+	}
+	if duration > 12*time.Second {
+		duration = 12 * time.Second
+	}
+
+	_, prefDevID, _ := listWaveInDevices()
+	// Prefer non-virtual physical hardware device when multiple devices exist (avoids ToDesk Virtual Audio / Stereo Mix silence),
+	// falling back to WAVE_MAPPER if direct device open fails.
+	tryDevs := []uintptr{prefDevID}
+	if prefDevID != winWaveMapper {
+		tryDevs = append(tryDevs, winWaveMapper)
+	}
+
+	var lastErr error
+	for _, devID := range tryDevs {
+		// Capture in 2-channel stereo first to prevent winmm's naive (L+R)/2 sum from cancelling out-of-phase Intel SST DMIC arrays.
+		if rawStereo, err := captureWaveInRawPCM(ctx, devID, 16000, 2, duration); err == nil && len(rawStereo) > 0 {
+			mono := downmixStereoS16LEPhaseSafe(rawStereo)
+			if len(mono) > 0 {
+				return mono, nil
+			}
+		} else if err != nil {
+			lastErr = err
+		}
+		if rawMono, err := captureWaveInRawPCM(ctx, devID, 16000, 1, duration); err == nil && len(rawMono) > 0 {
+			return rawMono, nil
+		} else if err != nil {
+			lastErr = err
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("未能从 Windows 麦克风采集到音频数据")
 }

@@ -90,6 +90,7 @@ type Snapshot struct {
 	MicLevel        float64             `json:"micLevel"`
 	Voiceprint      VoiceprintStatus    `json:"voiceprint"`
 	AudioGuard      AudioGuardTelemetry `json:"audioGuard"`
+	MicHealth       MicHardwareHealth   `json:"micHealth"`
 	ActiveModel     string              `json:"activeModel,omitempty"`
 	ActiveMode      string              `json:"activeMode,omitempty"`
 	ActiveGateway   string              `json:"activeGateway,omitempty"`
@@ -885,6 +886,15 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 			grantLabel(host.Permission(Microphone, false)),
 		}
 	}
+	micHealth := inspectHostMicHealth()
+	snap.MicHealth = micHealth
+	if len(snap.Grants) >= 3 {
+		if micHealth.DeviceCount <= 0 || !micHealth.PrivacyAllowed {
+			snap.Grants[2] = "denied"
+		} else if micHealth.Supported && micHealth.EndpointMuted {
+			snap.Grants[2] = "muted"
+		}
+	}
 	pctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	ok, _, _ := ProbeLocalMagpie(pctx, cfg.BaseURL, cfg.APIKey)
 	cancel()
@@ -917,6 +927,24 @@ func (m *Manager) VoiceprintStatus() VoiceprintStatus {
 	return m.voiceprints.Status()
 }
 
+// UnmuteMicrophone unmutes the host operating system's default capture endpoint when muted.
+func (m *Manager) UnmuteMicrophone() (MicHardwareHealth, error) {
+	mh, err := unmuteHostMicrophone()
+	if err != nil {
+		if m != nil {
+			m.record.Add("mic unmute failed: %v", err)
+		}
+		return mh, err
+	}
+	if m != nil {
+		m.record.Add("host microphone unmuted (volume=%.0f%%)", mh.EndpointVolume*100)
+		m.mu.Lock()
+		m.notifyLocked()
+		m.mu.Unlock()
+	}
+	return mh, nil
+}
+
 // EnrollVoiceFromWAV enrolls or appends a speaker voiceprint sample from a 16-bit PCM WAV byte slice.
 func (m *Manager) EnrollVoiceFromWAV(wav []byte, appendSample bool) (VoiceprintStatus, error) {
 	if m == nil || m.voiceprints == nil {
@@ -924,6 +952,7 @@ func (m *Manager) EnrollVoiceFromWAV(wav []byte, appendSample bool) (VoiceprintS
 	}
 	st, err := m.voiceprints.EnrollWAV(wav, appendSample)
 	if err != nil {
+		m.record.Add("voiceprint WAV enroll failed: %v", err)
 		return st, err
 	}
 	m.record.Add("voiceprint enrolled from WAV (samples=%d, voiced=%.2fs)", st.SampleCount, st.TotalVoicedSec)
@@ -954,12 +983,14 @@ func (m *Manager) EnrollVoiceFromHostMic(ctx context.Context, duration time.Dura
 	if len(pcm16k) == 0 {
 		captured, err := captureStandaloneHostMicPCM16K(ctx, duration)
 		if err != nil {
+			m.record.Add("host mic capture failed: %v", err)
 			return m.voiceprints.Status(), err
 		}
 		pcm16k = captured
 	}
 	st, err := m.voiceprints.EnrollPCM16K(pcm16k, appendSample)
 	if err != nil {
+		m.record.Add("voiceprint host-mic enroll failed: %v", err)
 		return st, err
 	}
 	m.record.Add("voiceprint enrolled from host mic (samples=%d, voiced=%.2fs)", st.SampleCount, st.TotalVoicedSec)

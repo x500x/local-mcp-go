@@ -740,22 +740,9 @@ func decodeWAVToMono16K(wav []byte) ([]byte, error) {
 	if ch <= 0 || sr < 8000 || sr > 192000 {
 		return nil, fmt.Errorf("unsupported WAV format (%d Hz, %d channels)", sr, ch)
 	}
-	frameBytes := ch * 2
-	totalFrames := len(pcm) / frameBytes
-	if totalFrames <= 0 {
+	mono := downmixChannelsPhaseSafe(pcm, ch)
+	if len(mono) == 0 {
 		return nil, errors.New("empty WAV audio payload")
-	}
-
-	mono := make([]float64, totalFrames)
-	for i := 0; i < totalFrames; i++ {
-		var acc float64
-		base := i * frameBytes
-		for c := 0; c < ch; c++ {
-			off := base + c*2
-			s := int16(binary.LittleEndian.Uint16(pcm[off : off+2]))
-			acc += float64(s)
-		}
-		mono[i] = acc / float64(ch)
 	}
 
 	if sr == voiceprintSampleRate {

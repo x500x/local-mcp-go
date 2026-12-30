@@ -223,6 +223,28 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 		}, nil)
 		return true
 
+	case r.Method == http.MethodPost && p == "/api/ui/skydive/mic/unmute":
+		mh, err := u.skydive.UnmuteMicrophone()
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":        false,
+				"error":     err.Error(),
+				"micHealth": mh,
+				"skydive":   u.skydive.Status(ctx),
+				"topology":  u.skydive.SubsystemTopology(ctx),
+			}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"micHealth": mh,
+			"skydive":   u.skydive.Status(ctx),
+			"topology":  u.skydive.SubsystemTopology(ctx),
+		}, nil)
+		return true
+
 	case r.Method == http.MethodPost && p == "/api/ui/skydive/voiceprint/enroll":
 		var body struct {
 			Mode         string  `json:"mode"` // "host_mic" (default) or "wav"

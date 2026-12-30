@@ -17,6 +17,34 @@ func systemRenderPeak() (peak float64, supported bool) {
 	return 0, false
 }
 
+func inspectHostMicHealth() MicHardwareHealth {
+	if runtime.GOOS == "android" {
+		return MicHardwareHealth{
+			Supported:      false,
+			DeviceCount:    1,
+			DeviceName:     "Android Microphone",
+			PrivacyAllowed: true,
+			EndpointVolume: 1.0,
+		}
+	}
+	_, err := exec.LookPath("ffmpeg")
+	h := MicHardwareHealth{
+		Supported:      err == nil,
+		DeviceCount:    1,
+		DeviceName:     "Default System Microphone",
+		PrivacyAllowed: true,
+		EndpointVolume: 1.0,
+	}
+	if err != nil {
+		h.Issue = "宿主机命令行录音依赖 ffmpeg（也可直接使用浏览器麦克风录入）"
+	}
+	return h
+}
+
+func unmuteHostMicrophone() (MicHardwareHealth, error) {
+	return inspectHostMicHealth(), nil
+}
+
 func captureStandaloneHostMicPCM16K(ctx context.Context, duration time.Duration) ([]byte, error) {
 	if runtime.GOOS == "android" {
 		return nil, errors.New("Android 请使用 /admin 浏览器麦克风录入或 WAV 上传录入声纹")
