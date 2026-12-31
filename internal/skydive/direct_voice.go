@@ -312,7 +312,7 @@ func (m *Manager) onDirectSherpaFastReflex(pcm16k []byte, onlineText, engine str
 			m.mu.Lock()
 			m.livePartial = ""
 			m.mu.Unlock()
-			m.syncHUD(false)
+			m.SetHUDModelReply("🔒 "+cmp.Or(reason, "已过滤非本人音色"), false)
 			m.record.Add("MCP direct voice utterance rejected (%s, sim=%.3f)", cmp.Or(reason, "guard"), math.Round(sim*1000)/1000)
 			return true
 		}
@@ -793,7 +793,7 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 			m.mu.Lock()
 			m.livePartial = ""
 			m.mu.Unlock()
-			m.syncHUD(false)
+			m.SetHUDModelReply("🔒 "+cmp.Or(reason, "已过滤非本人音色"), false)
 			m.record.Add("MCP direct voice utterance rejected (%s, sim=%.3f)", cmp.Or(reason, "guard"), similarity)
 			return
 		}

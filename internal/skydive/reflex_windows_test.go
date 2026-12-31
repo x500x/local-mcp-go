@@ -28,6 +28,7 @@ func synthOfflineSpeechPCM16K(t *testing.T, phrase string) []byte {
 		"点击右上角设置按钮",
 		"这样子来，我们试一下，帮我往下滚一点",
 		"打开浏览器查看端口八零八零运行状态",
+		"打开计算器",
 	}
 	reflexTTSOnce.Do(func() {
 		ps, err := exec.LookPath("powershell.exe")
@@ -360,3 +361,88 @@ func TestListenDirectVoiceDynamicMidSentenceExtensionNoFalseTimeout(t *testing.T
 		t.Fatalf("expected dynamic mid-sentence extension to capture full speech without timing out, got %+v", res)
 	}
 }
+
+func TestSherpaStreamingNoTrailingSyllableClippingOnCalc(t *testing.T) {
+	st := GetLocalNeuralASRStatus()
+	if !st.RuntimeReady || !st.StreamingInstalled {
+		t.Skip("Sherpa-ONNX streaming model not installed")
+	}
+	calcPCM := synthOfflineSpeechPCM16K(t, "打开计算器")
+	if err := ensureSherpaLoaded(); err != nil {
+		t.Fatal(err)
+	}
+
+	fastCh := make(chan string, 2)
+	sess := newSherpaStreamSession(nil, nil)
+	if sess == nil {
+		t.Fatal("expected non-nil streaming session")
+	}
+	defer sess.Close()
+	sess.SetFastReflex(func(_ []byte, onlineText, _ string, _ float64) bool {
+		select {
+		case fastCh <- onlineText:
+		default:
+		}
+		return true
+	})
+
+	fan20ms := make([]byte, 640)
+	for i := 0; i < 320; i++ {
+		v := int16(1200*math.Sin(2*math.Pi*190*float64(i)/16000.0) + 600*math.Sin(2*math.Pi*1730*float64(i)/16000.0))
+		binary.LittleEndian.PutUint16(fan20ms[i*2:i*2+2], uint16(v))
+	}
+	for range 12 {
+		sess.PushPCM16K(fan20ms, pcm16RMS(fan20ms))
+	}
+
+	// Simulate trailing voiceless "器" attenuation (scale last 220ms down by 55% + mix fan noise)
+	attenuatedStart := max(0, len(calcPCM)-640*11)
+	mixed := make([]byte, 640)
+	t0 := time.Now()
+	step := 0
+	for off := 0; off < len(calcPCM); off += 640 {
+		end := min(off+640, len(calcPCM))
+		chunk := calcPCM[off:end]
+		copy(mixed, fan20ms)
+		scale := 1.0
+		if off >= attenuatedStart {
+			scale = 0.45
+		}
+		for j := 0; j+1 < len(chunk); j += 2 {
+			sp := float64(int16(binary.LittleEndian.Uint16(chunk[j:j+2]))) * scale
+			fn := float64(int16(binary.LittleEndian.Uint16(fan20ms[j:j+2])))
+			sum := int32(math.Round(sp + fn))
+			sum = max(-32768, min(32767, sum))
+			binary.LittleEndian.PutUint16(mixed[j:j+2], uint16(int16(sum)))
+		}
+		f := mixed[:len(chunk)]
+		sess.PushPCM16K(f, pcm16RMS(f))
+		step++
+		if d := time.Until(t0.Add(time.Duration(step) * 20 * time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
+	}
+	speechDone := time.Now()
+
+	var got string
+	var latencyMs int64 = -1
+	for i := range 40 {
+		sess.PushPCM16K(fan20ms, pcm16RMS(fan20ms))
+		if d := time.Until(speechDone.Add(time.Duration(i+1) * 20 * time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
+		select {
+		case got = <-fastCh:
+			latencyMs = time.Since(speechDone).Milliseconds()
+		default:
+		}
+		if latencyMs >= 0 {
+			break
+		}
+	}
+	t.Logf("Stage-1 Streaming FastReflex on attenuated '打开计算器' + fan noise: %d ms -> %q", latencyMs, got)
+	if latencyMs < 0 || latencyMs >= 700 || !strings.Contains(got, "计算器") {
+		t.Fatalf("expected <700ms Stage-1 commit preserving full '计算器' without swallowing '器', got %d ms %q", latencyMs, got)
+	}
+}
+

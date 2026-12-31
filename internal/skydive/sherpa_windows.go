@@ -814,9 +814,9 @@ func (s *sherpaStreamSession) loop(
 	stream = newStream()
 
 	var (
-		floatScratch []float32
-		tailZeros    = make([]float32, 3200) // 200ms right-context flush pad
-		preRoll      [][]byte
+		floatScratch        []float32
+		tailZeros           = make([]float32, 10560) // 660ms official Zipformer chunk + right-context flush pad (prevents swallowing trailing syllable!)
+		preRoll             [][]byte
 		uttBuf       bytes.Buffer
 		uttActive           bool
 		uttFrames           int
@@ -908,17 +908,7 @@ func (s *sherpaStreamSession) loop(
 
 		// Pass 2: Fast in-process SenseVoiceSmall INT8 refinement (~80-140ms) for punctuation, ITN & English casing
 		if offRec != 0 {
-			// Trim excess dead post-speech silence beyond 120ms (6 frames = 3840 bytes) before offline pass
-			pass2PCM := pcm
-			minTailKeep := 640 * 6
-			tailSilenceThresh := max(0.0065, min(noiseRMS*1.45, 0.055))
-			for len(pass2PCM) > minTailKeep*2 && pcm16RMS(pass2PCM[len(pass2PCM)-640:]) < tailSilenceThresh {
-				if len(pass2PCM)-640 < minTailKeep || len(pcm)-len(pass2PCM) >= 640*8 {
-					break
-				}
-				pass2PCM = pass2PCM[:len(pass2PCM)-640]
-			}
-			samples := pcm16LEToFloat32(pass2PCM, nil)
+			samples := pcm16LEToFloat32(pcm, nil)
 			if svTxt := decodeSenseVoiceOfflineLocked(api, offRec, samples, 16000); svTxt != "" {
 				finalTxt = svTxt
 				if onRec != 0 {
@@ -1109,13 +1099,13 @@ func (s *sherpaStreamSession) loop(
 				ep, _, _ := syscall.SyscallN(api.pOnlineStreamIsEndpoint, onRec, stream)
 				isEndpoint := int32(ep) != 0
 				incomplete := isIncompletePartialPhrase(lastPartial)
-				needQuiet := 13         // 260ms fast turnaround on complete spoken commands
-				needEndpointQuiet := 11 // 220ms when neural acoustic endpoint also fired
-				needNeuralHold := 20    // 400ms neural endpoint + stable tokens fallback
+				needQuiet := 19         // 380ms turnaround: sub-420ms real-time response while preventing trailing voiceless consonant clipping (e.g. "器")
+				needEndpointQuiet := 15 // 300ms when neural acoustic endpoint also confirmed non-speech blanks
+				needNeuralHold := 22    // 440ms neural endpoint + stable tokens fallback
 				if incomplete {
-					needQuiet = 26         // 520ms bridge across conversational lead-in commas or mid-number pauses
-					needEndpointQuiet = 22 // 440ms
-					needNeuralHold = 28    // 560ms
+					needQuiet = 28         // 560ms bridge across conversational lead-in commas or incomplete noun stems
+					needEndpointQuiet = 23 // 460ms
+					needNeuralHold = 30    // 600ms
 				}
 				neuralQuietFallback := isEndpoint && (relQuietFrames >= needEndpointQuiet || (stablePartialFrames >= needNeuralHold && cmd.rms < uttPeakRMS*0.35))
 				shouldCommit := lastPartial != "" && (
@@ -1149,8 +1139,9 @@ func isIncompletePartialPhrase(s string) bool {
 		return true
 	}
 	for _, suf := range []string{
-		"把", "将", "在", "到", "的", "和", "与", "打开", "点击", "点一下", "双击", "右键", "输入", "打字", "搜索", "查找", "切换到",
+		"把", "将", "在", "到", "的", "和", "与", "打开", "启动", "运行", "点击", "点一下", "双击", "右键", "输入", "打字", "搜索", "查找", "切换到",
 		"这样子来", "这样子", "我们试一下", "试一下", "试试看", "先试一下", "那我们", "我们来", "帮我", "请帮我", "麻烦帮我",
+		"计算", "记事", "浏览", "资源", "任务", "任务管理", "控制面", "系统设", "右上", "左上", "右下", "左下",
 	} {
 		if strings.HasSuffix(s, suf) {
 			return true
