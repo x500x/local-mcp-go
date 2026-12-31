@@ -304,12 +304,14 @@ func (e *Engine) stopReading() {
 
 	e.mu.Lock()
 	l := e.link
-	wasOn := e.aloud.on()
-	if wasOn {
+	if e.aloud.on() {
 		e.aloud.end(e.awake())
 	}
 	e.mu.Unlock()
-	if wasOn && e.OnSpeech != nil {
+	// Always notify OnSpeech(false) when stopReading fires: aloud.hears() transitions state from
+	// reading -> spokenOver/notReading BEFORE invoking stopReading(), so checking aloud.on() alone
+	// would miss clearing HUD speaking state after acoustic barge-in or goneQuiet timeout.
+	if e.OnSpeech != nil {
 		go e.OnSpeech(false, "")
 	}
 	if bi, ok := l.(BargeInNotifiable); ok {

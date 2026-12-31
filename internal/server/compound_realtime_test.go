@@ -170,8 +170,23 @@ func TestPureMCPSingleRoundtripAutoBundledListenAndCompoundExecution(t *testing.
 		t.Fatalf("unexpected compound batch summary: %+v", compMeta)
 	}
 	if runtime.GOOS == "windows" {
-		if _, hasUI := compMeta["uiContext"]; !hasUI {
+		uiMap, hasUI := compMeta["uiContext"].(map[string]any)
+		if !hasUI {
 			t.Fatalf("expected uiContext in compound capture_after response: %+v", compMeta)
+		}
+		if topWins, ok := uiMap["topWindows"].([]any); ok {
+			for _, wAny := range topWins {
+				wm, _ := wAny.(map[string]any)
+				cls, _ := wm["className"].(string)
+				if strings.HasPrefix(cls, "LocalMCPSkydive") || strings.HasPrefix(cls, "ShellHandwritingCanvas") {
+					t.Fatalf("expected Skydive HUD and click-through ShellHandwritingCanvas overlays excluded from topWindows, got %+v", wm)
+				}
+			}
+		}
+		if frameMap, ok := compMeta["frame"].(map[string]any); ok {
+			if cs, _ := frameMap["coordSpace"].(string); cs != "desktop_1to1" && cs != "skydive_frame" {
+				t.Fatalf("expected explicit coordSpace in CapturedFrame metadata, got %+v", frameMap)
+			}
 		}
 		if len(compRes.Content) >= 2 && compRes.Content[0].Type != "image" {
 			t.Fatalf("expected post-action image block in compound capture_after response, got %+v", compRes.Content[0])

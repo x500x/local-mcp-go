@@ -13,11 +13,14 @@ import (
 )
 
 var (
+	fastDwmapi                     = syscall.NewLazyDLL("dwmapi.dll")
+	procDwmGetWindowAttribute      = fastDwmapi.NewProc("DwmGetWindowAttribute")
 	procGetForegroundWindow        = user32.NewProc("GetForegroundWindow")
 	procGetGUIThreadInfo           = user32.NewProc("GetGUIThreadInfo")
 	procInternalGetWindowText      = user32.NewProc("InternalGetWindowText")
 	procGetClassNameW              = user32.NewProc("GetClassNameW")
 	procGetWindowRect              = user32.NewProc("GetWindowRect")
+	procGetWindowLongPtrW          = user32.NewProc("GetWindowLongPtrW")
 	procIsWindowVisible            = user32.NewProc("IsWindowVisible")
 	procIsWindowEnabled            = user32.NewProc("IsWindowEnabled")
 	procIsIconic                   = user32.NewProc("IsIconic")
@@ -30,7 +33,12 @@ var (
 	procCloseHandle                = winKernel32.NewProc("CloseHandle")
 )
 
-const processQueryLimitedInformation = 0x1000
+const (
+	processQueryLimitedInformation = 0x1000
+	dwmwaCloaked                   = 14
+	gwlExStyle                     = -20
+	wsExTransparentClickThrough    = 0x00000020
+)
 
 type fastWinRect struct {
 	Left   int32
@@ -61,7 +69,7 @@ type FastUIBounds struct {
 	ClickY int `json:"clickY"`
 }
 
-// FastUIWindow summarizes a top-level desktop window in <0.2ms without spawning PowerShell or cross-process WM_GETTEXT.
+// FastUIWindow summarizes a top-level desktop window without spawning PowerShell or cross-process WM_GETTEXT.
 type FastUIWindow struct {
 	HWND      int64        `json:"hwnd"`
 	PID       uint32       `json:"pid"`
@@ -81,7 +89,7 @@ type FastUIControl struct {
 	Bounds    FastUIBounds `json:"bounds"`
 }
 
-// FastUIContext provides a sub-2ms zero-PowerShell snapshot of the active Windows desktop state
+// FastUIContext provides a sub-5ms zero-PowerShell snapshot of the active Windows desktop state
 // (cursor, text caret, foreground window, focused/hovered controls, interactive controls, and Z-order windows)
 // pre-bundled alongside Skydive voice/screenshot responses to eliminate separate ui_tree round-trips.
 type FastUIContext struct {
@@ -118,6 +126,24 @@ func fastClassName(hwnd uintptr) string {
 		return ""
 	}
 	return strings.TrimSpace(string(utf16.Decode(buf[:n])))
+}
+
+func isWindowCloakedOrClickThrough(hwnd uintptr) bool {
+	if procGetWindowLongPtrW.Find() == nil {
+		// GWL_EXSTYLE = -20 => ^uintptr(19)
+		exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, ^uintptr(19))
+		if (exStyle & wsExTransparentClickThrough) != 0 {
+			return true
+		}
+	}
+	if procDwmGetWindowAttribute.Find() == nil {
+		var cloaked uint32
+		hr, _, _ := procDwmGetWindowAttribute.Call(hwnd, dwmwaCloaked, uintptr(unsafe.Pointer(&cloaked)), 4)
+		if hr == 0 && cloaked != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func fastBoundsOf(r fastWinRect) (FastUIBounds, bool) {
@@ -191,7 +217,23 @@ func inferWin32ControlRole(cls string) string {
 }
 
 func isIgnoredOverlayClass(cls string) bool {
-	return cls == "LocalMCPSkydiveHUDWindow" || cls == "LocalMCPSkydiveOverlay" || cls == "IME" || cls == "MSCTFIME UI"
+	if cls == "IME" || cls == "MSCTFIME UI" || cls == "DummyDWMListenerWindow" {
+		return true
+	}
+	return strings.HasPrefix(cls, "LocalMCPSkydive") ||
+		strings.HasPrefix(cls, "Skydive") ||
+		strings.HasPrefix(cls, "ShellHandwritingCanvas")
+}
+
+func isBoilerplateCompositionHost(cls, txt string) bool {
+	switch cls {
+	case "Windows.UI.Composition.DesktopWindowContentBridge",
+		"Microsoft.UI.Content.DesktopChildSiteBridge":
+		return txt == "" || txt == "DesktopWindowXamlSource"
+	case "GlassWindow", "FilterControlGlassWindow":
+		return txt == "" || txt == "Glass Window" || txt == "Filter Control Glass Window"
+	}
+	return false
 }
 
 func inspectSingleControl(hwnd uintptr) *FastUIControl {
@@ -206,11 +248,14 @@ func inspectSingleControl(hwnd uintptr) *FastUIControl {
 	if cls == "" || isIgnoredOverlayClass(cls) {
 		return nil
 	}
-	en, _, _ := procIsWindowEnabled.Call(hwnd)
 	txt := fastWindowTextSafe(hwnd)
+	if isBoilerplateCompositionHost(cls, txt) {
+		txt = ""
+	}
 	if len(txt) > 120 {
 		txt = string([]rune(txt)[:80])
 	}
+	en, _, _ := procIsWindowEnabled.Call(hwnd)
 	return &FastUIControl{
 		HWND:      int64(hwnd),
 		Role:      inferWin32ControlRole(cls),
@@ -222,12 +267,12 @@ func inspectSingleControl(hwnd uintptr) *FastUIControl {
 }
 
 var (
-	fastEnumMu       sync.Mutex
-	fastChildAcc     []FastUIControl
-	fastTopWinAcc    []FastUIWindow
-	fastChildCBOnce  = sync.OnceValue(func() uintptr {
+	fastEnumMu      sync.Mutex
+	fastChildAcc    []FastUIControl
+	fastTopWinAcc   []FastUIWindow
+	fastChildCBOnce = sync.OnceValue(func() uintptr {
 		return syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-			if len(fastChildAcc) >= 40 {
+			if len(fastChildAcc) >= 32 {
 				return 0
 			}
 			vis, _, _ := procIsWindowVisible.Call(hwnd)
@@ -242,8 +287,11 @@ var (
 			if cls == "" || isIgnoredOverlayClass(cls) {
 				return 1
 			}
-			role := inferWin32ControlRole(cls)
 			txt := fastWindowTextSafe(hwnd)
+			if isBoilerplateCompositionHost(cls, txt) {
+				return 1
+			}
+			role := inferWin32ControlRole(cls)
 			if txt == "" && role == "" {
 				return 1
 			}
@@ -279,6 +327,9 @@ var (
 			if cls == "" || isIgnoredOverlayClass(cls) || cls == "Progman" || cls == "WorkerW" {
 				return 1
 			}
+			if isWindowCloakedOrClickThrough(hwnd) {
+				return 1
+			}
 			title := fastWindowTextSafe(hwnd)
 			if title == "" && cls != "Shell_TrayWnd" {
 				return 1
@@ -311,7 +362,6 @@ func captureFastDesktopUIContext() *FastUIContext {
 	var pt winPoint
 	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r != 0 {
 		out.Cursor = [2]int{int(pt.X), int(pt.Y)}
-		// Pack POINT (8 bytes) by value on 64-bit Windows ABI
 		packedPt := uintptr(uint32(pt.X)) | (uintptr(uint32(pt.Y)) << 32)
 		if hov, _, _ := procWindowFromPoint.Call(packedPt); hov != 0 {
 			out.HoveredControl = inspectSingleControl(hov)
@@ -319,7 +369,7 @@ func captureFastDesktopUIContext() *FastUIContext {
 	}
 
 	fg, _, _ := procGetForegroundWindow.Call()
-	if fg != 0 {
+	if fg != 0 && !isIgnoredOverlayClass(fastClassName(fg)) {
 		var pid uint32
 		tid, _, _ := procGetWindowThreadProcessId.Call(fg, uintptr(unsafe.Pointer(&pid)))
 		b, _ := fastWindowRect(fg)

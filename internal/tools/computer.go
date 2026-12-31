@@ -48,7 +48,7 @@ var computerInspectActionMap = map[string]string{
 
 var computerCoreFields = []string{
 	"pid", "window_id", "app", "target", "background",
-	"x", "y", "x2", "y2", "dx", "dy", "w", "h", "radius", "button",
+	"x", "y", "x2", "y2", "dx", "dy", "w", "h", "radius", "button", "coord_space",
 	"text", "keys", "key", "holdMs",
 	"restoreClipboard", "tool", "wait_ms",
 	"includeImage", "includeAudio", "includeBase64", "includeUiTree", "include_ui_context", "maxWidth", "savePath",
@@ -319,8 +319,9 @@ func runDirectVoiceListenToolCall(
 		stripPtr = &v
 	}
 	disp := uint32(max(0, intArg(args, "display", 0)))
+	nativeScale := intArg(args, "maxWidth", 0) == 0
 	if captureStill {
-		go mgr.PrewarmScreen(disp, stripPtr)
+		go mgr.PrewarmScreen(disp, stripPtr, nativeScale)
 	}
 
 	waitMs := intArg(args, "wait_ms", 12000)
@@ -418,11 +419,12 @@ func runDirectVoiceListenToolCall(
 		wantWaitStill := boolArg(args, "wait_still", false)
 		fctx, fcancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 		frame, ferr := mgr.CaptureStillFrame(fctx, skydive.CaptureFrameOptions{
-			DisplayID:    disp,
-			IncludeStrip: stripPtr,
-			WaitStill:    wantWaitStill,
-			Quiet:        60 * time.Millisecond,
-			Timeout:      450 * time.Millisecond,
+			DisplayID:          disp,
+			IncludeStrip:       stripPtr,
+			NativeDesktopScale: nativeScale,
+			WaitStill:          wantWaitStill,
+			Quiet:              60 * time.Millisecond,
+			Timeout:            450 * time.Millisecond,
 		})
 		fcancel()
 		if ferr == nil && frame.ImageBase64 != "" {
@@ -652,6 +654,27 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			}
 		}
 
+		resolveDesktopXY := func() (int, int) {
+			rx := intArg(merged, "x", 0)
+			ry := intArg(merged, "y", 0)
+			cs := strings.ToLower(strings.TrimSpace(strArg(merged, "coord_space")))
+			if (cs == "frame" || cs == "image" || cs == "normalized_1000" || cs == "norm1000" || cs == "normalized") && getSkydive != nil {
+				if mgr := getSkydive(); mgr != nil {
+					var sp *bool
+					if _, hasS := merged["include_strip"]; hasS {
+						v := boolArg(merged, "include_strip", false)
+						sp = &v
+					}
+					d := uint32(max(0, intArg(merged, "display", 0)))
+					mx, my, ok := mgr.MapPointToDesktop(d, sp, cs != "frame" && cs != "image", cs, float64(rx), float64(ry))
+					if ok {
+						return mx, my
+					}
+				}
+			}
+			return rx, ry
+		}
+
 		switch action {
 		case "fast_ui":
 			uiCtx := captureFastDesktopUIContext()
@@ -696,11 +719,12 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(max(timeoutMs, 500)+2000)*time.Millisecond)
 			defer cancel()
 			frame, err := mgr.CaptureStillFrame(ctx, skydive.CaptureFrameOptions{
-				DisplayID:    disp,
-				IncludeStrip: stripPtr,
-				WaitStill:    true,
-				Quiet:        time.Duration(max(quietMs, 20)) * time.Millisecond,
-				Timeout:      time.Duration(max(timeoutMs, 100)) * time.Millisecond,
+				DisplayID:          disp,
+				IncludeStrip:       stripPtr,
+				NativeDesktopScale: intArg(merged, "maxWidth", 0) == 0,
+				WaitStill:          true,
+				Quiet:              time.Duration(max(quietMs, 20)) * time.Millisecond,
+				Timeout:            time.Duration(max(timeoutMs, 100)) * time.Millisecond,
 			})
 			if err != nil {
 				return core.ErrorResult(err)
@@ -737,11 +761,12 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					ctx, cancel := context.WithTimeout(context.Background(), time.Duration(max(timeoutMs, 500)+2000)*time.Millisecond)
 					defer cancel()
 					frame, cerr := mgr.CaptureStillFrame(ctx, skydive.CaptureFrameOptions{
-						DisplayID:    disp,
-						IncludeStrip: stripPtr,
-						WaitStill:    waitStill,
-						Quiet:        time.Duration(max(quietMs, 20)) * time.Millisecond,
-						Timeout:      time.Duration(max(timeoutMs, 100)) * time.Millisecond,
+						DisplayID:          disp,
+						IncludeStrip:       stripPtr,
+						NativeDesktopScale: intArg(merged, "maxWidth", 0) == 0,
+						WaitStill:          waitStill,
+						Quiet:              time.Duration(max(quietMs, 20)) * time.Millisecond,
+						Timeout:            time.Duration(max(timeoutMs, 100)) * time.Millisecond,
 					})
 					if cerr != nil {
 						return core.ErrorResult(cerr)
@@ -997,19 +1022,21 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			return callLegacy("open_target", withPin(payload))
 
 		case "move":
+			mx, my := resolveDesktopXY()
 			if _, ok := byName["move_mouse"]; ok {
 				return callLegacy("move_mouse", withPin(map[string]any{
-					"x": intArg(merged, "x", 0),
-					"y": intArg(merged, "y", 0),
+					"x": mx,
+					"y": my,
 				}))
 			}
 			return callLegacy("desktop_act", withPin(map[string]any{
 				"action": "move",
-				"x":      intArg(merged, "x", 0),
-				"y":      intArg(merged, "y", 0),
+				"x":      mx,
+				"y":      my,
 			}))
 
 		case "click", "right_click", "double_click", "middle_click":
+			mx, my := resolveDesktopXY()
 			if _, ok := byName["mouse_click"]; ok {
 				btn := "left"
 				clicks := 1
@@ -1026,10 +1053,10 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					"clicks": clicks,
 				}
 				if _, hasX := merged["x"]; hasX {
-					payload["x"] = intArg(merged, "x", 0)
+					payload["x"] = mx
 				}
 				if _, hasY := merged["y"]; hasY {
-					payload["y"] = intArg(merged, "y", 0)
+					payload["y"] = my
 				}
 				return callLegacy("mouse_click", withPin(payload))
 			}
@@ -1140,11 +1167,11 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				return core.ErrorResult(err)
 			}
 			return core.JSONResult(map[string]any{
-				"ok":    true,
+				"ok":     true,
 				"action": "mute",
-				"muted": snap.Muted,
-				"voice": snap.Voice,
-				"state": snap.State,
+				"muted":  snap.Muted,
+				"voice":  snap.Voice,
+				"state":  snap.State,
 			})
 
 		case "speak":
@@ -1243,31 +1270,32 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 						"ink", "clear_ink", "exec", "delegate", "wait", "batch",
 					},
 				},
-				"pid":              map[string]any{"type": "integer", "minimum": 1},
-				"window_id":        map[string]any{"type": "integer", "minimum": 1},
-				"app":              map[string]any{"type": "string", "minLength": 1},
-				"target":           map[string]any{"type": "string", "minLength": 1},
-				"background":       map[string]any{"type": "boolean"},
-				"x":                map[string]any{"type": "integer"},
-				"y":                map[string]any{"type": "integer"},
-				"x2":               map[string]any{"type": "integer"},
-				"y2":               map[string]any{"type": "integer"},
-				"dx":               map[string]any{"type": "integer"},
-				"dy":               map[string]any{"type": "integer"},
-				"w":                map[string]any{"type": "integer"},
-				"h":                map[string]any{"type": "integer"},
-				"radius":           map[string]any{"type": "integer"},
-				"button":           map[string]any{"type": "string"},
-				"text":             map[string]any{"type": "string"},
-				"keys":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"key":              map[string]any{"type": "string"},
-				"holdMs":           map[string]any{"type": "integer"},
-				"restoreClipboard": map[string]any{"type": "boolean"},
-				"tool":             map[string]any{"type": "string"},
-				"wait_ms":          map[string]any{"type": "integer"},
-				"includeImage":     map[string]any{"type": "boolean", "description": "Include native MCP image block in screenshot response (default true)."},
-				"includeAudio":     map[string]any{"type": "boolean", "description": "Include native MCP audio/wav block in action=listen response (default true)."},
-				"includeBase64":    map[string]any{"type": "boolean", "description": "Also include raw media dataBase64 in JSON metadata for text-only MCP channels (default false)."},
+				"pid":                map[string]any{"type": "integer", "minimum": 1},
+				"window_id":          map[string]any{"type": "integer", "minimum": 1},
+				"app":                map[string]any{"type": "string", "minLength": 1},
+				"target":             map[string]any{"type": "string", "minLength": 1},
+				"background":         map[string]any{"type": "boolean"},
+				"x":                  map[string]any{"type": "integer"},
+				"y":                  map[string]any{"type": "integer"},
+				"x2":                 map[string]any{"type": "integer"},
+				"y2":                 map[string]any{"type": "integer"},
+				"dx":                 map[string]any{"type": "integer"},
+				"dy":                 map[string]any{"type": "integer"},
+				"w":                  map[string]any{"type": "integer"},
+				"h":                  map[string]any{"type": "integer"},
+				"radius":             map[string]any{"type": "integer"},
+				"button":             map[string]any{"type": "string"},
+				"coord_space":        map[string]any{"type": "string", "enum": []string{"desktop", "frame", "normalized_1000"}, "description": "Coordinate space for x/y mouse actions: 'desktop' (default, 1:1 with native single-display screenshot & uiContext), 'frame' (scaled multi-display/4K Skydive frame pixels), or 'normalized_1000' (0..1000 grid)."},
+				"text":               map[string]any{"type": "string"},
+				"keys":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"key":                map[string]any{"type": "string"},
+				"holdMs":             map[string]any{"type": "integer"},
+				"restoreClipboard":   map[string]any{"type": "boolean"},
+				"tool":               map[string]any{"type": "string"},
+				"wait_ms":            map[string]any{"type": "integer"},
+				"includeImage":       map[string]any{"type": "boolean", "description": "Include native MCP image block in screenshot response (default true)."},
+				"includeAudio":       map[string]any{"type": "boolean", "description": "Include native MCP audio/wav block in action=listen response (default true)."},
+				"includeBase64":      map[string]any{"type": "boolean", "description": "Also include raw media dataBase64 in JSON metadata for text-only MCP channels (default false)."},
 				"includeUiTree":      map[string]any{"type": "boolean", "description": "On Android, include visible interactive UI elements with bounding boxes and tap coordinates (default true)."},
 				"include_ui_context": map[string]any{"type": "boolean", "description": "Bundle <2ms pure-Go Win32 foreground window, caret, and interactive control coordinates snapshot (auto-enabled on listen when ALLOW_GUI=1 and on capture_after)."},
 				"maxWidth":           map[string]any{"type": "integer", "minimum": 320, "maximum": 4096, "description": "Optional max width in pixels to downscale the returned screenshot."},
@@ -1281,32 +1309,32 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"speak_text":         map[string]any{"type": "string", "description": "Compound single-roundtrip spoken reply: updates the Floating HUD immediately and speaks non-blockingly via pipelined clause TTS while executing click/type/key/steps[] in the same call."},
 				"capture_after":      map[string]any{"type": "boolean", "description": "Compound single-roundtrip post-action vision: capture settled desktop frame (and <2ms Win32 UI snapshot) immediately after executing action or batch steps[]."},
 				"listen_next_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": maxComputerDelegateWaitMs, "description": "Compound single-roundtrip follow-up listening: wait up to listen_next_ms after the action for the user's next spoken reply and return [audio/wav, image/jpeg, metadata] in the same call."},
-				"hud_text":         map[string]any{"type": "string", "description": "Optional model reply or live progress note to display in the desktop Skydive floating HUD window (usable on action=hud or piggybacked onto any computer action)."},
-				"hud_visible":      map[string]any{"type": "boolean", "description": "Show or hide the desktop Skydive floating HUD window on action=hud."},
-				"hud_status":       map[string]any{"type": "string", "description": "Optional short status subtitle for the desktop Skydive floating HUD header on action=hud."},
-				"display":          map[string]any{"type": "integer", "minimum": 0, "description": "Target display ID (0 = auto multi-display with right-edge thumbnail strip)."},
-				"include_strip":    map[string]any{"type": "boolean", "description": "Include Skydive's 128px right-edge multi-display thumbnail strip in screenshot/wait_still."},
-				"wait_still":       map[string]any{"type": "boolean", "description": "Wait for desktop frame stillness (ignoring cursor blink & spinners) before returning screenshot."},
-				"still_quiet_ms":   map[string]any{"type": "integer", "minimum": 20, "maximum": 5000},
-				"still_timeout_ms": map[string]any{"type": "integer", "minimum": 100, "maximum": maxComputerStillTimeoutMs},
-				"capture":          map[string]any{"type": "boolean", "description": "Return settled screenshot image when action=wait_still."},
-				"capture_still":    map[string]any{"type": "boolean", "description": "Capture settled Skydive frame immediately after drag/scroll/exec."},
-				"shape":            map[string]any{"type": "string", "enum": []string{"circle", "rect", "line", "polyline", "label", "platter"}, "description": "Annotation shape for action=ink."},
-				"points":           map[string]any{"type": "array", "description": "Array of [x,y] points for action=ink (polyline)."},
-				"color":            map[string]any{"type": "string", "description": "Ink stroke color (e.g. red, #22c55e) for action=ink."},
-				"fill":             map[string]any{"type": "string"},
-				"line_width":       map[string]any{"type": "integer", "minimum": 1, "maximum": 32},
-				"speed":            map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
-				"yield_on_human":   map[string]any{"type": "boolean", "description": "Yield immediately if physical human mouse/keyboard activity is detected (default true)."},
-				"commands":         map[string]any{"type": "array", "minItems": 1, "maxItems": 32, "items": map[string]any{"type": "object"}},
-				"prompt":           map[string]any{"type": "string", "description": "Task prompt for optional local VLM sub-loop (action=delegate)."},
-				"model":            map[string]any{"type": "string"},
-				"mode":             map[string]any{"type": "string", "enum": []string{"auto", "direct", "live", "webrtc"}},
-				"folder":           map[string]any{"type": "string"},
-				"instructions":     map[string]any{"type": "string"},
-				"new_session":      map[string]any{"type": "boolean"},
-				"wait_turn_done":   map[string]any{"type": "boolean"},
-				"arguments":        map[string]any{"type": "object"},
+				"hud_text":           map[string]any{"type": "string", "description": "Optional model reply or live progress note to display in the desktop Skydive floating HUD window (usable on action=hud or piggybacked onto any computer action)."},
+				"hud_visible":        map[string]any{"type": "boolean", "description": "Show or hide the desktop Skydive floating HUD window on action=hud."},
+				"hud_status":         map[string]any{"type": "string", "description": "Optional short status subtitle for the desktop Skydive floating HUD header on action=hud."},
+				"display":            map[string]any{"type": "integer", "minimum": 0, "description": "Target display ID (0 = auto multi-display with right-edge thumbnail strip)."},
+				"include_strip":      map[string]any{"type": "boolean", "description": "Include Skydive's 128px right-edge multi-display thumbnail strip in screenshot/wait_still."},
+				"wait_still":         map[string]any{"type": "boolean", "description": "Wait for desktop frame stillness (ignoring cursor blink & spinners) before returning screenshot."},
+				"still_quiet_ms":     map[string]any{"type": "integer", "minimum": 20, "maximum": 5000},
+				"still_timeout_ms":   map[string]any{"type": "integer", "minimum": 100, "maximum": maxComputerStillTimeoutMs},
+				"capture":            map[string]any{"type": "boolean", "description": "Return settled screenshot image when action=wait_still."},
+				"capture_still":      map[string]any{"type": "boolean", "description": "Capture settled Skydive frame immediately after drag/scroll/exec."},
+				"shape":              map[string]any{"type": "string", "enum": []string{"circle", "rect", "line", "polyline", "label", "platter"}, "description": "Annotation shape for action=ink."},
+				"points":             map[string]any{"type": "array", "description": "Array of [x,y] points for action=ink (polyline)."},
+				"color":              map[string]any{"type": "string", "description": "Ink stroke color (e.g. red, #22c55e) for action=ink."},
+				"fill":               map[string]any{"type": "string"},
+				"line_width":         map[string]any{"type": "integer", "minimum": 1, "maximum": 32},
+				"speed":              map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
+				"yield_on_human":     map[string]any{"type": "boolean", "description": "Yield immediately if physical human mouse/keyboard activity is detected (default true)."},
+				"commands":           map[string]any{"type": "array", "minItems": 1, "maxItems": 32, "items": map[string]any{"type": "object"}},
+				"prompt":             map[string]any{"type": "string", "description": "Task prompt for optional local VLM sub-loop (action=delegate)."},
+				"model":              map[string]any{"type": "string"},
+				"mode":               map[string]any{"type": "string", "enum": []string{"auto", "direct", "live", "webrtc"}},
+				"folder":             map[string]any{"type": "string"},
+				"instructions":       map[string]any{"type": "string"},
+				"new_session":        map[string]any{"type": "boolean"},
+				"wait_turn_done":     map[string]any{"type": "boolean"},
+				"arguments":          map[string]any{"type": "object"},
 				"steps": map[string]any{
 					"type":     "array",
 					"minItems": 1,
@@ -1376,9 +1404,10 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				stripPtr = &v
 			}
 			topDisp := uint32(max(0, intArg(topMerged, "display", 0)))
+			topNativeScale := intArg(topMerged, "maxWidth", 0) == 0
 			if boolArg(topMerged, "capture_after", false) && cfg.State().AllowScreenshot && getSkydive != nil {
 				if mgr := getSkydive(); mgr != nil {
-					go mgr.PrewarmScreen(topDisp, stripPtr)
+					go mgr.PrewarmScreen(topDisp, stripPtr, topNativeScale)
 				}
 			}
 
@@ -1542,11 +1571,12 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				timeoutMs := max(100, intArg(topMerged, "still_timeout_ms", 480))
 				fctx, fcancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs+2000)*time.Millisecond)
 				frame, ferr := mgr.CaptureStillFrame(fctx, skydive.CaptureFrameOptions{
-					DisplayID:    topDisp,
-					IncludeStrip: stripPtr,
-					WaitStill:    waitForStill,
-					Quiet:        time.Duration(quietMs) * time.Millisecond,
-					Timeout:      time.Duration(timeoutMs) * time.Millisecond,
+					DisplayID:          topDisp,
+					IncludeStrip:       stripPtr,
+					NativeDesktopScale: topNativeScale,
+					WaitStill:          waitForStill,
+					Quiet:              time.Duration(quietMs) * time.Millisecond,
+					Timeout:            time.Duration(timeoutMs) * time.Millisecond,
 				})
 				fcancel()
 				if ferr == nil && frame.ImageBase64 != "" {

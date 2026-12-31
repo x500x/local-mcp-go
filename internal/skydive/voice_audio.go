@@ -41,6 +41,16 @@ func (e *Engine) IsReadingTTS() bool {
 	return e.aloud.deaf()
 }
 
+// IsSpeakingAloud reports whether Skydive is actively playing TTS/streamed speech right now (excluding post-speech echo tail).
+func (e *Engine) IsSpeakingAloud() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.aloud.on()
+}
+
 // pcm16RMS computes the normalized root mean square [0, 1] of little-endian 16-bit signed PCM samples.
 func pcm16RMS(pcm []byte) float64 {
 	n := len(pcm) / 2
@@ -440,4 +450,3 @@ func splitSpeechClauses(text string) []string {
 	flush()
 	return clauses
 }
-

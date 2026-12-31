@@ -45,7 +45,10 @@ func (m *Manager) computeHUDStateLocked(cfg Settings) HUDState {
 	voiceActive := (subloopLive && m.voice) || (!subloopLive && m.directVoice)
 	muted := (subloopLive && m.muted) || (!subloopLive && m.directMuted)
 	recording := voiceActive && !muted
-	speaking := m.hudSpeaking
+	speaking := m.hudSpeaking && (m.eng == nil || m.eng.IsSpeakingAloud())
+	if m.hudSpeaking && !speaking {
+		m.hudSpeaking = false
+	}
 	working := subloopLive && (m.state == Connecting || m.state == Working || m.state == Reviewing)
 
 	autoActive := voiceActive || speaking || subloopLive

@@ -577,3 +577,50 @@ func TestSplitSpeechClausesAndUpsamplerPrecision(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectSpeakAcousticBargeInClearsOnSpeechCallback(t *testing.T) {
+	nowDur := time.Duration(0)
+	b := &box{grants: [3]Grant{Granted, Granted, Granted}}
+	var speakingState atomic.Bool
+
+	eng := &Engine{
+		Host: b,
+		Tell: func(Note) {},
+		up:   func() time.Duration { return nowDur },
+		OnSpeech: func(speaking bool, _ string) {
+			speakingState.Store(speaking)
+		},
+	}
+	eng.mu.Lock()
+	eng.mic = true
+	eng.mu.Unlock()
+
+	if err := eng.DirectSpeak("实机联调抢话测试"); err != nil {
+		t.Fatalf("DirectSpeak failed: %v", err)
+	}
+	if !speakingState.Load() || !eng.IsSpeakingAloud() {
+		t.Fatalf("expected speakingState=true and IsSpeakingAloud=true right after DirectSpeak")
+	}
+
+	// Simulate 600ms of learned playback RMS followed by 280ms of loud near-field human speech barge-in.
+	for i := 0; i < 15; i++ {
+		nowDur += 40 * time.Millisecond
+		eng.Played(0.04)
+		eng.Loud(0.008)
+	}
+	for i := 0; i < 8; i++ {
+		nowDur += 40 * time.Millisecond
+		eng.Played(0.04)
+		eng.Loud(0.28)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if !speakingState.Load() && !eng.IsSpeakingAloud() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected acoustic barge-in stopReading() to clear speakingState (%v) and IsSpeakingAloud (%v)",
+		speakingState.Load(), eng.IsSpeakingAloud())
+}

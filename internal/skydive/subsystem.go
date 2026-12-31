@@ -46,17 +46,17 @@ type GrantsView struct {
 
 // DisplaysTopology reports full multi-display geometry, right-edge strip layout, permissions, and safety guards.
 type DisplaysTopology struct {
-	Platform        string        `json:"platform"`
-	Available       bool          `json:"available"`
-	ActiveDisplay   uint32        `json:"activeDisplay"`
-	Displays        []DisplayView `json:"displays"`
-	StripThumbs     []ThumbView   `json:"stripThumbs,omitempty"`
-	DisplaysSummary string        `json:"displaysSummary,omitempty"`
-	Grants          GrantsView        `json:"grants"`
-	MicHealth       MicHardwareHealth `json:"micHealth"`
-	ShowsDrawings   bool              `json:"showsDrawings"`
-	TapActive       bool          `json:"tapActive"`
-	HumanYielding   bool          `json:"humanYielding"`
+	Platform           string            `json:"platform"`
+	Available          bool              `json:"available"`
+	ActiveDisplay      uint32            `json:"activeDisplay"`
+	Displays           []DisplayView     `json:"displays"`
+	StripThumbs        []ThumbView       `json:"stripThumbs,omitempty"`
+	DisplaysSummary    string            `json:"displaysSummary,omitempty"`
+	Grants             GrantsView        `json:"grants"`
+	MicHealth          MicHardwareHealth `json:"micHealth"`
+	ShowsDrawings      bool              `json:"showsDrawings"`
+	TapActive          bool              `json:"tapActive"`
+	HumanYielding      bool              `json:"humanYielding"`
 	CircuitBreaker     bool              `json:"circuitBreaker"`
 	CircuitReason      string            `json:"circuitReason,omitempty"`
 	McpDirectReady     bool              `json:"mcpDirectReady"`
@@ -72,20 +72,25 @@ type DisplaysTopology struct {
 
 // CaptureFrameOptions configures zero-VLM Skydive frame capture with stillness detection and multi-display strip.
 type CaptureFrameOptions struct {
-	DisplayID    uint32
-	IncludeStrip *bool
-	WaitStill    bool
-	Quiet        time.Duration
-	Timeout      time.Duration
+	DisplayID          uint32
+	IncludeStrip       *bool
+	NativeDesktopScale bool
+	WaitStill          bool
+	Quiet              time.Duration
+	Timeout            time.Duration
 }
 
 // CapturedFrame holds a settled Skydive frame and its exact coordinate/strip mapping for upstream MCP models.
 type CapturedFrame struct {
 	Display         uint32      `json:"display"`
+	DesktopRect     Rect        `json:"desktopRect"`
 	FrameWidth      int         `json:"frameWidth"`
 	FrameHeight     int         `json:"frameHeight"`
 	ContentWidth    int         `json:"contentWidth"`
 	StripWidth      int         `json:"stripWidth"`
+	ScaleToDesktopX float64     `json:"scaleToDesktopX"`
+	ScaleToDesktopY float64     `json:"scaleToDesktopY"`
+	CoordSpace      string      `json:"coordSpace"`
 	StripThumbs     []ThumbView `json:"stripThumbs,omitempty"`
 	DisplaysSummary string      `json:"displaysSummary,omitempty"`
 	WaitedStillMs   int64       `json:"waitedStillMs"`
@@ -118,6 +123,52 @@ func shotWithStripOption(ds []Display, want uint32, includeStrip *bool) (shot, b
 		}
 	}
 	return sh, true
+}
+
+func applyNativeDesktopScaleOption(sh shot, nativeScale bool) shot {
+	if nativeScale && sh.frame.Side == 0 && sh.Rect.W > 0 && sh.Rect.W <= 2560 && sh.Rect.H > 0 && sh.Rect.H <= 1600 {
+		sh.frame = Frame{
+			W: int(sh.Rect.W + 0.5),
+			H: int(sh.Rect.H + 0.5),
+		}
+	}
+	return sh
+}
+
+// MapPointToDesktop converts a point (x, y) from Skydive frame coordinates ("frame") or 0..1000 normalized
+// coordinates ("normalized_1000") onto global OS desktop pixel coordinates for direct SetCursorPos / click actions.
+func (m *Manager) MapPointToDesktop(displayID uint32, includeStrip *bool, nativeScale bool, coordSpace string, x, y float64) (int, int, bool) {
+	if m == nil {
+		return int(x), int(y), false
+	}
+	m.mu.Lock()
+	_ = m.ensureEngineLocked()
+	host := m.host
+	m.mu.Unlock()
+	if host == nil {
+		return int(x), int(y), false
+	}
+	ds := host.Displays()
+	sh, ok := shotWithStripOption(ds, displayID, includeStrip)
+	if !ok {
+		return int(x), int(y), false
+	}
+	sh = applyNativeDesktopScaleOption(sh, nativeScale)
+	cw := max(1, sh.frame.wide())
+	ch := max(1, sh.frame.H)
+
+	switch strings.ToLower(strings.TrimSpace(coordSpace)) {
+	case "normalized_1000", "norm1000", "normalized":
+		dx := sh.Rect.X + (x/1000.0)*sh.Rect.W
+		dy := sh.Rect.Y + (y/1000.0)*sh.Rect.H
+		return int(dx + 0.5), int(dy + 0.5), true
+	case "frame", "image":
+		dx := sh.Rect.X + (x/float64(cw))*sh.Rect.W
+		dy := sh.Rect.Y + (y/float64(ch))*sh.Rect.H
+		return int(dx + 0.5), int(dy + 0.5), true
+	default:
+		return int(x), int(y), false
+	}
 }
 
 func thumbsToViews(ts []Thumb) []ThumbView {
@@ -391,17 +442,17 @@ func (m *Manager) SubsystemTopology(ctx context.Context) DisplaysTopology {
 		}
 	}
 	return DisplaysTopology{
-		Platform:        snap.Platform,
-		Available:       snap.Available,
-		ActiveDisplay:   activeID,
-		Displays:        views,
-		StripThumbs:     thumbs,
-		DisplaysSummary: summary,
-		Grants:          grants,
-		MicHealth:       snap.MicHealth,
-		ShowsDrawings:   snap.ShowsDrawings,
-		TapActive:       snap.TapActive,
-		HumanYielding:   snap.HumanYielding,
+		Platform:           snap.Platform,
+		Available:          snap.Available,
+		ActiveDisplay:      activeID,
+		Displays:           views,
+		StripThumbs:        thumbs,
+		DisplaysSummary:    summary,
+		Grants:             grants,
+		MicHealth:          snap.MicHealth,
+		ShowsDrawings:      snap.ShowsDrawings,
+		TapActive:          snap.TapActive,
+		HumanYielding:      snap.HumanYielding,
 		CircuitBreaker:     snap.CircuitBreaker,
 		CircuitReason:      snap.CircuitReason,
 		McpDirectReady:     snap.McpDirectReady,
@@ -440,6 +491,9 @@ func (m *Manager) CaptureStillFrame(ctx context.Context, opts CaptureFrameOption
 	if !ok {
 		return CapturedFrame{}, errors.New("no display detected")
 	}
+	if !sessionLive {
+		sh = applyNativeDesktopScaleOption(sh, opts.NativeDesktopScale)
+	}
 	thumbs := sh.thumbs(sh.frame)
 	if !sessionLive {
 		if err := m.ensureWarmScreenDirectLocked(host, sh, thumbs); err != nil {
@@ -475,12 +529,26 @@ func (m *Manager) CaptureStillFrame(ctx context.Context, opts CaptureFrameOption
 	if len(sh.all) > 1 {
 		summary = strings.TrimSpace(sh.list())
 	}
+	cw := max(1, sh.frame.wide())
+	ch := max(1, sh.frame.H)
+	scaleX := sh.Rect.W / float64(cw)
+	scaleY := sh.Rect.H / float64(ch)
+	coordSpace := "skydive_frame"
+	if sh.frame.Side == 0 && sh.Rect.X == 0 && sh.Rect.Y == 0 && int(sh.Rect.W+0.5) == cw && int(sh.Rect.H+0.5) == ch {
+		coordSpace = "desktop_1to1"
+		scaleX = 1.0
+		scaleY = 1.0
+	}
 	return CapturedFrame{
 		Display:         sh.ID,
+		DesktopRect:     sh.Rect,
 		FrameWidth:      sh.frame.W,
 		FrameHeight:     sh.frame.H,
-		ContentWidth:    sh.frame.wide(),
+		ContentWidth:    cw,
 		StripWidth:      sh.frame.Side,
+		ScaleToDesktopX: float64(int(scaleX*10000+0.5)) / 10000,
+		ScaleToDesktopY: float64(int(scaleY*10000+0.5)) / 10000,
+		CoordSpace:      coordSpace,
 		StripThumbs:     thumbsToViews(thumbs),
 		DisplaysSummary: summary,
 		WaitedStillMs:   time.Since(started).Milliseconds(),
@@ -491,7 +559,7 @@ func (m *Manager) CaptureStillFrame(ctx context.Context, opts CaptureFrameOption
 
 // PrewarmScreen starts or refreshes the idle-expiring 25 FPS warm desktop capture tap in the background
 // so an upcoming listen/compound frame capture completes in ~15ms with zero cold-start wait.
-func (m *Manager) PrewarmScreen(displayID uint32, includeStrip *bool) {
+func (m *Manager) PrewarmScreen(displayID uint32, includeStrip *bool, nativeDesktopScale bool) {
 	if m == nil {
 		return
 	}
@@ -511,6 +579,7 @@ func (m *Manager) PrewarmScreen(displayID uint32, includeStrip *bool) {
 	if !ok {
 		return
 	}
+	sh = applyNativeDesktopScaleOption(sh, nativeDesktopScale)
 	_ = m.ensureWarmScreenDirectLocked(host, sh, sh.thumbs(sh.frame))
 }
 
