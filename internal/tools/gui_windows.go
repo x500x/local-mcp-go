@@ -20,6 +20,8 @@ var (
 	procSetCursorPos     = user32.NewProc("SetCursorPos")
 	procMouseEvent       = user32.NewProc("mouse_event")
 	procKeybdEvent       = user32.NewProc("keybd_event")
+	procSendInput        = user32.NewProc("SendInput")
+	procMapVirtualKeyW   = user32.NewProc("MapVirtualKeyW")
 	procOpenClipboard    = user32.NewProc("OpenClipboard")
 	procCloseClipboard   = user32.NewProc("CloseClipboard")
 	procEmptyClipboard   = user32.NewProc("EmptyClipboard")
@@ -40,7 +42,10 @@ const (
 	mouseEventRightUp    = 0x0010
 	mouseEventMiddleDown = 0x0020
 	mouseEventMiddleUp   = 0x0040
+	keyEventExtendedKey  = 0x0001
 	keyEventKeyUp        = 0x0002
+	winInputKeyboard     = 1
+	winSkydiveExtraMagic = uintptr(0x534B5944) // "SKYD" — prevents Skydive LL hook from mistaking tool chords for human takeover
 	cfUnicodeText        = 13
 	gmemMoveable         = 0x0002
 )
@@ -129,6 +134,55 @@ var vkMap = map[string]byte{
 	"HOME": 0x24, "END": 0x23, "PGUP": 0x21, "PGDN": 0x22,
 	"F1": 0x70, "F2": 0x71, "F3": 0x72, "F4": 0x73, "F5": 0x74, "F6": 0x75,
 	"F7": 0x76, "F8": 0x77, "F9": 0x78, "F10": 0x79, "F11": 0x7A, "F12": 0x7B,
+}
+
+type winKeybdInput struct {
+	Type        uint32
+	_           uint32
+	WVk         uint16
+	WScan       uint16
+	DwFlags     uint32
+	Time        uint32
+	DwExtraInfo uintptr
+	_           [8]byte
+}
+
+func isWinExtendedVK(vk byte) bool {
+	switch vk {
+	case 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5:
+		return true
+	}
+	return false
+}
+
+func isWinModifierVK(vk byte) bool {
+	switch vk {
+	case 0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5:
+		return true
+	}
+	return false
+}
+
+func sendWinKeyVK(vk byte, down bool) {
+	scan, _, _ := procMapVirtualKeyW.Call(uintptr(vk), 0)
+	var flags uint32
+	if isWinExtendedVK(vk) {
+		flags |= keyEventExtendedKey
+	}
+	if !down {
+		flags |= keyEventKeyUp
+	}
+	in := winKeybdInput{
+		Type:        winInputKeyboard,
+		WVk:         uint16(vk),
+		WScan:       uint16(scan),
+		DwFlags:     flags,
+		DwExtraInfo: winSkydiveExtraMagic,
+	}
+	ret, _, _ := procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+	if ret == 0 {
+		_, _, _ = procKeybdEvent.Call(uintptr(vk), scan, uintptr(flags), winSkydiveExtraMagic)
+	}
 }
 
 func resolveVK(key string) (byte, bool) {
@@ -273,13 +327,20 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 					}
 					vks = append(vks, vk)
 				}
-				hold := time.Duration(intArg(args, "holdMs", 40)) * time.Millisecond
-				for _, vk := range vks {
-					_, _, _ = procKeybdEvent.Call(uintptr(vk), 0, 0, 0)
+				hold := time.Duration(intArg(args, "holdMs", 45)) * time.Millisecond
+				for idx, vk := range vks {
+					sendWinKeyVK(vk, true)
+					if isWinModifierVK(vk) && idx+1 < len(vks) {
+						// Let Win11 WinUI3/XAML message loops latch modifier state (e.g. Alt before F4).
+						time.Sleep(15 * time.Millisecond)
+					}
 				}
 				time.Sleep(hold)
 				for i := len(vks) - 1; i >= 0; i-- {
-					_, _, _ = procKeybdEvent.Call(uintptr(vks[i]), 0, keyEventKeyUp, 0)
+					sendWinKeyVK(vks[i], false)
+					if i > 0 && isWinModifierVK(vks[i-1]) {
+						time.Sleep(10 * time.Millisecond)
+					}
 				}
 				return core.JSONResult(map[string]any{"ok": true, "keys": keys})
 			},

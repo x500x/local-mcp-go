@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -485,8 +486,8 @@ func ensureSherpaLoaded() error {
 		}
 		cfg.DecodingMethod = arena.ptr("greedy_search")
 		cfg.EnableEndpoint = 1
-		cfg.Rule1MinTrailingSilence = 1.8
-		cfg.Rule2MinTrailingSilence = 0.45
+		cfg.Rule1MinTrailingSilence = 2.0
+		cfg.Rule2MinTrailingSilence = 0.55
 		cfg.Rule3MinUtteranceLength = 18.0
 
 		rec, _, _ := syscall.SyscallN(api.pCreateOnlineRecognizer, uintptr(unsafe.Pointer(&cfg)))
@@ -511,7 +512,7 @@ func ensureSherpaLoaded() error {
 		cfg.ModelConfig.NumThreads = threads
 		cfg.ModelConfig.Provider = arena.ptr("cpu")
 		cfg.ModelConfig.SenseVoice.Model = arena.ptr(svModel)
-		cfg.ModelConfig.SenseVoice.Language = arena.ptr("auto")
+		cfg.ModelConfig.SenseVoice.Language = arena.ptr(resolveSenseVoiceLanguage())
 		cfg.ModelConfig.SenseVoice.UseItn = 1
 		cfg.DecodingMethod = arena.ptr("greedy_search")
 
@@ -767,8 +768,101 @@ func pcm16LEToFloat32(pcm []byte, dst []float32) []float32 {
 	return dst
 }
 
+func resolveSenseVoiceLanguage() string {
+	lang := strings.ToLower(strings.TrimSpace(os.Getenv("SKYDIVE_ASR_LANGUAGE")))
+	switch lang {
+	case "auto", "zh", "en", "ja", "ko", "yue":
+		return lang
+	default:
+		// Default to "zh" instead of "auto": SenseVoiceSmall still handles Chinese+English code-switching
+		// accurately under "zh" while avoiding yue/ja/ko language-ID misrouting on short laptop-mic clips.
+		return "zh"
+	}
+}
+
+func preprocessAudioForASR(samples []float32, sampleRate int) []float32 {
+	if len(samples) == 0 {
+		return nil
+	}
+	if sampleRate <= 0 {
+		sampleRate = 16000
+	}
+	// 1. Remove DC offset and apply gentle ~80Hz 1st-order high-pass filter to attenuate laptop fan rumble.
+	var mean float64
+	for _, s := range samples {
+		mean += float64(s)
+	}
+	mean /= float64(len(samples))
+
+	const hpAlpha = 0.968 // ~80Hz cutoff at 16 kHz
+	filtered := make([]float32, len(samples))
+	var prevX, prevY float64
+	var sumSq, peak float64
+	for i, s := range samples {
+		x := float64(s) - mean
+		y := x - prevX + hpAlpha*prevY
+		prevX = x
+		prevY = y
+		filtered[i] = float32(y)
+		sumSq += y * y
+		if a := math.Abs(y); a > peak {
+			peak = a
+		}
+	}
+
+	// 2. Soft RMS gain normalization (target RMS 0.10, max gain 4.5x, peak cap 0.95) for quiet/far-field laptop mics.
+	rms := math.Sqrt(sumSq / float64(len(samples)))
+	if rms >= 0.004 && rms < 0.10 && peak > 0 {
+		gain := min(0.10/rms, 4.5)
+		if peak*gain > 0.95 {
+			gain = 0.95 / peak
+		}
+		if gain > 1.05 {
+			g32 := float32(gain)
+			for i := range filtered {
+				v := filtered[i] * g32
+				if v > 0.98 {
+					v = 0.98
+				} else if v < -0.98 {
+					v = -0.98
+				}
+				filtered[i] = v
+			}
+		}
+	}
+
+	// 3. Pad 160ms of clean silence on both ends so SenseVoice SANM never clips initial or final syllables.
+	pad := max(0, (sampleRate*160)/1000)
+	if pad == 0 {
+		return filtered
+	}
+	out := make([]float32, pad+len(filtered)+pad)
+	copy(out[pad:], filtered)
+	return out
+}
+
+func normalizeDesktopASRTranscript(text string) string {
+	s := cleanTranscribedText(text)
+	if s == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer(
+		"记实本", "记事本",
+		"计事本", "记事本",
+		"纪事本", "记事本",
+		"计蒜器", "计算器",
+		"流览器", "浏览器",
+		"资元管理器", "资源管理器",
+	)
+	return replacer.Replace(s)
+}
+
 func decodeSenseVoiceOfflineLocked(api *sherpaCAPITable, offlineRec uintptr, samples []float32, sampleRate int) string {
 	if api == nil || offlineRec == 0 || len(samples) == 0 {
+		return ""
+	}
+	procSamples := preprocessAudioForASR(samples, sampleRate)
+	if len(procSamples) == 0 {
 		return ""
 	}
 	globalSherpa.decodeMu.Lock()
@@ -784,10 +878,10 @@ func decodeSenseVoiceOfflineLocked(api *sherpaCAPITable, offlineRec uintptr, sam
 		api.pAcceptWaveformOffline,
 		stream,
 		uintptr(int32(sampleRate)),
-		uintptr(unsafe.Pointer(&samples[0])),
-		uintptr(int32(len(samples))),
+		uintptr(unsafe.Pointer(&procSamples[0])),
+		uintptr(int32(len(procSamples))),
 	)
-	runtime.KeepAlive(samples)
+	runtime.KeepAlive(procSamples)
 	_, _, _ = syscall.SyscallN(api.pDecodeOfflineStream, offlineRec, stream)
 
 	resPtr, _, _ := syscall.SyscallN(api.pGetOfflineStreamResult, stream)
@@ -796,7 +890,7 @@ func decodeSenseVoiceOfflineLocked(api *sherpaCAPITable, offlineRec uintptr, sam
 	}
 	defer syscall.SyscallN(api.pDestroyOfflineRecognizerResult, resPtr)
 	res := cHeapPtr[cSherpaOfflineResult](resPtr)
-	return cleanTranscribedText(cGoString(res.Text))
+	return normalizeDesktopASRTranscript(cGoString(res.Text))
 }
 
 func getOnlineStreamText(api *sherpaCAPITable, onlineRec, stream uintptr) string {
@@ -806,7 +900,7 @@ func getOnlineStreamText(api *sherpaCAPITable, onlineRec, stream uintptr) string
 	}
 	defer syscall.SyscallN(api.pDestroyOnlineRecognizerResult, resPtr)
 	res := cHeapPtr[cSherpaOnlineResult](resPtr)
-	return cleanTranscribedText(cGoString(res.Text))
+	return normalizeDesktopASRTranscript(cGoString(res.Text))
 }
 
 func decodeOnlineWholeBuffer(api *sherpaCAPITable, onlineRec uintptr, samples []float32, sampleRate int) (text string, avgStepMs float64) {
@@ -1349,13 +1443,13 @@ func (s *sherpaStreamSession) loop(
 				ep, _, _ := syscall.SyscallN(api.pOnlineStreamIsEndpoint, onRec, stream)
 				isEndpoint := int32(ep) != 0
 				incomplete := isIncompletePartialPhrase(lastPartial)
-				needQuiet := 19         // 380ms turnaround: sub-420ms real-time response while preventing trailing voiceless consonant clipping (e.g. "器")
-				needEndpointQuiet := 15 // 300ms when neural acoustic endpoint also confirmed non-speech blanks
-				needNeuralHold := 22    // 440ms neural endpoint + stable tokens fallback
+				needQuiet := 26         // 520ms trailing silence prevents mid-sentence breath pauses from chopping commands into garbled fragments
+				needEndpointQuiet := 20 // 400ms when neural acoustic endpoint also confirmed non-speech blanks
+				needNeuralHold := 28    // 560ms neural endpoint + stable tokens fallback
 				if incomplete {
-					needQuiet = 28         // 560ms bridge across conversational lead-in commas or incomplete noun stems
-					needEndpointQuiet = 23 // 460ms
-					needNeuralHold = 30    // 600ms
+					needQuiet = 34         // 680ms bridge across conversational lead-in commas or incomplete noun stems
+					needEndpointQuiet = 26 // 520ms
+					needNeuralHold = 36    // 720ms
 				}
 				neuralQuietFallback := isEndpoint && (relQuietFrames >= needEndpointQuiet || (stablePartialFrames >= needNeuralHold && cmd.rms < uttPeakRMS*0.35))
 				shouldCommit := lastPartial != "" && (
@@ -1389,7 +1483,8 @@ func isIncompletePartialPhrase(s string) bool {
 		return true
 	}
 	for _, suf := range []string{
-		"把", "将", "在", "到", "的", "和", "与", "打开", "启动", "运行", "点击", "点一下", "双击", "右键", "输入", "打字", "搜索", "查找", "切换到",
+		"把", "将", "在", "到", "的", "和", "与", "打开", "关闭", "关掉", "启动", "运行", "点击", "点一下", "双击", "右键", "输入", "打字", "搜索", "查找", "切换到",
+		"这个", "那个", "但是", "不过", "因为", "所以", "然后", "接着", "如果", "就是", "觉得", "发现",
 		"这样子来", "这样子", "我们试一下", "试一下", "试试看", "先试一下", "那我们", "我们来", "帮我", "请帮我", "麻烦帮我",
 		"计算", "记事", "浏览", "资源", "任务", "任务管理", "控制面", "系统设", "右上", "左上", "右下", "左下",
 	} {

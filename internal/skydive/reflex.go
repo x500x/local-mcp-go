@@ -759,7 +759,9 @@ func (m *Manager) ExecuteLocalReflex(ctx context.Context, rawTranscript string) 
 		if m.CheckDirectGuard(OnKeys, true) != nil {
 			return ReflexResult{}
 		}
-		_ = host.Press(reflexKey("f4"), ModOption, "")
+		if !reflexCloseForegroundWindow() {
+			_ = host.Press(reflexKey("f4"), ModOption, "")
+		}
 		return finish("close_window", "", "✓ 已关闭当前窗口", 0, 0)
 
 	case "最小化", "最小化窗口", "最小化当前窗口", "minimize":
@@ -814,8 +816,9 @@ func (m *Manager) ExecuteLocalReflex(ctx context.Context, rawTranscript string) 
 	for _, p := range []string{"关闭", "关掉", "退出", "close "} {
 		if strings.HasPrefix(low, p) {
 			winQuery := strings.TrimSpace(clean[len(p):])
-			winQuery = strings.TrimPrefix(winQuery, "刚才打开的")
-			winQuery = strings.TrimPrefix(winQuery, "刚才的")
+			for _, pre := range []string{"刚才打开的", "刚才的", "这个", "那个", "当前", "一下"} {
+				winQuery = strings.TrimSpace(strings.TrimPrefix(winQuery, pre))
+			}
 			winQuery = strings.TrimSuffix(winQuery, "窗口")
 			winQuery = strings.TrimSpace(winQuery)
 			if winQuery != "" && !strings.Contains(winQuery, "标签") && winQuery != "当前" {

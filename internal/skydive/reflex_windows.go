@@ -80,9 +80,9 @@ func matchReflexWindow(windows []ReflexWindow, rawQuery string) (ReflexWindow, b
 		aliases = append(aliases, "windowsterminal", "powershell", "pwsh", "cmd")
 	case "资源管理器", "文件夹", "explorer":
 		aliases = append(aliases, "explorer", "文件资源管理器")
-	case "记事本", "notepad":
+	case "记事本", "记实本", "计事本", "纪事本", "notepad":
 		aliases = append(aliases, "notepad", "记事本")
-	case "计算器", "calc", "calculator":
+	case "计算器", "计蒜器", "calc", "calculator":
 		aliases = append(aliases, "calculator", "calc", "计算器")
 	case "微信", "wechat":
 		aliases = append(aliases, "wechat", "weixin", "微信")
@@ -131,13 +131,38 @@ func reflexActivateMatchingWindow(windows []ReflexWindow, rawQuery string) (stri
 	return lbl, true
 }
 
+func postCleanWindowClose(hwnd uintptr) bool {
+	if hwnd == 0 || isSkydiveOverlayHWND(hwnd) {
+		return false
+	}
+	if root, _, _ := pGetAncestor.Call(hwnd, gaRoot); root != 0 && !isSkydiveOverlayHWND(root) {
+		hwnd = root
+	}
+	const (
+		wmClose      = 0x0010
+		wmSysCommand = 0x0112
+		scClose      = 0xF060
+	)
+	// WM_SYSCOMMAND(SC_CLOSE) mirrors clicking the window's top-right [X] button (critical for Win11 WinUI3/XAML Notepad),
+	// followed by WM_CLOSE for classic Win32 windows that do not handle SC_CLOSE directly.
+	_, _, _ = pPostMessageW.Call(hwnd, wmSysCommand, scClose, 0)
+	_, _, _ = pPostMessageW.Call(hwnd, wmClose, 0, 0)
+	return true
+}
+
+func reflexCloseForegroundWindow() bool {
+	hwnd, _, _ := pGetForegroundWin.Call()
+	return postCleanWindowClose(hwnd)
+}
+
 func reflexCloseMatchingWindow(windows []ReflexWindow, rawQuery string) (string, bool) {
 	best, ok := matchReflexWindow(windows, rawQuery)
 	if !ok {
 		return "", false
 	}
-	const wmClose = 0x0010
-	_, _, _ = pPostMessageW.Call(uintptr(best.HWND), wmClose, 0, 0)
+	if !postCleanWindowClose(uintptr(best.HWND)) {
+		return "", false
+	}
 	lbl := strings.TrimSpace(best.Title)
 	if lbl == "" {
 		lbl = best.Process

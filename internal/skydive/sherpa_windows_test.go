@@ -461,3 +461,49 @@ $s.Dispose()
 		VoiceprintSimilarity(eSA1, eSA2), VoiceprintSimilarity(eSA1, eSF), VoiceprintSimilarity(eSA1, eST))
 }
 
+func TestASRPreprocessLanguageHomophonesAndNotepadMatch(t *testing.T) {
+	t.Setenv("SKYDIVE_ASR_LANGUAGE", "")
+	if got := resolveSenseVoiceLanguage(); got != "zh" {
+		t.Fatalf("default resolveSenseVoiceLanguage() = %q, want %q", got, "zh")
+	}
+	t.Setenv("SKYDIVE_ASR_LANGUAGE", "auto")
+	if got := resolveSenseVoiceLanguage(); got != "auto" {
+		t.Fatalf("override resolveSenseVoiceLanguage() = %q, want %q", got, "auto")
+	}
+
+	if got := normalizeDesktopASRTranscript("关闭这个记实本。"); got != "关闭这个记事本。" {
+		t.Fatalf("normalizeDesktopASRTranscript = %q, want %q", got, "关闭这个记事本。")
+	}
+
+	// Verify DC removal + soft RMS gain normalization + 160ms padding on quiet speech
+	quiet := make([]float32, 8000)
+	for i := range quiet {
+		quiet[i] = 0.08 + float32(0.025*math.Sin(2*math.Pi*440*float64(i)/16000.0))
+	}
+	proc := preprocessAudioForASR(quiet, 16000)
+	wantPad := (16000 * 160) / 1000
+	if len(proc) != len(quiet)+2*wantPad {
+		t.Fatalf("preprocessAudioForASR len = %d, want %d", len(proc), len(quiet)+2*wantPad)
+	}
+	var sumSq float64
+	for _, s := range proc[wantPad : wantPad+len(quiet)] {
+		sumSq += float64(s) * float64(s)
+	}
+	rms := math.Sqrt(sumSq / float64(len(quiet)))
+	if rms < 0.06 || rms > 0.14 {
+		t.Fatalf("expected normalized RMS around ~0.10, got %.4f", rms)
+	}
+
+	// Verify named-window matching handles Notepad homophones and "这个" prefix
+	wins := []ReflexWindow{
+		{HWND: 10621884, PID: 22552, Process: "Notepad.exe", Title: "零点三十七分的回声.txt - Notepad"},
+	}
+	if w, ok := matchReflexWindow(wins, "记实本"); !ok || w.HWND != 10621884 {
+		t.Fatalf("expected matchReflexWindow('记实本') to match Notepad, got ok=%v w=%+v", ok, w)
+	}
+	if !isIncompletePartialPhrase("关闭这个") {
+		t.Fatalf("expected '关闭这个' to be treated as incomplete partial phrase")
+	}
+}
+
+

@@ -10,6 +10,10 @@ func reflexActivateMatchingWindow(_ []ReflexWindow, _ string) (string, bool) {
 	return "", false
 }
 
+func reflexCloseForegroundWindow() bool {
+	return false
+}
+
 func reflexCloseMatchingWindow(_ []ReflexWindow, _ string) (string, bool) {
 	return "", false
 }

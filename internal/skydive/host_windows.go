@@ -1241,10 +1241,38 @@ func (h *winHost) Press(k Key, mods Mod, text string) error {
 	if vk == 'L' && (mods&ModCmd) != 0 {
 		return errDenied
 	}
-	needShift := (mods & ModShift) != 0
-	if needShift {
-		_ = emitWinVK(0xA0, true)
-		defer emitWinVK(0xA0, false)
+	if vk == 0x2E && (mods&(ModControl|ModOption)) == (ModControl|ModOption) {
+		return errDenied
+	}
+	var heldMods []uint16
+	if (mods & ModControl) != 0 {
+		heldMods = append(heldMods, 0xA2) // VK_LCONTROL
+	}
+	if (mods & ModOption) != 0 {
+		heldMods = append(heldMods, 0xA4) // VK_LMENU (Alt)
+	}
+	if (mods & ModShift) != 0 {
+		heldMods = append(heldMods, 0xA0) // VK_LSHIFT
+	}
+	if (mods & ModCmd) != 0 {
+		heldMods = append(heldMods, 0x5B) // VK_LWIN
+	}
+	for _, mvk := range heldMods {
+		if err := emitWinVK(mvk, true); err != nil {
+			for i := len(heldMods) - 1; i >= 0; i-- {
+				_ = emitWinVK(heldMods[i], false)
+			}
+			return err
+		}
+	}
+	if len(heldMods) > 0 {
+		defer func() {
+			for i := len(heldMods) - 1; i >= 0; i-- {
+				_ = emitWinVK(heldMods[i], false)
+			}
+		}()
+		// Give Win11 WinUI3/XAML message loops time to latch modifier key state before the main key arrives.
+		time.Sleep(12 * time.Millisecond)
 	}
 	if err := emitWinVK(vk, true); err != nil {
 		return err
