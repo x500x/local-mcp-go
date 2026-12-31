@@ -18,31 +18,51 @@ import (
 )
 
 var (
-	pPostMessageW      = wUser32.NewProc("PostMessageW")
-	pSetWindowPos      = wUser32.NewProc("SetWindowPos")
-	pSetCapture        = wUser32.NewProc("SetCapture")
-	pReleaseCapture    = wUser32.NewProc("ReleaseCapture")
-	pLoadCursorW       = wUser32.NewProc("LoadCursorW")
-	pSetCursor         = wUser32.NewProc("SetCursor")
-	pDrawTextW         = wUser32.NewProc("DrawTextW")
-	pTrackMouseEvent   = wUser32.NewProc("TrackMouseEvent")
-	pGetDpiForSystem   = wUser32.NewProc("GetDpiForSystem")
-	pCreateFontW       = wGdi32.NewProc("CreateFontW")
-	pSetBkMode         = wGdi32.NewProc("SetBkMode")
-	pSetTextColor      = wGdi32.NewProc("SetTextColor")
+	pPostMessageW          = wUser32.NewProc("PostMessageW")
+	pSetWindowPos          = wUser32.NewProc("SetWindowPos")
+	pSetCapture            = wUser32.NewProc("SetCapture")
+	pReleaseCapture        = wUser32.NewProc("ReleaseCapture")
+	pLoadCursorW           = wUser32.NewProc("LoadCursorW")
+	pSetCursor             = wUser32.NewProc("SetCursor")
+	pDrawTextW             = wUser32.NewProc("DrawTextW")
+	pTrackMouseEvent       = wUser32.NewProc("TrackMouseEvent")
+	pGetDpiForSystem       = wUser32.NewProc("GetDpiForSystem")
+	pSystemParametersInfoW = wUser32.NewProc("SystemParametersInfoW")
+	pSetTimer              = wUser32.NewProc("SetTimer")
+	pKillTimer             = wUser32.NewProc("KillTimer")
+	pRegisterHotKey        = wUser32.NewProc("RegisterHotKey")
+	pUnregisterHotKey      = wUser32.NewProc("UnregisterHotKey")
+	pCreateFontW           = wGdi32.NewProc("CreateFontW")
+	pSetBkMode             = wGdi32.NewProc("SetBkMode")
+	pSetTextColor          = wGdi32.NewProc("SetTextColor")
 )
 
 const (
 	wmDestroy       = 0x0002
 	wmSetCursor     = 0x0020
 	wmMouseActivate = 0x0021
+	wmTimer         = 0x0113
+	wmLButtonDblClk = 0x0203
 	wmMouseLeave    = 0x02A3
+	wmHotKey        = 0x0312
 	wmHUDRefresh    = 0x8000 + 77
 	wmHUDShutdown   = 0x8000 + 78
 
+	csDblClks    = 0x0008
 	maNoActivate = 3
 	idcArrow     = 32512
 	idcHand      = 32649
+
+	spiGetWorkArea = 0x0030
+
+	hudAnimTimerID  = 1
+	hudAnimInterval = 33 // ~30 FPS organic voice waveform animation while active
+
+	hudHotKeyID = 0x534B // "SK"
+	modAlt      = 0x0001
+	modShift    = 0x0004
+	modNoRepeat = 0x4000
+	vkKeyS      = 0x53
 
 	swpNoSize     = 0x0001
 	swpNoActivate = 0x0010
@@ -60,11 +80,13 @@ const (
 	dtEditControl = 0x00002000
 	dtEndEllipsis = 0x00008000
 
-	hudZoneNone     = 0
-	hudZoneDrag     = 1
-	hudZoneMicBtn   = 2
-	hudZoneHushBtn  = 3
-	hudZoneCloseBtn = 4
+	hudZoneNone       = 0
+	hudZoneDrag       = 1
+	hudZoneMicBtn     = 2
+	hudZoneHushBtn    = 3
+	hudZoneCloseBtn   = 4
+	hudZoneCompactBtn = 5
+	hudZoneAutoBtn    = 6
 )
 
 type wTrackMouseEvent struct {
@@ -75,11 +97,17 @@ type wTrackMouseEvent struct {
 }
 
 type hudHitLayout struct {
-	Width    int
-	Height   int
-	MicBtn   image.Rectangle
-	HushBtn  image.Rectangle
-	CloseBtn image.Rectangle
+	Width      int
+	Height     int
+	MicBtn     image.Rectangle
+	HushBtn    image.Rectangle
+	CloseBtn   image.Rectangle
+	CompactBtn image.Rectangle
+	AutoBtn    image.Rectangle
+}
+
+func (l hudHitLayout) isButtonZone(z int) bool {
+	return z == hudZoneMicBtn || z == hudZoneHushBtn || z == hudZoneCloseBtn || z == hudZoneCompactBtn || z == hudZoneAutoBtn
 }
 
 func (l hudHitLayout) hitZone(x, y int) int {
@@ -87,11 +115,17 @@ func (l hudHitLayout) hitZone(x, y int) int {
 	if !l.CloseBtn.Empty() && pt.In(l.CloseBtn) {
 		return hudZoneCloseBtn
 	}
+	if !l.CompactBtn.Empty() && pt.In(l.CompactBtn) {
+		return hudZoneCompactBtn
+	}
 	if !l.MicBtn.Empty() && pt.In(l.MicBtn) {
 		return hudZoneMicBtn
 	}
 	if !l.HushBtn.Empty() && pt.In(l.HushBtn) {
 		return hudZoneHushBtn
+	}
+	if !l.AutoBtn.Empty() && pt.In(l.AutoBtn) {
+		return hudZoneAutoBtn
 	}
 	if x >= 0 && x < l.Width && y >= 0 && y < l.Height {
 		return hudZoneDrag
@@ -112,15 +146,23 @@ type winHUDController struct {
 	layout        hudHitLayout
 	posX          int32
 	posY          int32
+	anchorCenterX int32
 	anchorBottom  int32
 	positioned    bool
 	userMoved     bool
 	hoverZone     int
 	pressedZone   int
 	dragging      bool
+	dragMoved     bool
+	dragStartX    int32
+	dragStartY    int32
 	dragOffX      int32
 	dragOffY      int32
 	trackingLeave bool
+	timerRunning  bool
+	hotkeyBound   bool
+	animPhase     float64
+	smoothEnergy  float64
 }
 
 var (
@@ -128,7 +170,7 @@ var (
 	hudClassOnce                sync.Once
 	hudClassAtom                uint16
 	hudClassName                = utf16.Encode([]rune("LocalMCPSkydiveFloatingHUD\x00"))
-	hudWindowTitle              = utf16.Encode([]rune("LocalMCP Skydive HUD\x00"))
+	hudWindowTitle              = utf16.Encode([]rune("LocalMCP Skydive Companion\x00"))
 	hudFontFamily               = utf16.Encode([]rune("Microsoft YaHei UI\x00"))
 	hudForceNativeWindowForTest atomic.Bool
 
@@ -165,9 +207,17 @@ func systemHUDDPI() int {
 	return 96
 }
 
-// queryPrimaryWorkArea inspects the primary monitor's taskbar-safe work area without allocating new callbacks.
+// queryPrimaryWorkArea inspects the primary monitor's exact taskbar-safe work area via SPI_GETWORKAREA.
 func queryPrimaryWorkArea() wRect {
 	ensureWinDPIAware()
+	if pSystemParametersInfoW.Find() == nil {
+		var rc wRect
+		if ok, _, _ := pSystemParametersInfoW.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&rc)), 0); ok != 0 {
+			if rc.Right-rc.Left >= 320 && rc.Bottom-rc.Top >= 240 {
+				return rc
+			}
+		}
+	}
 	cx, _, _ := pGetSystemMetrics.Call(smCxScreen)
 	cy, _, _ := pGetSystemMetrics.Call(smCyScreen)
 	w := int32(cx)
@@ -178,7 +228,6 @@ func queryPrimaryWorkArea() wRect {
 	if h <= 0 {
 		h = 1080
 	}
-	// Leave 56px bottom clearance for standard Windows 10/11 taskbar.
 	return wRect{Left: 0, Top: 0, Right: w, Bottom: max(240, h-56)}
 }
 
@@ -190,6 +239,7 @@ func ensureHUDWindowClass() bool {
 		})
 		wc := wWndClassEx{
 			CbSize:        uint32(unsafe.Sizeof(wWndClassEx{})),
+			Style:         csDblClks,
 			LpfnWndProc:   wndProc,
 			HInstance:     mod,
 			LpszClassName: &hudClassName[0],
@@ -198,6 +248,13 @@ func ensureHUDWindowClass() bool {
 		hudClassAtom = uint16(atom)
 	})
 	return hudClassAtom != 0
+}
+
+func hostInitHUD(onAct func(HUDAction)) {
+	if isHeadlessGoTest() {
+		return
+	}
+	globalWinHUD.ensureStarted(onAct)
 }
 
 func hostUpdateHUD(st HUDState, onAct func(HUDAction)) {
@@ -209,6 +266,29 @@ func hostUpdateHUD(st HUDState, onAct func(HUDAction)) {
 
 func hostCloseHUD() {
 	globalWinHUD.shutdown()
+}
+
+func (c *winHUDController) ensureStarted(onAct func(HUDAction)) uintptr {
+	c.mu.Lock()
+	if onAct != nil {
+		c.onAct = onAct
+	}
+	if c.started {
+		hwnd := c.hwnd
+		c.mu.Unlock()
+		return hwnd
+	}
+	if !ensureHUDWindowClass() {
+		c.mu.Unlock()
+		return 0
+	}
+	c.started = true
+	done := make(chan struct{})
+	c.done = done
+	ready := make(chan uintptr, 1)
+	go c.runLoop(ready, done)
+	c.mu.Unlock()
+	return <-ready
 }
 
 func (c *winHUDController) update(st HUDState, onAct func(HUDAction)) {
@@ -223,25 +303,11 @@ func (c *winHUDController) update(st HUDState, onAct func(HUDAction)) {
 		c.mu.Unlock()
 		return
 	}
-	if !started {
-		if !ensureHUDWindowClass() {
-			c.mu.Unlock()
-			return
-		}
-		c.started = true
-		done := make(chan struct{})
-		c.done = done
-		ready := make(chan uintptr, 1)
-		go c.runLoop(ready, done)
-		c.mu.Unlock()
-		hwnd = <-ready
-		if hwnd != 0 {
-			_, _, _ = pPostMessageW.Call(hwnd, wmHUDRefresh, 0, 0)
-		}
-		return
-	}
 	c.mu.Unlock()
 
+	if !started {
+		hwnd = c.ensureStarted(onAct)
+	}
 	if hwnd != 0 {
 		_, _, _ = pPostMessageW.Call(hwnd, wmHUDRefresh, 0, 0)
 	}
@@ -262,6 +328,22 @@ func (c *winHUDController) shutdown() {
 		if done != nil {
 			<-done
 		}
+	}
+}
+
+func (c *winHUDController) syncAnimTimer(hwnd uintptr, st HUDState) {
+	want := st.Visible && (st.Recording || st.Speaking || st.Working)
+	if want && !c.timerRunning {
+		if pSetTimer.Find() == nil {
+			if r, _, _ := pSetTimer.Call(hwnd, hudAnimTimerID, hudAnimInterval, 0); r != 0 {
+				c.timerRunning = true
+			}
+		}
+	} else if !want && c.timerRunning {
+		if pKillTimer.Find() == nil {
+			_, _, _ = pKillTimer.Call(hwnd, hudAnimTimerID)
+		}
+		c.timerRunning = false
 	}
 }
 
@@ -302,6 +384,11 @@ func (c *winHUDController) runLoop(ready chan<- uintptr, done chan struct{}) {
 	if pSetWindowDisplayAffinity.Find() == nil {
 		_, _, _ = pSetWindowDisplayAffinity.Call(hwnd, wdaExcludeFromCapture)
 	}
+	if pRegisterHotKey.Find() == nil {
+		if ok, _, _ := pRegisterHotKey.Call(hwnd, hudHotKeyID, modAlt|modShift|modNoRepeat, vkKeyS); ok != 0 {
+			c.hotkeyBound = true
+		}
+	}
 
 	var msg wMsg
 	for {
@@ -313,6 +400,14 @@ func (c *winHUDController) runLoop(ready chan<- uintptr, done chan struct{}) {
 		_, _, _ = pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
 
+	if c.timerRunning && pKillTimer.Find() == nil {
+		_, _, _ = pKillTimer.Call(hwnd, hudAnimTimerID)
+		c.timerRunning = false
+	}
+	if c.hotkeyBound && pUnregisterHotKey.Find() == nil {
+		_, _, _ = pUnregisterHotKey.Call(hwnd, hudHotKeyID)
+		c.hotkeyBound = false
+	}
 	hudScreenVisible.Store(false)
 	hudIsDragging.Store(false)
 	_, _, _ = pDestroyWindow.Call(hwnd)
@@ -349,7 +444,7 @@ func (c *winHUDController) wndProc(hwnd uintptr, msg uint32, wParam, lParam uint
 	case wmSetCursor:
 		if uint16(lParam&0xFFFF) == 1 {
 			curID := uintptr(idcArrow)
-			if c.hoverZone == hudZoneMicBtn || c.hoverZone == hudZoneHushBtn || c.hoverZone == hudZoneCloseBtn {
+			if c.layout.isButtonZone(c.hoverZone) {
 				curID = idcHand
 			}
 			hCur, _, _ := pLoadCursorW.Call(0, curID)
@@ -359,11 +454,33 @@ func (c *winHUDController) wndProc(hwnd uintptr, msg uint32, wParam, lParam uint
 			return 1
 		}
 
+	case wmHotKey:
+		if wParam == hudHotKeyID {
+			c.mu.Lock()
+			cb := c.onAct
+			c.mu.Unlock()
+			if cb != nil {
+				go cb(HUDActionHotkeyToggle)
+			}
+			return 0
+		}
+
+	case wmTimer:
+		if wParam == hudAnimTimerID {
+			c.animPhase += 0.24
+			if c.animPhase > math.Pi*200 {
+				c.animPhase -= math.Pi * 200
+			}
+			c.repaintOnThread(hwnd)
+			return 0
+		}
+
 	case wmHUDRefresh:
 		c.repaintOnThread(hwnd)
 		return 0
 
 	case wmHUDShutdown:
+		c.syncAnimTimer(hwnd, HUDState{})
 		_, _, _ = pShowWindow.Call(hwnd, swHide)
 		_, _, _ = pPostThreadMessageW.Call(uintptr(c.tid), wmQuit, 0, 0)
 		return 0
@@ -372,11 +489,18 @@ func (c *winHUDController) wndProc(hwnd uintptr, msg uint32, wParam, lParam uint
 		if c.dragging {
 			var pt wPoint
 			_, _, _ = pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-			c.posX = pt.X - c.dragOffX
-			c.posY = pt.Y - c.dragOffY
-			c.userMoved = true
-			_, _, _ = pSetWindowPos.Call(hwnd, hwndTopMost, uintptr(c.posX), uintptr(c.posY), 0, 0, swpNoSize|swpNoActivate)
-			c.updateAtomicBounds(true, c.posX, c.posY, c.layout.Width, c.layout.Height)
+			if math.Abs(float64(pt.X-c.dragStartX)) >= 3 || math.Abs(float64(pt.Y-c.dragStartY)) >= 3 {
+				c.dragMoved = true
+			}
+			if c.dragMoved {
+				c.posX = pt.X - c.dragOffX
+				c.posY = pt.Y - c.dragOffY
+				c.anchorCenterX = c.posX + int32(c.layout.Width)/2
+				c.anchorBottom = c.posY + int32(c.layout.Height)
+				c.userMoved = true
+				_, _, _ = pSetWindowPos.Call(hwnd, hwndTopMost, uintptr(c.posX), uintptr(c.posY), 0, 0, swpNoSize|swpNoActivate)
+				c.updateAtomicBounds(true, c.posX, c.posY, c.layout.Width, c.layout.Height)
+			}
 			return 0
 		}
 		if !c.trackingLeave && pTrackMouseEvent.Find() == nil {
@@ -404,10 +528,25 @@ func (c *winHUDController) wndProc(hwnd uintptr, msg uint32, wParam, lParam uint
 		}
 		return 0
 
+	case wmLButtonDblClk:
+		cx, cy := unpackClientXY(lParam)
+		z := c.layout.hitZone(cx, cy)
+		if !c.layout.isButtonZone(z) {
+			c.mu.Lock()
+			c.state.Compact = !c.state.Compact
+			cb := c.onAct
+			c.mu.Unlock()
+			c.repaintOnThread(hwnd)
+			if cb != nil {
+				go cb(HUDActionToggleCompact)
+			}
+			return 0
+		}
+
 	case wmLButtonDn:
 		cx, cy := unpackClientXY(lParam)
 		z := c.layout.hitZone(cx, cy)
-		if z == hudZoneMicBtn || z == hudZoneHushBtn || z == hudZoneCloseBtn {
+		if c.layout.isButtonZone(z) {
 			c.pressedZone = z
 			_, _, _ = pSetCapture.Call(hwnd)
 			c.repaintOnThread(hwnd)
@@ -416,6 +555,9 @@ func (c *winHUDController) wndProc(hwnd uintptr, msg uint32, wParam, lParam uint
 		var pt wPoint
 		_, _, _ = pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 		c.dragging = true
+		c.dragMoved = false
+		c.dragStartX = pt.X
+		c.dragStartY = pt.Y
 		hudIsDragging.Store(true)
 		c.pressedZone = hudZoneNone
 		c.dragOffX = pt.X - c.posX
@@ -435,11 +577,24 @@ func (c *winHUDController) wndProc(hwnd uintptr, msg uint32, wParam, lParam uint
 		cx, cy := unpackClientXY(lParam)
 		z := c.layout.hitZone(cx, cy)
 		c.hoverZone = z
-		c.repaintOnThread(hwnd)
 		if pressed != hudZoneNone && z == pressed {
 			c.mu.Lock()
 			cb := c.onAct
+			// Apply instant (<1ms) optimistic Win32 UI transitions BEFORE spawning background Manager callback
+			// so Close, Collapse, Hush, and Mic Toggle never feel laggy or lock-bound.
+			switch pressed {
+			case hudZoneCloseBtn:
+				c.state.Visible = false
+			case hudZoneCompactBtn:
+				c.state.Compact = !c.state.Compact
+			case hudZoneHushBtn:
+				c.state.Speaking = false
+				c.state.SpeakLevel = 0
+			case hudZoneMicBtn:
+				c.state.Recording = !c.state.Recording
+			}
 			c.mu.Unlock()
+			c.repaintOnThread(hwnd)
 			if cb != nil {
 				switch pressed {
 				case hudZoneMicBtn:
@@ -448,9 +603,15 @@ func (c *winHUDController) wndProc(hwnd uintptr, msg uint32, wParam, lParam uint
 					go cb(HUDActionHush)
 				case hudZoneCloseBtn:
 					go cb(HUDActionClose)
+				case hudZoneCompactBtn:
+					go cb(HUDActionToggleCompact)
+				case hudZoneAutoBtn:
+					go cb(HUDActionToggleAutonomous)
 				}
 			}
+			return 0
 		}
+		c.repaintOnThread(hwnd)
 		return 0
 	}
 
@@ -463,34 +624,62 @@ func (c *winHUDController) repaintOnThread(hwnd uintptr) {
 	st := c.state
 	c.mu.Unlock()
 
+	c.syncAnimTimer(hwnd, st)
 	if !st.Visible {
 		c.updateAtomicBounds(false, 0, 0, 0, 0)
 		_, _, _ = pShowWindow.Call(hwnd, swHide)
 		return
 	}
 
+	// Smooth voice energy envelope so waveform bars glide organically at 30 FPS rather than snapping harshly.
+	targetEnergy := 0.0
+	switch {
+	case st.Speaking:
+		targetEnergy = max(0.32, st.SpeakLevel)
+	case st.Recording:
+		targetEnergy = max(0.08, min(1.0, math.Sqrt(max(0.0, st.MicLevel)*4.4)))
+	case st.Working:
+		targetEnergy = 0.25
+	}
+	if targetEnergy >= c.smoothEnergy {
+		c.smoothEnergy = c.smoothEnergy*0.42 + targetEnergy*0.58 // fast attack
+	} else {
+		c.smoothEnergy = c.smoothEnergy*0.78 + targetEnergy*0.22 // smooth decay
+	}
+
 	dpi := systemHUDDPI()
-	bgra, w, h, layout := RenderHUDSurfaceBGRA(st, dpi, c.hoverZone, c.pressedZone)
+	bgra, w, h, layout := renderHUDSurfaceInternalBGRA(st, dpi, c.hoverZone, c.pressedZone, c.animPhase, c.smoothEnergy)
 	if len(bgra) == 0 || w <= 0 || h <= 0 {
 		return
 	}
 	c.layout = layout
 
 	work := queryPrimaryWorkArea()
-	margin := int32(math.Round(22.0 * float64(dpi) / 96.0))
+	margin := int32(math.Round(18.0 * float64(dpi) / 96.0))
 	if !c.positioned {
-		c.posX = max(work.Left+margin, work.Right-int32(w)-margin)
+		// Default placement: bottom-center above the Windows taskbar (like ChatGPT's Desktop Companion Bar),
+		// avoiding Windows 11 bottom-right notification toasts and Quick Settings flyouts.
+		c.anchorCenterX = (work.Left + work.Right) / 2
 		c.anchorBottom = work.Bottom - margin
-		c.posY = max(work.Top+margin, c.anchorBottom-int32(h))
 		c.positioned = true
 	} else if !c.userMoved {
-		c.posX = max(work.Left+margin, work.Right-int32(w)-margin)
-		c.posY = max(work.Top+margin, c.anchorBottom-int32(h))
-	} else {
-		// Clamp bottom so expanding model replies never spill off-screen.
-		if c.posY+int32(h) > work.Bottom+margin {
-			c.posY = max(work.Top+8, work.Bottom-int32(h)-8)
-		}
+		c.anchorCenterX = (work.Left + work.Right) / 2
+		c.anchorBottom = work.Bottom - margin
+	}
+	c.posX = c.anchorCenterX - int32(w)/2
+	c.posY = c.anchorBottom - int32(h)
+	// Clamp cleanly inside visible work area so expanding replies or multi-DPI switches never clip off-screen.
+	if c.posX+int32(w) > work.Right-8 {
+		c.posX = work.Right - int32(w) - 8
+	}
+	if c.posX < work.Left+8 {
+		c.posX = work.Left + 8
+	}
+	if c.posY+int32(h) > work.Bottom-6 {
+		c.posY = work.Bottom - int32(h) - 6
+	}
+	if c.posY < work.Top+8 {
+		c.posY = work.Top + 8
 	}
 
 	screenDC, _, _ := pGetDC.Call(0)
@@ -542,10 +731,54 @@ func (c *winHUDController) repaintOnThread(hwnd uintptr) {
 	c.updateAtomicBounds(true, c.posX, c.posY, w, h)
 }
 
-// RenderHUDSurfaceBGRA renders the anti-aliased dark-glass Skydive floating HUD card (premultiplied 32-bit BGRA)
-// with native Win32 GDI "Microsoft YaHei UI" CJK typography, interactive recording toggle pill, live mic level meter,
-// and auto-wrapped model reply area.
+func normalizeHeardDisplayLine(raw string, voiceSim float64) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if inner, ok := strings.CutPrefix(s, "[voice "); ok {
+		inner = strings.TrimSuffix(inner, "]")
+		inner = strings.TrimSuffix(inner, "s")
+		if inner != "" {
+			s = "语音 " + inner + "秒"
+		}
+	}
+	if voiceSim > 0 && !strings.Contains(s, "声纹") {
+		s += " · 声纹 " + itoaPercent(voiceSim)
+	}
+	if runes := []rune(s); len(runes) > 58 {
+		s = string(runes[:55]) + "..."
+	}
+	return s
+}
+
+func itoaPercent(sim float64) string {
+	pct := int(math.Round(max(0, min(1, sim)) * 100))
+	if pct >= 100 {
+		return "100%"
+	}
+	if pct >= 10 {
+		return string([]byte{'0' + byte(pct/10), '0' + byte(pct%10), '%'})
+	}
+	return string([]byte{'0' + byte(pct), '%'})
+}
+
+// RenderHUDSurfaceBGRA renders the anti-aliased dark-glass Skydive floating companion surface (premultiplied 32-bit BGRA)
+// in either Compact Capsule Pill mode (st.Compact=true) or Expanded Companion Card mode (st.Compact=false).
 func RenderHUDSurfaceBGRA(st HUDState, dpi int, hoverZone, pressedZone int) ([]byte, int, int, hudHitLayout) {
+	energy := 0.0
+	switch {
+	case st.Speaking:
+		energy = max(0.45, st.SpeakLevel)
+	case st.Recording:
+		energy = max(0.12, min(1.0, math.Sqrt(max(0.0, st.MicLevel)*4.2)))
+	case st.Working:
+		energy = 0.25
+	}
+	return renderHUDSurfaceInternalBGRA(st, dpi, hoverZone, pressedZone, 0.85, energy)
+}
+
+func renderHUDSurfaceInternalBGRA(st HUDState, dpi int, hoverZone, pressedZone int, phase, energy float64) ([]byte, int, int, hudHitLayout) {
 	if dpi < 72 {
 		dpi = 96
 	}
@@ -553,31 +786,6 @@ func RenderHUDSurfaceBGRA(st HUDState, dpi int, hoverZone, pressedZone int) ([]b
 		return max(1, int(math.Round(px*float64(dpi)/96.0)))
 	}
 
-	cardW := sc(436)
-	padX := sc(14)
-	topH := sc(46)
-	radius := float64(sc(14))
-
-	replyText := strings.TrimSpace(st.ModelReply)
-	isPlaceholder := false
-	if replyText == "" {
-		isPlaceholder = true
-		if st.Recording {
-			replyText = "正在聆听你的语音指令…（说完自动发送，点击右上角按钮可随时关闭录音）"
-		} else {
-			replyText = "等待模型回复…（点击右上角「开启录音」即可直接语音对话）"
-		}
-	}
-	if runes := []rune(replyText); len(runes) > 360 {
-		replyText = string(runes[:357]) + "..."
-	}
-
-	heardLine := strings.TrimSpace(st.LastHeardSummary)
-	if runes := []rune(heardLine); len(runes) > 56 {
-		heardLine = string(runes[:53]) + "..."
-	}
-
-	// Measure wrapped reply text height using temporary memory DC + Microsoft YaHei UI font.
 	memDC, _, _ := pCreateCompatibleDC.Call(0)
 	if memDC == 0 {
 		return nil, 0, 0, hudHitLayout{}
@@ -588,9 +796,13 @@ func RenderHUDSurfaceBGRA(st HUDState, dpi int, hoverZone, pressedZone int) ([]b
 	if fontTitle != 0 {
 		defer pDeleteObject.Call(fontTitle)
 	}
-	fontBtn, _, _ := pCreateFontW.Call(uintptr(int32(-sc(12))), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, uintptr(unsafe.Pointer(&hudFontFamily[0])))
+	fontBtn, _, _ := pCreateFontW.Call(uintptr(int32(-sc(11.8))), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, uintptr(unsafe.Pointer(&hudFontFamily[0])))
 	if fontBtn != 0 {
 		defer pDeleteObject.Call(fontBtn)
+	}
+	fontBadge, _, _ := pCreateFontW.Call(uintptr(int32(-sc(10.8))), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, uintptr(unsafe.Pointer(&hudFontFamily[0])))
+	if fontBadge != 0 {
+		defer pDeleteObject.Call(fontBadge)
 	}
 	fontSub, _, _ := pCreateFontW.Call(uintptr(int32(-sc(11.5))), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, uintptr(unsafe.Pointer(&hudFontFamily[0])))
 	if fontSub != 0 {
@@ -600,155 +812,11 @@ func RenderHUDSurfaceBGRA(st HUDState, dpi int, hoverZone, pressedZone int) ([]b
 	if fontBody != 0 {
 		defer pDeleteObject.Call(fontBody)
 	}
-	fontClose, _, _ := pCreateFontW.Call(uintptr(int32(-sc(16))), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, uintptr(unsafe.Pointer(&hudFontFamily[0])))
-	if fontClose != 0 {
-		defer pDeleteObject.Call(fontClose)
+	fontIcon, _, _ := pCreateFontW.Call(uintptr(int32(-sc(15))), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, uintptr(unsafe.Pointer(&hudFontFamily[0])))
+	if fontIcon != 0 {
+		defer pDeleteObject.Call(fontIcon)
 	}
 
-	textAvailW := cardW - padX*2
-	replyUTF16 := utf16.Encode([]rune(replyText + "\x00"))
-	calcRc := wRect{Left: 0, Top: 0, Right: int32(textAvailW), Bottom: int32(sc(400))}
-	if fontBody != 0 {
-		oldF, _, _ := pSelectObject.Call(memDC, fontBody)
-		_, _, _ = pDrawTextW.Call(memDC, uintptr(unsafe.Pointer(&replyUTF16[0])), ^uintptr(0), uintptr(unsafe.Pointer(&calcRc)), dtWordBreak|dtEditControl|dtNoPrefix|dtCalcRect)
-		_, _, _ = pSelectObject.Call(memDC, oldF)
-	}
-	replyH := int(calcRc.Bottom - calcRc.Top)
-	minReplyH := sc(38)
-	maxReplyH := sc(176)
-	replyH = max(minReplyH, min(maxReplyH, replyH+sc(4)))
-
-	heardBlockH := 0
-	if heardLine != "" {
-		heardBlockH = sc(22)
-	}
-	cardH := topH + sc(1) + heardBlockH + sc(10) + replyH + sc(12)
-
-	bgra := make([]byte, cardW*cardH*4)
-
-	// 1. Paint anti-aliased dark frosted rounded card background + subtle 1px glass border.
-	bgCol := color.NRGBA{R: 15, G: 23, B: 42, A: 240}      // #0f172a @ 94%
-	borderCol := color.NRGBA{R: 71, G: 85, B: 105, A: 190} // #475569
-	if st.Recording {
-		borderCol = color.NRGBA{R: 34, G: 197, B: 94, A: 185} // emerald glow border while recording
-	} else if st.Speaking {
-		borderCol = color.NRGBA{R: 56, G: 189, B: 248, A: 190} // cyan glow border while speaking
-	}
-	hudFillRoundedRectBGRA(bgra, cardW, cardH, image.Rect(0, 0, cardW, cardH), radius, bgCol, borderCol, float64(sc(1.2)))
-
-	// Subtle horizontal divider below header
-	divY := topH
-	hudBlendRectBGRA(bgra, cardW, cardH, image.Rect(padX, divY, cardW-padX, divY+max(1, sc(1))), color.NRGBA{R: 51, G: 65, B: 85, A: 150})
-
-	// 2. Header button hit-test geometry (right-to-left: Close [×], Mic Toggle Pill, optional Hush Pill)
-	closeSz := sc(26)
-	closeY := (topH - closeSz) / 2
-	closeX := cardW - padX - closeSz
-	closeRect := image.Rect(closeX, closeY, closeX+closeSz, closeY+closeSz)
-
-	micBtnW := sc(106)
-	micBtnH := sc(28)
-	micBtnY := (topH - micBtnH) / 2
-	micBtnX := closeX - sc(8) - micBtnW
-	micRect := image.Rect(micBtnX, micBtnY, micBtnX+micBtnW, micBtnY+micBtnH)
-
-	var hushRect image.Rectangle
-	leftLimitX := micBtnX - sc(10)
-	if st.Speaking {
-		hushW := sc(72)
-		hushX := micBtnX - sc(6) - hushW
-		hushRect = image.Rect(hushX, micBtnY, hushX+hushW, micBtnY+micBtnH)
-		leftLimitX = hushX - sc(8)
-	}
-
-	layout := hudHitLayout{
-		Width:    cardW,
-		Height:   cardH,
-		MicBtn:   micRect,
-		HushBtn:  hushRect,
-		CloseBtn: closeRect,
-	}
-
-	// Paint Close [×] button
-	closeBg := color.NRGBA{R: 30, G: 41, B: 59, A: 180}
-	if hoverZone == hudZoneCloseBtn {
-		closeBg = color.NRGBA{R: 239, G: 68, B: 68, A: 220}
-	}
-	hudFillRoundedRectBGRA(bgra, cardW, cardH, closeRect, float64(sc(7)), closeBg, color.NRGBA{}, 0)
-
-	// Paint optional Hush [停止播报] button
-	if !hushRect.Empty() {
-		hushBg := color.NRGBA{R: 14, G: 116, B: 144, A: 225}
-		if hoverZone == hudZoneHushBtn {
-			hushBg = color.NRGBA{R: 8, G: 145, B: 178, A: 245}
-		}
-		hudFillRoundedRectBGRA(bgra, cardW, cardH, hushRect, float64(sc(8)), hushBg, color.NRGBA{R: 56, G: 189, B: 248, A: 180}, float64(sc(1)))
-	}
-
-	// Paint Recording Toggle Pill button ([● 录音中 · 关] vs [○ 开启录音])
-	var micBg, micBorder color.NRGBA
-	micLabel := "○ 开启录音"
-	if st.Recording {
-		micLabel = "● 关闭录音"
-		micBg = color.NRGBA{R: 22, G: 163, B: 74, A: 235} // #16a34a
-		micBorder = color.NRGBA{R: 74, G: 222, B: 128, A: 200}
-		if pressedZone == hudZoneMicBtn {
-			micBg = color.NRGBA{R: 21, G: 128, B: 61, A: 250}
-		} else if hoverZone == hudZoneMicBtn {
-			micBg = color.NRGBA{R: 34, G: 197, B: 94, A: 245}
-		}
-	} else {
-		micBg = color.NRGBA{R: 37, G: 99, B: 235, A: 225} // #2563eb vivid action blue so user spots "开启录音" immediately
-		micBorder = color.NRGBA{R: 96, G: 165, B: 250, A: 190}
-		if pressedZone == hudZoneMicBtn {
-			micBg = color.NRGBA{R: 29, G: 78, B: 216, A: 250}
-		} else if hoverZone == hudZoneMicBtn {
-			micBg = color.NRGBA{R: 59, G: 130, B: 246, A: 245}
-		}
-	}
-	hudFillRoundedRectBGRA(bgra, cardW, cardH, micRect, float64(sc(14)), micBg, micBorder, float64(sc(1)))
-
-	// Paint Status Dot + Live 6-Bar Mic Level Meter on Left Side of Header
-	dotR := float64(sc(5))
-	dotCX := float64(padX) + dotR + float64(sc(2))
-	dotCY := float64(topH) / 2.0
-	dotCol := color.NRGBA{R: 100, G: 116, B: 139, A: 255} // gray off
-	switch {
-	case st.Speaking:
-		dotCol = color.NRGBA{R: 56, G: 189, B: 248, A: 255} // cyan speaking
-	case st.Recording:
-		dotCol = color.NRGBA{R: 34, G: 197, B: 94, A: 255} // green recording
-		// Soft outer halo
-		hudFillCircleBGRA(bgra, cardW, cardH, dotCX, dotCY, dotR+float64(sc(3.5)), color.NRGBA{R: 34, G: 197, B: 94, A: 72})
-	case st.VoiceActive && st.Muted:
-		dotCol = color.NRGBA{R: 245, G: 158, B: 11, A: 255} // amber muted
-	case st.Working:
-		dotCol = color.NRGBA{R: 129, G: 140, B: 248, A: 255} // indigo working
-	}
-	hudFillCircleBGRA(bgra, cardW, cardH, dotCX, dotCY, dotR, dotCol)
-
-	statusStartX := int(math.Round(dotCX+dotR)) + sc(9)
-	if st.Recording {
-		// Compact 5-bar live voice energy meter right before status text
-		barW := max(2, sc(2.5))
-		barGap := max(1, sc(2))
-		maxBarH := sc(15)
-		normLvl := min(1.0, math.Sqrt(max(0.0, st.MicLevel)*4.2))
-		weights := [5]float64{0.45, 0.75, 1.0, 0.80, 0.50}
-		for b := 0; b < 5; b++ {
-			bx := statusStartX + b*(barW+barGap)
-			activeH := max(sc(4), int(math.Round(float64(maxBarH)*max(0.22, normLvl*weights[b]))))
-			by := (topH - activeH) / 2
-			barCol := color.NRGBA{R: 52, G: 211, B: 153, A: 235}
-			if normLvl < 0.08 {
-				barCol = color.NRGBA{R: 71, G: 85, B: 105, A: 190}
-			}
-			hudBlendRectBGRA(bgra, cardW, cardH, image.Rect(bx, by, bx+barW, by+activeH), barCol)
-		}
-		statusStartX += 5*(barW+barGap) + sc(6)
-	}
-
-	// 3. Render all crisp anti-aliased text via a white-on-black GDI glyph coverage mask DIB!
 	type textCmd struct {
 		font  uintptr
 		text  string
@@ -756,102 +824,108 @@ func RenderHUDSurfaceBGRA(st HUDState, dpi int, hoverZone, pressedZone int) ([]b
 		flags uint32
 		col   color.NRGBA
 	}
-	headerStatus := cmp.Or(strings.TrimSpace(st.StatusLabel), "Skydive")
-	if st.VoiceLockActive && st.Recording {
-		headerStatus += " · 声纹锁"
+
+	// State accent colors (Emerald = listening, Cyan = speaking, Violet = autonomous full-duplex, Slate = idle)
+	bgCol := color.NRGBA{R: 11, G: 17, B: 32, A: 245} // deep obsidian glass #0b1120
+	borderCol := color.NRGBA{R: 71, G: 85, B: 105, A: 195}
+	orbCol := color.NRGBA{R: 100, G: 116, B: 139, A: 255}
+	haloCol := color.NRGBA{}
+	waveCol := color.NRGBA{R: 100, G: 116, B: 139, A: 195}
+
+	switch {
+	case st.Speaking:
+		borderCol = color.NRGBA{R: 56, G: 189, B: 248, A: 225}
+		orbCol = color.NRGBA{R: 56, G: 189, B: 248, A: 255}
+		haloCol = color.NRGBA{R: 56, G: 189, B: 248, A: 84}
+		waveCol = color.NRGBA{R: 125, G: 211, B: 252, A: 245}
+	case st.SubloopLive && st.Recording:
+		borderCol = color.NRGBA{R: 168, G: 85, B: 247, A: 225}
+		orbCol = color.NRGBA{R: 192, G: 132, B: 252, A: 255}
+		haloCol = color.NRGBA{R: 168, G: 85, B: 247, A: 84}
+		waveCol = color.NRGBA{R: 216, G: 180, B: 254, A: 245}
+	case st.Recording:
+		borderCol = color.NRGBA{R: 16, G: 185, B: 129, A: 220}
+		orbCol = color.NRGBA{R: 16, G: 185, B: 129, A: 255}
+		haloCol = color.NRGBA{R: 16, G: 185, B: 129, A: 82}
+		waveCol = color.NRGBA{R: 52, G: 211, B: 153, A: 245}
+	case st.VoiceActive && st.Muted:
+		borderCol = color.NRGBA{R: 245, G: 158, B: 11, A: 205}
+		orbCol = color.NRGBA{R: 245, G: 158, B: 11, A: 255}
+		waveCol = color.NRGBA{R: 251, G: 191, B: 36, A: 210}
+	case st.Working:
+		borderCol = color.NRGBA{R: 129, G: 140, B: 248, A: 215}
+		orbCol = color.NRGBA{R: 129, G: 140, B: 248, A: 255}
+		haloCol = color.NRGBA{R: 129, G: 140, B: 248, A: 72}
+		waveCol = color.NRGBA{R: 165, G: 180, B: 252, A: 235}
 	}
 
-	var cmds []textCmd
-	if statusStartX < leftLimitX {
-		cmds = append(cmds, textCmd{
-			font:  fontTitle,
-			text:  "Skydive · " + headerStatus,
-			rect:  image.Rect(statusStartX, 0, leftLimitX, topH),
-			flags: dtLeft | dtVCenter | dtSingleLine | dtEndEllipsis | dtNoPrefix,
-			col:   color.NRGBA{R: 241, G: 245, B: 249, A: 255},
-		})
-	}
-	if !hushRect.Empty() {
-		cmds = append(cmds, textCmd{
-			font:  fontBtn,
-			text:  "停止播报",
-			rect:  hushRect,
-			flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
-			col:   color.NRGBA{R: 240, G: 249, B: 255, A: 255},
-		})
-	}
-	cmds = append(cmds,
-		textCmd{
-			font:  fontBtn,
-			text:  micLabel,
-			rect:  micRect,
-			flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
-			col:   color.NRGBA{R: 255, G: 255, B: 255, A: 255},
-		},
-		textCmd{
-			font:  fontClose,
-			text:  "×",
-			rect:  image.Rect(closeRect.Min.X, closeRect.Min.Y-sc(1), closeRect.Max.X, closeRect.Max.Y-sc(1)),
-			flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
-			col:   color.NRGBA{R: 226, G: 232, B: 240, A: 245},
-		},
-	)
+	paintOrbAndWave := func(bgra []byte, w, h, startX, centerY int) int {
+		dotR := float64(sc(4.8))
+		dotCX := float64(startX) + dotR + float64(sc(2))
+		dotCY := float64(centerY)
+		if haloCol.A > 0 {
+			pulseR := dotR + float64(sc(3.2)) + float64(sc(2.2))*0.5*(1+math.Sin(phase*1.3))
+			hudFillCircleBGRA(bgra, w, h, dotCX, dotCY, pulseR, haloCol)
+		}
+		hudFillCircleBGRA(bgra, w, h, dotCX, dotCY, dotR, orbCol)
+		curX := int(math.Round(dotCX+dotR)) + sc(8)
 
-	curY := topH + sc(1) + sc(8)
-	if heardLine != "" {
-		cmds = append(cmds, textCmd{
-			font:  fontSub,
-			text:  "你: " + heardLine,
-			rect:  image.Rect(padX, curY, cardW-padX, curY+sc(18)),
-			flags: dtLeft | dtVCenter | dtSingleLine | dtEndEllipsis | dtNoPrefix,
-			col:   color.NRGBA{R: 148, G: 163, B: 184, A: 240},
-		})
-		curY += heardBlockH
+		if st.Recording || st.Speaking || st.Working {
+			// 7-bar symmetric rounded voice capsule visualizer
+			const numBars = 7
+			barW := max(2, sc(2.6))
+			barGap := max(2, sc(2.2))
+			maxBarH := sc(18)
+			minBarH := sc(4)
+			env := [numBars]float64{0.36, 0.64, 0.88, 1.0, 0.88, 0.64, 0.36}
+			freqs := [numBars]float64{1.15, 1.55, 1.95, 2.30, 1.85, 1.45, 1.10}
+			for b := 0; b < numBars; b++ {
+				osc := 0.5 + 0.5*math.Sin(phase*freqs[b]+float64(b)*0.72)
+				amp := energy * env[b] * (0.48 + 0.52*osc)
+				bh := max(minBarH, min(maxBarH, int(math.Round(float64(minBarH)+float64(maxBarH-minBarH)*amp))))
+				bx := curX + b*(barW+barGap)
+				by := centerY - bh/2
+				col := waveCol
+				if energy < 0.11 && !st.Speaking {
+					col = color.NRGBA{R: 71, G: 85, B: 105, A: 195}
+				}
+				hudFillRoundedRectBGRA(bgra, w, h, image.Rect(bx, by, bx+barW, by+bh), float64(barW)*0.5, col, color.NRGBA{}, 0)
+			}
+			curX += numBars*(barW+barGap) + sc(6)
+		}
+		return curX
 	}
 
-	replyCol := color.NRGBA{R: 248, G: 250, B: 252, A: 255}
-	if isPlaceholder {
-		replyCol = color.NRGBA{R: 148, G: 163, B: 184, A: 225}
-	}
-	cmds = append(cmds, textCmd{
-		font:  fontBody,
-		text:  replyText,
-		rect:  image.Rect(padX, curY, cardW-padX, curY+replyH),
-		flags: dtLeft | dtWordBreak | dtEditControl | dtEndEllipsis | dtNoPrefix,
-		col:   replyCol,
-	})
-
-	// Composite each text item via a single reusable black mask DIB so glyph alpha is 100% hole-free.
-	var maskBI wBitmapInfo
-	maskBI.BmiHeader.BiSize = uint32(unsafe.Sizeof(maskBI.BmiHeader))
-	maskBI.BmiHeader.BiWidth = int32(cardW)
-	maskBI.BmiHeader.BiHeight = -int32(cardH)
-	maskBI.BmiHeader.BiPlanes = 1
-	maskBI.BmiHeader.BiBitCount = 32
-	var maskBits unsafe.Pointer
-	maskDIB, _, _ := pCreateDIBSection.Call(memDC, uintptr(unsafe.Pointer(&maskBI)), 0, uintptr(unsafe.Pointer(&maskBits)), 0, 0)
-	if maskDIB != 0 && maskBits != nil {
+	compositeTextCommands := func(bgra []byte, w, h int, cmds []textCmd) {
+		var maskBI wBitmapInfo
+		maskBI.BmiHeader.BiSize = uint32(unsafe.Sizeof(maskBI.BmiHeader))
+		maskBI.BmiHeader.BiWidth = int32(w)
+		maskBI.BmiHeader.BiHeight = -int32(h)
+		maskBI.BmiHeader.BiPlanes = 1
+		maskBI.BmiHeader.BiBitCount = 32
+		var maskBits unsafe.Pointer
+		maskDIB, _, _ := pCreateDIBSection.Call(memDC, uintptr(unsafe.Pointer(&maskBI)), 0, uintptr(unsafe.Pointer(&maskBits)), 0, 0)
+		if maskDIB == 0 || maskBits == nil {
+			return
+		}
 		defer pDeleteObject.Call(maskDIB)
 		oldBmp, _, _ := pSelectObject.Call(memDC, maskDIB)
 		defer pSelectObject.Call(memDC, oldBmp)
 
-		_, _, _ = pSetBkMode.Call(memDC, 1)            // TRANSPARENT
-		_, _, _ = pSetTextColor.Call(memDC, 0x00FFFFFF) // Pure white on black -> channel value == alpha coverage!
-		maskSlice := unsafe.Slice((*byte)(maskBits), cardW*cardH*4)
+		_, _, _ = pSetBkMode.Call(memDC, 1)             // TRANSPARENT
+		_, _, _ = pSetTextColor.Call(memDC, 0x00FFFFFF) // White on black -> luminance == glyph coverage
+		maskSlice := unsafe.Slice((*byte)(maskBits), w*h*4)
 
 		for _, tc := range cmds {
 			if tc.font == 0 || tc.text == "" || tc.rect.Empty() {
 				continue
 			}
-			rc := tc.rect.Intersect(image.Rect(0, 0, cardW, cardH))
+			rc := tc.rect.Intersect(image.Rect(0, 0, w, h))
 			if rc.Empty() {
 				continue
 			}
-			// Clear only the target bounding box in maskSlice
 			for y := rc.Min.Y; y < rc.Max.Y; y++ {
-				rowStart := (y*cardW + rc.Min.X) * 4
-				rowEnd := (y*cardW + rc.Max.X) * 4
-				clear(maskSlice[rowStart:rowEnd])
+				clear(maskSlice[(y*w+rc.Min.X)*4 : (y*w+rc.Max.X)*4])
 			}
 			oldF, _, _ := pSelectObject.Call(memDC, tc.font)
 			u16 := utf16.Encode([]rune(tc.text + "\x00"))
@@ -860,10 +934,9 @@ func RenderHUDSurfaceBGRA(st HUDState, dpi int, hoverZone, pressedZone int) ([]b
 			_, _, _ = pSelectObject.Call(memDC, oldF)
 
 			for y := rc.Min.Y; y < rc.Max.Y; y++ {
-				base := y * cardW * 4
+				base := y * w * 4
 				for x := rc.Min.X; x < rc.Max.X; x++ {
 					i := base + x*4
-					// Max RGB luminance from GDI antialiased glyph
 					cov := max(maskSlice[i], maskSlice[i+1], maskSlice[i+2])
 					if cov == 0 {
 						continue
@@ -878,6 +951,404 @@ func RenderHUDSurfaceBGRA(st HUDState, dpi int, hoverZone, pressedZone int) ([]b
 		}
 	}
 
+	// ============================================================================
+	// MODE A: COMPACT CAPSULE PILL (Sleek ChatGPT-style bottom-center voice pill)
+	// ============================================================================
+	if st.Compact {
+		pillW := sc(412)
+		pillH := sc(48)
+		padX := sc(14)
+		bgra := make([]byte, pillW*pillH*4)
+
+		hudFillRoundedRectBGRA(bgra, pillW, pillH, image.Rect(0, 0, pillW, pillH), float64(pillH)*0.5, bgCol, borderCol, float64(sc(1.3)))
+
+		btnSz := sc(26)
+		btnY := (pillH - btnSz) / 2
+		closeX := pillW - padX - btnSz
+		closeRect := image.Rect(closeX, btnY, closeX+btnSz, btnY+btnSz)
+
+		compX := closeX - sc(5) - btnSz
+		compRect := image.Rect(compX, btnY, compX+btnSz, btnY+btnSz)
+
+		micW := sc(84)
+		micH := sc(28)
+		micY := (pillH - micH) / 2
+		micX := compX - sc(6) - micW
+		micRect := image.Rect(micX, micY, micX+micW, micY+micH)
+
+		var hushRect image.Rectangle
+		leftLimitX := micX - sc(8)
+		if st.Speaking {
+			hushW := sc(52)
+			hushX := micX - sc(5) - hushW
+			hushRect = image.Rect(hushX, micY, hushX+hushW, micY+micH)
+			leftLimitX = hushX - sc(8)
+		}
+
+		layout := hudHitLayout{
+			Width:      pillW,
+			Height:     pillH,
+			MicBtn:     micRect,
+			HushBtn:    hushRect,
+			CloseBtn:   closeRect,
+			CompactBtn: compRect,
+		}
+
+		// Paint pill buttons
+		closeBg := color.NRGBA{R: 30, G: 41, B: 59, A: 185}
+		if hoverZone == hudZoneCloseBtn {
+			closeBg = color.NRGBA{R: 239, G: 68, B: 68, A: 230}
+		}
+		hudFillRoundedRectBGRA(bgra, pillW, pillH, closeRect, float64(btnSz)*0.5, closeBg, color.NRGBA{}, 0)
+
+		compBg := color.NRGBA{R: 30, G: 41, B: 59, A: 185}
+		if hoverZone == hudZoneCompactBtn {
+			compBg = color.NRGBA{R: 51, G: 65, B: 85, A: 235}
+		}
+		hudFillRoundedRectBGRA(bgra, pillW, pillH, compRect, float64(btnSz)*0.5, compBg, color.NRGBA{}, 0)
+
+		if !hushRect.Empty() {
+			hushBg := color.NRGBA{R: 14, G: 116, B: 144, A: 230}
+			if hoverZone == hudZoneHushBtn {
+				hushBg = color.NRGBA{R: 8, G: 145, B: 178, A: 248}
+			}
+			hudFillRoundedRectBGRA(bgra, pillW, pillH, hushRect, float64(micH)*0.5, hushBg, color.NRGBA{R: 56, G: 189, B: 248, A: 185}, float64(sc(1)))
+		}
+
+		micLabel := "开启录音"
+		micBg := color.NRGBA{R: 37, G: 99, B: 235, A: 230}
+		micBorder := color.NRGBA{R: 96, G: 165, B: 250, A: 195}
+		if st.Recording {
+			micLabel = "● 录音中"
+			micBg = color.NRGBA{R: 22, G: 163, B: 74, A: 235}
+			micBorder = color.NRGBA{R: 74, G: 222, B: 128, A: 205}
+			if hoverZone == hudZoneMicBtn {
+				micBg = color.NRGBA{R: 34, G: 197, B: 94, A: 248}
+			}
+		} else if hoverZone == hudZoneMicBtn {
+			micBg = color.NRGBA{R: 59, G: 130, B: 246, A: 248}
+		}
+		hudFillRoundedRectBGRA(bgra, pillW, pillH, micRect, float64(micH)*0.5, micBg, micBorder, float64(sc(1)))
+
+		textStartX := paintOrbAndWave(bgra, pillW, pillH, padX, pillH/2)
+		pillText := cmp.Or(strings.TrimSpace(st.StatusLabel), "Skydive")
+		if rep := strings.TrimSpace(st.ModelReply); rep != "" && st.Speaking {
+			pillText = rep
+		}
+
+		var cmds []textCmd
+		if textStartX < leftLimitX {
+			cmds = append(cmds, textCmd{
+				font:  fontTitle,
+				text:  pillText,
+				rect:  image.Rect(textStartX, 0, leftLimitX, pillH),
+				flags: dtLeft | dtVCenter | dtSingleLine | dtEndEllipsis | dtNoPrefix,
+				col:   color.NRGBA{R: 241, G: 245, B: 249, A: 255},
+			})
+		}
+		if !hushRect.Empty() {
+			cmds = append(cmds, textCmd{
+				font:  fontBtn,
+				text:  "打断",
+				rect:  hushRect,
+				flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
+				col:   color.NRGBA{R: 240, G: 249, B: 255, A: 255},
+			})
+		}
+		cmds = append(cmds,
+			textCmd{
+				font:  fontBtn,
+				text:  micLabel,
+				rect:  micRect,
+				flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
+				col:   color.NRGBA{R: 255, G: 255, B: 255, A: 255},
+			},
+			textCmd{
+				font:  fontBtn,
+				text:  "▲",
+				rect:  compRect,
+				flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
+				col:   color.NRGBA{R: 203, G: 213, B: 225, A: 245},
+			},
+			textCmd{
+				font:  fontIcon,
+				text:  "×",
+				rect:  image.Rect(closeRect.Min.X, closeRect.Min.Y-sc(1), closeRect.Max.X, closeRect.Max.Y-sc(1)),
+				flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
+				col:   color.NRGBA{R: 226, G: 232, B: 240, A: 245},
+			},
+		)
+		compositeTextCommands(bgra, pillW, pillH, cmds)
+		return bgra, pillW, pillH, layout
+	}
+
+	// ============================================================================
+	// MODE B: EXPANDED COMPANION CARD (492px @ 96 DPI — zero header truncation)
+	// ============================================================================
+	cardW := sc(492)
+	padX := sc(14)
+	topH := sc(46)
+	radius := float64(sc(14))
+
+	replyText := strings.TrimSpace(st.ModelReply)
+	isPlaceholder := false
+	if replyText == "" {
+		isPlaceholder = true
+		switch {
+		case st.SubloopLive && st.Recording:
+			replyText = "全双工实时会话已开启 — 直接开口说话，边听边看屏幕即时闭环执行。"
+		case st.Recording && st.MCPListening:
+			replyText = "MCP 实时监听已就绪 — 请直接说出指令，说完即刻连同当前桌面画面回传模型。"
+		case st.Recording:
+			replyText = "麦克风已就绪（声纹防串音已启用）— 请在对话端发起语音指令，双击空白处可收起为胶囊。"
+		default:
+			replyText = "点击右上角「开启录音」（或按快捷键 Alt+Shift+S）即可开启桌面实时语音。"
+		}
+	}
+	if runes := []rune(replyText); len(runes) > 380 {
+		replyText = string(runes[:377]) + "..."
+	}
+
+	heardLine := normalizeHeardDisplayLine(st.LastHeardSummary, st.VoiceSimilarity)
+
+	textAvailW := cardW - padX*2
+	replyUTF16 := utf16.Encode([]rune(replyText + "\x00"))
+	calcRc := wRect{Left: 0, Top: 0, Right: int32(textAvailW), Bottom: int32(sc(420))}
+	if fontBody != 0 {
+		oldF, _, _ := pSelectObject.Call(memDC, fontBody)
+		_, _, _ = pDrawTextW.Call(memDC, uintptr(unsafe.Pointer(&replyUTF16[0])), ^uintptr(0), uintptr(unsafe.Pointer(&calcRc)), dtWordBreak|dtEditControl|dtNoPrefix|dtCalcRect)
+		_, _, _ = pSelectObject.Call(memDC, oldF)
+	}
+	replyH := int(calcRc.Bottom - calcRc.Top)
+	minReplyH := sc(38)
+	maxReplyH := sc(184)
+	replyH = max(minReplyH, min(maxReplyH, replyH+sc(4)))
+
+	heardBlockH := 0
+	if heardLine != "" {
+		heardBlockH = sc(24)
+	}
+	cardH := topH + sc(1) + heardBlockH + sc(10) + replyH + sc(12)
+	bgra := make([]byte, cardW*cardH*4)
+
+	// 1. Paint obsidian glass card + crisp state-tinted border + subtle top specular inner highlight
+	hudFillRoundedRectBGRA(bgra, cardW, cardH, image.Rect(0, 0, cardW, cardH), radius, bgCol, borderCol, float64(sc(1.25)))
+	hudBlendRectBGRA(bgra, cardW, cardH, image.Rect(padX, topH, cardW-padX, topH+max(1, sc(1))), color.NRGBA{R: 51, G: 65, B: 85, A: 145})
+
+	// 2. Right-side header controls (right-to-left: [×] Close, [▼] Collapse, [🎙/●] Mic Pill, optional [打断] or [⚡ 实时])
+	iconSz := sc(26)
+	iconY := (topH - iconSz) / 2
+	closeX := cardW - padX - iconSz
+	closeRect := image.Rect(closeX, iconY, closeX+iconSz, iconY+iconSz)
+
+	compX := closeX - sc(5) - iconSz
+	compRect := image.Rect(compX, iconY, compX+iconSz, iconY+iconSz)
+
+	micBtnW := sc(96)
+	micBtnH := sc(28)
+	micBtnY := (topH - micBtnH) / 2
+	micBtnX := compX - sc(6) - micBtnW
+	micRect := image.Rect(micBtnX, micBtnY, micBtnX+micBtnW, micBtnY+micBtnH)
+
+	var hushRect, autoRect image.Rectangle
+	leftLimitX := micBtnX - sc(8)
+	if st.Speaking {
+		hushW := sc(62)
+		hushX := micBtnX - sc(6) - hushW
+		hushRect = image.Rect(hushX, micBtnY, hushX+hushW, micBtnY+micBtnH)
+		leftLimitX = hushX - sc(8)
+	} else if st.SubloopReady {
+		autoW := sc(66)
+		autoX := micBtnX - sc(6) - autoW
+		autoRect = image.Rect(autoX, micBtnY, autoX+autoW, micBtnY+micBtnH)
+		leftLimitX = autoX - sc(8)
+	}
+
+	layout := hudHitLayout{
+		Width:      cardW,
+		Height:     cardH,
+		MicBtn:     micRect,
+		HushBtn:    hushRect,
+		CloseBtn:   closeRect,
+		CompactBtn: compRect,
+		AutoBtn:    autoRect,
+	}
+
+	// Paint Close [×] & Collapse [▼] buttons
+	closeBg := color.NRGBA{R: 30, G: 41, B: 59, A: 185}
+	if hoverZone == hudZoneCloseBtn {
+		closeBg = color.NRGBA{R: 239, G: 68, B: 68, A: 228}
+	}
+	hudFillRoundedRectBGRA(bgra, cardW, cardH, closeRect, float64(sc(7)), closeBg, color.NRGBA{}, 0)
+
+	compBg := color.NRGBA{R: 30, G: 41, B: 59, A: 185}
+	if hoverZone == hudZoneCompactBtn {
+		compBg = color.NRGBA{R: 51, G: 65, B: 85, A: 235}
+	}
+	hudFillRoundedRectBGRA(bgra, cardW, cardH, compRect, float64(sc(7)), compBg, color.NRGBA{}, 0)
+
+	// Paint optional Hush [打断] button
+	if !hushRect.Empty() {
+		hushBg := color.NRGBA{R: 14, G: 116, B: 144, A: 228}
+		if hoverZone == hudZoneHushBtn {
+			hushBg = color.NRGBA{R: 8, G: 145, B: 178, A: 248}
+		}
+		hudFillRoundedRectBGRA(bgra, cardW, cardH, hushRect, float64(micBtnH)*0.5, hushBg, color.NRGBA{R: 56, G: 189, B: 248, A: 185}, float64(sc(1)))
+	}
+
+	// Paint optional Autonomous Full-Duplex [⚡ 实时] toggle button when configured/detected
+	if !autoRect.Empty() {
+		autoBg := color.NRGBA{R: 51, G: 65, B: 85, A: 205}
+		autoBorder := color.NRGBA{R: 148, G: 163, B: 184, A: 165}
+		if st.SubloopLive {
+			autoBg = color.NRGBA{R: 126, G: 34, B: 206, A: 235}
+			autoBorder = color.NRGBA{R: 216, G: 180, B: 254, A: 210}
+			if hoverZone == hudZoneAutoBtn {
+				autoBg = color.NRGBA{R: 147, G: 51, B: 234, A: 248}
+			}
+		} else if hoverZone == hudZoneAutoBtn {
+			autoBg = color.NRGBA{R: 71, G: 85, B: 105, A: 235}
+		}
+		hudFillRoundedRectBGRA(bgra, cardW, cardH, autoRect, float64(micBtnH)*0.5, autoBg, autoBorder, float64(sc(1)))
+	}
+
+	// Paint Recording Toggle Pill ([● 结束录音] vs [开启录音])
+	var micBg, micBorder color.NRGBA
+	micLabel := "开启录音"
+	if st.Recording {
+		micLabel = "● 结束录音"
+		micBg = color.NRGBA{R: 22, G: 163, B: 74, A: 235}
+		micBorder = color.NRGBA{R: 74, G: 222, B: 128, A: 205}
+		if pressedZone == hudZoneMicBtn {
+			micBg = color.NRGBA{R: 21, G: 128, B: 61, A: 250}
+		} else if hoverZone == hudZoneMicBtn {
+			micBg = color.NRGBA{R: 34, G: 197, B: 94, A: 246}
+		}
+	} else {
+		micBg = color.NRGBA{R: 37, G: 99, B: 235, A: 228}
+		micBorder = color.NRGBA{R: 96, G: 165, B: 250, A: 195}
+		if pressedZone == hudZoneMicBtn {
+			micBg = color.NRGBA{R: 29, G: 78, B: 216, A: 250}
+		} else if hoverZone == hudZoneMicBtn {
+			micBg = color.NRGBA{R: 59, G: 130, B: 246, A: 246}
+		}
+	}
+	hudFillRoundedRectBGRA(bgra, cardW, cardH, micRect, float64(micBtnH)*0.5, micBg, micBorder, float64(sc(1)))
+
+	// 3. Left Header: Animated Glowing Orb + 7-Bar Waveform + Crisp Status + Voiceprint Badge
+	statusStartX := paintOrbAndWave(bgra, cardW, cardH, padX, topH/2)
+	headerStatus := cmp.Or(strings.TrimSpace(st.StatusLabel), "Skydive")
+
+	var badgeRect image.Rectangle
+	if st.VoiceLockActive && (st.Recording || st.Speaking) {
+		badgeW := sc(48)
+		badgeH := sc(19)
+		if statusStartX+sc(96)+badgeW < leftLimitX {
+			badgeX := leftLimitX - badgeW
+			badgeY := (topH - badgeH) / 2
+			badgeRect = image.Rect(badgeX, badgeY, badgeX+badgeW, badgeY+badgeH)
+			hudFillRoundedRectBGRA(bgra, cardW, cardH, badgeRect, float64(badgeH)*0.5,
+				color.NRGBA{R: 6, G: 78, B: 59, A: 220},
+				color.NRGBA{R: 52, G: 211, B: 153, A: 175},
+				float64(sc(1)))
+			leftLimitX = badgeX - sc(6)
+		}
+	}
+
+	var cmds []textCmd
+	if statusStartX < leftLimitX {
+		cmds = append(cmds, textCmd{
+			font:  fontTitle,
+			text:  headerStatus,
+			rect:  image.Rect(statusStartX, 0, leftLimitX, topH),
+			flags: dtLeft | dtVCenter | dtSingleLine | dtEndEllipsis | dtNoPrefix,
+			col:   color.NRGBA{R: 241, G: 245, B: 249, A: 255},
+		})
+	}
+	if !badgeRect.Empty() {
+		cmds = append(cmds, textCmd{
+			font:  fontBadge,
+			text:  "声纹锁",
+			rect:  badgeRect,
+			flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
+			col:   color.NRGBA{R: 167, G: 243, B: 208, A: 255},
+		})
+	}
+	if !hushRect.Empty() {
+		cmds = append(cmds, textCmd{
+			font:  fontBtn,
+			text:  "⏹ 打断",
+			rect:  hushRect,
+			flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
+			col:   color.NRGBA{R: 240, G: 249, B: 255, A: 255},
+		})
+	}
+	if !autoRect.Empty() {
+		autoLbl := "⚡ 实时"
+		if st.SubloopLive {
+			autoLbl = "⚡ 实时中"
+		}
+		cmds = append(cmds, textCmd{
+			font:  fontBtn,
+			text:  autoLbl,
+			rect:  autoRect,
+			flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
+			col:   color.NRGBA{R: 248, G: 250, B: 252, A: 255},
+		})
+	}
+	cmds = append(cmds,
+		textCmd{
+			font:  fontBtn,
+			text:  micLabel,
+			rect:  micRect,
+			flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
+			col:   color.NRGBA{R: 255, G: 255, B: 255, A: 255},
+		},
+		textCmd{
+			font:  fontBtn,
+			text:  "▼",
+			rect:  compRect,
+			flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
+			col:   color.NRGBA{R: 203, G: 213, B: 225, A: 245},
+		},
+		textCmd{
+			font:  fontIcon,
+			text:  "×",
+			rect:  image.Rect(closeRect.Min.X, closeRect.Min.Y-sc(1), closeRect.Max.X, closeRect.Max.Y-sc(1)),
+			flags: dtCenter | dtVCenter | dtSingleLine | dtNoPrefix,
+			col:   color.NRGBA{R: 226, G: 232, B: 240, A: 245},
+		},
+	)
+
+	curY := topH + sc(1) + sc(8)
+	if heardLine != "" {
+		pillRc := image.Rect(padX, curY, cardW-padX, curY+sc(20))
+		hudFillRoundedRectBGRA(bgra, cardW, cardH, pillRc, float64(sc(6)),
+			color.NRGBA{R: 30, G: 41, B: 59, A: 210},
+			color.NRGBA{}, 0)
+		cmds = append(cmds, textCmd{
+			font:  fontSub,
+			text:  "你 · " + heardLine,
+			rect:  image.Rect(padX+sc(8), curY, cardW-padX-sc(8), curY+sc(20)),
+			flags: dtLeft | dtVCenter | dtSingleLine | dtEndEllipsis | dtNoPrefix,
+			col:   color.NRGBA{R: 186, G: 230, B: 253, A: 245},
+		})
+		curY += heardBlockH
+	}
+
+	replyCol := color.NRGBA{R: 248, G: 250, B: 252, A: 255}
+	if isPlaceholder {
+		replyCol = color.NRGBA{R: 148, G: 163, B: 184, A: 230}
+	}
+	cmds = append(cmds, textCmd{
+		font:  fontBody,
+		text:  replyText,
+		rect:  image.Rect(padX, curY, cardW-padX, curY+replyH),
+		flags: dtLeft | dtWordBreak | dtEditControl | dtEndEllipsis | dtNoPrefix,
+		col:   replyCol,
+	})
+
+	compositeTextCommands(bgra, cardW, cardH, cmds)
 	return bgra, cardW, cardH, layout
 }
 

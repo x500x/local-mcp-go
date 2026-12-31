@@ -90,4 +90,48 @@ func TestRenderHUDSurfaceBGRAAndHitTesting(t *testing.T) {
 	if isPointOnHUDWindow(500, 500) {
 		t.Fatalf("expected point outside HUD screen bounds not to match")
 	}
+
+	// Verify Compact Capsule Pill Mode (st.Compact=true) and Autonomous Mode button hit-testing + heard display normalization.
+	if gotHeard := normalizeHeardDisplayLine("[voice 1.3s]", 0.892); gotHeard != "语音 1.3秒 · 声纹 89%" {
+		t.Fatalf("expected normalized Chinese heard summary '语音 1.3秒 · 声纹 89%%', got %q", gotHeard)
+	}
+	pillState := HUDState{
+		Enabled:     true,
+		Visible:     true,
+		Compact:     true,
+		Recording:   true,
+		VoiceActive: true,
+		Speaking:    true,
+		SpeakLevel:  0.65,
+		StatusLabel: "正在语音播报",
+		ModelReply:  "正在打开任务管理器",
+	}
+	bgraPill, wPill, hPill, layoutPill := RenderHUDSurfaceBGRA(pillState, 96, hudZoneCompactBtn, hudZoneNone)
+	if len(bgraPill) != wPill*hPill*4 || hPill != 48 || wPill < 380 {
+		t.Fatalf("unexpected compact capsule pill dimensions: %dx%d", wPill, hPill)
+	}
+	if bgraPill[3] != 0 {
+		t.Fatalf("expected capsule pill corner (0,0) alpha=0, got %d", bgraPill[3])
+	}
+	compMid := layoutPill.CompactBtn.Min.Add(layoutPill.CompactBtn.Max).Div(2)
+	if got := layoutPill.hitZone(compMid.X, compMid.Y); got != hudZoneCompactBtn {
+		t.Fatalf("expected CompactBtn center -> hudZoneCompactBtn, got %d", got)
+	}
+
+	autoCardState := HUDState{
+		Enabled:      true,
+		Visible:      true,
+		Recording:    true,
+		SubloopReady: true,
+		SubloopLive:  true,
+		StatusLabel:  "实时全双工对话中",
+	}
+	_, _, _, layoutAuto := RenderHUDSurfaceBGRA(autoCardState, 96, hudZoneAutoBtn, hudZoneNone)
+	if layoutAuto.AutoBtn.Empty() {
+		t.Fatalf("expected AutoBtn ([⚡ 实时中]) to be rendered when SubloopReady=true and Speaking=false")
+	}
+	autoMid := layoutAuto.AutoBtn.Min.Add(layoutAuto.AutoBtn.Max).Div(2)
+	if got := layoutAuto.hitZone(autoMid.X, autoMid.Y); got != hudZoneAutoBtn {
+		t.Fatalf("expected AutoBtn center -> hudZoneAutoBtn, got %d", got)
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -91,9 +92,10 @@ type persistedVoiceprint struct {
 
 // VoiceprintStore manages the local speaker timbre profile on disk (<artifactDir>/skydive-voiceprint.json).
 type VoiceprintStore struct {
-	mu   sync.RWMutex
-	path string
-	data persistedVoiceprint
+	mu       sync.RWMutex
+	path     string
+	data     persistedVoiceprint
+	enrolled atomic.Bool
 }
 
 // NewVoiceprintStore loads or initializes a VoiceprintStore under artifactDir.
@@ -135,6 +137,7 @@ func (s *VoiceprintStore) load() {
 	}
 	s.mu.Lock()
 	s.data = pv
+	s.enrolled.Store(true)
 	s.mu.Unlock()
 }
 
@@ -175,6 +178,11 @@ func (s *VoiceprintStore) Status() VoiceprintStatus {
 	}
 }
 
+// IsEnrolled reports without acquiring any mutex whether an enrolled speaker voiceprint profile is loaded.
+func (s *VoiceprintStore) IsEnrolled() bool {
+	return s != nil && s.enrolled.Load()
+}
+
 // Clear removes the stored speaker voiceprint from memory and disk.
 func (s *VoiceprintStore) Clear() error {
 	if s == nil {
@@ -182,6 +190,7 @@ func (s *VoiceprintStore) Clear() error {
 	}
 	s.mu.Lock()
 	s.data = persistedVoiceprint{}
+	s.enrolled.Store(false)
 	p := s.path
 	s.mu.Unlock()
 	if p != "" {
@@ -259,6 +268,7 @@ func (s *VoiceprintStore) EnrollPCM16K(pcm16k []byte, appendSample bool) (Voicep
 	if err := s.saveLocked(); err != nil {
 		return VoiceprintStatus{}, err
 	}
+	s.enrolled.Store(true)
 	return VoiceprintStatus{
 		Enrolled:       true,
 		SampleCount:    s.data.SampleCount,
@@ -356,6 +366,7 @@ type AudioGuard struct {
 	sysSuppressed int64
 
 	lastSim        float64
+	lastSimBits    atomic.Uint64
 	lastPassed     *bool
 	lastReason     string
 	acceptedCount  int64
@@ -406,6 +417,41 @@ func (g *AudioGuard) currentConfig() AudioGuardConfig {
 		VoiceThreshold:   DefaultVoiceThreshold,
 		SystemAudioGuard: true,
 	}
+}
+
+// IsVoiceLockActive reports lock-freely (zero mutexes, zero COM calls) whether Speaker Lock is both enabled and enrolled.
+func (g *AudioGuard) IsVoiceLockActive() bool {
+	if g == nil || g.store == nil || !g.store.IsEnrolled() {
+		return false
+	}
+	return g.currentConfig().VoiceLock
+}
+
+// LastSimilarity returns the most recently evaluated voiceprint cosine similarity [0, 1] without acquiring any mutex.
+func (g *AudioGuard) LastSimilarity() float64 {
+	if g == nil {
+		return 0
+	}
+	return math.Float64frombits(g.lastSimBits.Load())
+}
+
+// MatchBargeInPCM16K evaluates a short (~240ms+) voiced 16 kHz mono s16le probe during active TTS playback
+// so an enrolled user's voice can interrupt speaker TTS immediately even before acoustic echoLearn finishes.
+func (g *AudioGuard) MatchBargeInPCM16K(pcm16k []byte) (similarity float64, matched bool) {
+	if !g.IsVoiceLockActive() || len(pcm16k) == 0 {
+		return 0, false
+	}
+	cfg := g.currentConfig()
+	sim, ok := g.store.MatchPCM16K(pcm16k)
+	if !ok {
+		return 0, false
+	}
+	need := max(0.72, cfg.VoiceThreshold)
+	if sim < need {
+		return sim, false
+	}
+	g.lastSimBits.Store(math.Float64bits(sim))
+	return sim, true
 }
 
 // Telemetry returns a thread-safe snapshot of Speaker Lock and System Audio Guard metrics.
@@ -647,6 +693,7 @@ func (g *AudioGuard) filterWebRTCFrame48K(pcm48k, pcm16k []byte, rms, threshold 
 			passed := sim >= threshold
 			g.mu.Lock()
 			g.lastSim = sim
+			g.lastSimBits.Store(math.Float64bits(sim))
 			g.lastPassed = &passed
 			if passed {
 				g.acceptedCount++
@@ -746,6 +793,7 @@ func (g *AudioGuard) FilterLiveStream16K(pcm16k []byte, now time.Time) [][]byte 
 			passed := sim >= effThreshold
 			g.mu.Lock()
 			g.lastSim = sim
+			g.lastSimBits.Store(math.Float64bits(sim))
 			g.lastPassed = &passed
 			if passed {
 				g.acceptedCount++
@@ -799,6 +847,7 @@ func (g *AudioGuard) VerifyUtterancePCM16K(pcm16k []byte) (allowed bool, similar
 	}
 	passed := !cfg.VoiceLock || sim >= effThreshold
 	g.lastSim = sim
+	g.lastSimBits.Store(math.Float64bits(sim))
 	g.lastPassed = &passed
 	if passed {
 		g.acceptedCount++

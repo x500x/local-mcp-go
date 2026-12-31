@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/x500x/local-mcp-go/internal/skydive/driver"
@@ -77,48 +78,48 @@ type Settings struct {
 
 // Snapshot represents the full observable state of the Skydive manager.
 type Snapshot struct {
-	Available       bool                `json:"available"`
-	WebRTCSupported bool                `json:"webrtcSupported"`
-	Platform        string              `json:"platform"`
-	Seq             int64               `json:"seq"`
-	SessionID       string              `json:"sessionId,omitempty"`
-	State           string              `json:"state"`
-	Reason          string              `json:"reason,omitempty"`
-	Error           string              `json:"error,omitempty"`
-	Label           string              `json:"label,omitempty"`
-	Prompt          string              `json:"prompt,omitempty"`
-	LastHeard       string              `json:"lastHeard,omitempty"`
-	Voice           bool                `json:"voice"`
-	Muted           bool                `json:"muted"`
-	MicLevel        float64             `json:"micLevel"`
-	McpDirectReady     bool             `json:"mcpDirectReady"`
-	McpVoiceReady      bool             `json:"mcpVoiceReady"`
-	DirectVoice        bool             `json:"directVoice"`
-	QueuedUtterances   int              `json:"queuedUtterances,omitempty"`
-	LatestUtteranceSeq int64            `json:"latestUtteranceSeq,omitempty"`
-	ModeHint           string           `json:"modeHint,omitempty"`
-	HUD                HUDState         `json:"hud"`
-	Voiceprint         VoiceprintStatus `json:"voiceprint"`
-	AudioGuard      AudioGuardTelemetry `json:"audioGuard"`
-	MicHealth       MicHardwareHealth   `json:"micHealth"`
-	ActiveModel     string              `json:"activeModel,omitempty"`
-	ActiveMode      string              `json:"activeMode,omitempty"`
-	ActiveGateway   string              `json:"activeGateway,omitempty"`
-	ShowsDrawings   bool                `json:"showsDrawings"`
-	CircuitBreaker  bool                `json:"circuitBreaker"`
-	CircuitReason   string              `json:"circuitReason,omitempty"`
-	HumanYielding   bool                `json:"humanYielding"`
-	TapActive       bool                `json:"tapActive"`
-	ReviewMs        float64             `json:"reviewMs,omitempty"`
-	MemoryKept      bool                `json:"memoryKept"`
-	HideWindows     bool                `json:"hideWindows"`
-	MagpieDetected  bool                `json:"magpieDetected"`
-	Settings        Settings            `json:"settings"`
-	Displays        []Display           `json:"displays"`
-	Grants          []string            `json:"grants"`
-	Steps           []StepLog           `json:"steps,omitempty"`
-	TypedHistory    []string            `json:"typedHistory,omitempty"`
-	UpdatedAt       string              `json:"updatedAt"`
+	Available          bool                `json:"available"`
+	WebRTCSupported    bool                `json:"webrtcSupported"`
+	Platform           string              `json:"platform"`
+	Seq                int64               `json:"seq"`
+	SessionID          string              `json:"sessionId,omitempty"`
+	State              string              `json:"state"`
+	Reason             string              `json:"reason,omitempty"`
+	Error              string              `json:"error,omitempty"`
+	Label              string              `json:"label,omitempty"`
+	Prompt             string              `json:"prompt,omitempty"`
+	LastHeard          string              `json:"lastHeard,omitempty"`
+	Voice              bool                `json:"voice"`
+	Muted              bool                `json:"muted"`
+	MicLevel           float64             `json:"micLevel"`
+	McpDirectReady     bool                `json:"mcpDirectReady"`
+	McpVoiceReady      bool                `json:"mcpVoiceReady"`
+	DirectVoice        bool                `json:"directVoice"`
+	QueuedUtterances   int                 `json:"queuedUtterances,omitempty"`
+	LatestUtteranceSeq int64               `json:"latestUtteranceSeq,omitempty"`
+	ModeHint           string              `json:"modeHint,omitempty"`
+	HUD                HUDState            `json:"hud"`
+	Voiceprint         VoiceprintStatus    `json:"voiceprint"`
+	AudioGuard         AudioGuardTelemetry `json:"audioGuard"`
+	MicHealth          MicHardwareHealth   `json:"micHealth"`
+	ActiveModel        string              `json:"activeModel,omitempty"`
+	ActiveMode         string              `json:"activeMode,omitempty"`
+	ActiveGateway      string              `json:"activeGateway,omitempty"`
+	ShowsDrawings      bool                `json:"showsDrawings"`
+	CircuitBreaker     bool                `json:"circuitBreaker"`
+	CircuitReason      string              `json:"circuitReason,omitempty"`
+	HumanYielding      bool                `json:"humanYielding"`
+	TapActive          bool                `json:"tapActive"`
+	ReviewMs           float64             `json:"reviewMs,omitempty"`
+	MemoryKept         bool                `json:"memoryKept"`
+	HideWindows        bool                `json:"hideWindows"`
+	MagpieDetected     bool                `json:"magpieDetected"`
+	Settings           Settings            `json:"settings"`
+	Displays           []Display           `json:"displays"`
+	Grants             []string            `json:"grants"`
+	Steps              []StepLog           `json:"steps,omitempty"`
+	TypedHistory       []string            `json:"typedHistory,omitempty"`
+	UpdatedAt          string              `json:"updatedAt"`
 }
 
 // StartRequest specifies parameters for starting or continuing a Skydive task.
@@ -171,6 +172,8 @@ type Manager struct {
 	activeAPIKey     string
 	activeAccount    string
 	activeHideWin    bool
+	hideWinAtomic    atomic.Bool
+	subloopAtomic    atomic.Bool
 	shows            bool
 	reviewMs         float64
 	steps            []StepLog
@@ -209,6 +212,7 @@ type Manager struct {
 	magpieMu        sync.Mutex
 	magpieCachedURL string
 	magpieCachedOK  bool
+	magpieOKAtomic  atomic.Bool
 	magpieCheckedAt time.Time
 	magpieProbing   bool
 
@@ -218,11 +222,13 @@ type Manager struct {
 
 	hudVisible       bool
 	hudDismissed     bool
+	hudCompact       bool
 	hudSpeaking      bool
 	hudReply         string
 	hudCustomStatus  string
 	hudUpdatedAt     time.Time
 	hudLastLevelPush time.Time
+	lastMCPListenAt  time.Time
 }
 
 // NewManager creates a Skydive Manager storing 30-day task memory under artifactDir/skydive-memory.
@@ -255,6 +261,9 @@ func NewManager(artifactDir string, settingsFn func() Settings, privacy *Privacy
 		m.notifyLocked()
 		m.mu.Unlock()
 	})
+	if m.currentSettings().HUD {
+		m.InitDesktopHUD()
+	}
 	return m
 }
 
@@ -263,10 +272,13 @@ func (m *Manager) IsActive() bool {
 	if m == nil {
 		return false
 	}
-	m.mu.Lock()
-	st := m.state
-	m.mu.Unlock()
-	return st != "" && st != Idle && st != Ended
+	if m.mu.TryLock() {
+		live := m.state != "" && m.state != Idle && m.state != Ended
+		m.subloopAtomic.Store(live)
+		m.mu.Unlock()
+		return live
+	}
+	return m.subloopAtomic.Load()
 }
 
 // SetActiveHideWindows updates the active session's window-hiding policy immediately.
@@ -274,6 +286,7 @@ func (m *Manager) SetActiveHideWindows(hide bool) {
 	if m == nil {
 		return
 	}
+	m.hideWinAtomic.Store(hide)
 	m.mu.Lock()
 	m.activeHideWin = hide
 	m.notifyLocked()
@@ -282,16 +295,24 @@ func (m *Manager) SetActiveHideWindows(hide bool) {
 
 // EffectiveHideWindows returns Skydive's dedicated window-hiding setting (default false / visible)
 // while a Skydive session is active, or globalFallback when Skydive is idle.
+// Uses non-blocking TryLock + atomic fallback so shell/command tools can never block on Manager.mu.
 func (m *Manager) EffectiveHideWindows(globalFallback bool) bool {
 	if m == nil {
 		return globalFallback
 	}
-	m.mu.Lock()
-	live := m.state != "" && m.state != Idle && m.state != Ended
-	hw := m.activeHideWin
-	m.mu.Unlock()
-	if live {
-		return hw
+	if m.mu.TryLock() {
+		live := m.state != "" && m.state != Idle && m.state != Ended
+		hw := m.activeHideWin
+		m.subloopAtomic.Store(live)
+		m.hideWinAtomic.Store(hw)
+		m.mu.Unlock()
+		if live {
+			return hw
+		}
+		return globalFallback
+	}
+	if m.subloopAtomic.Load() {
+		return m.hideWinAtomic.Load()
 	}
 	return globalFallback
 }
@@ -454,6 +475,7 @@ func (m *Manager) cachedMagpieDetected(_ context.Context, baseURL, apiKey string
 			m.magpieMu.Lock()
 			m.magpieCachedURL = v1
 			m.magpieCachedOK = reachable
+			m.magpieOKAtomic.Store(reachable)
 			m.magpieCheckedAt = time.Now()
 			m.magpieProbing = false
 			m.magpieMu.Unlock()
@@ -762,6 +784,7 @@ func (m *Manager) onLiveReplyDelta(fullText string, done bool) {
 	now := time.Now()
 	m.mu.Lock()
 	m.hudReply = txt
+	m.hudCompact = false
 	m.hudDismissed = false
 	m.hudVisible = true
 	shouldSync := done || now.Sub(m.hudUpdatedAt) >= 75*time.Millisecond
@@ -812,6 +835,7 @@ func (m *Manager) onDriverStep(st driver.Step) {
 	m.mu.Lock()
 	if say := strings.TrimSpace(st.Say); say != "" {
 		m.hudReply = say
+		m.hudCompact = false
 		m.hudDismissed = false
 		m.hudVisible = true
 	}
@@ -842,6 +866,7 @@ func (m *Manager) onEngineNote(n Note) {
 	case "state":
 		m.mu.Lock()
 		m.state = n.State
+		m.subloopAtomic.Store(n.State != "" && n.State != Idle && n.State != Ended)
 		m.reason = n.Reason
 		m.voice = n.Voice
 		m.muted = n.Muted
@@ -1034,6 +1059,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 		m.activeAPIKey = apiKey
 		m.activeAccount = cmp.Or(strings.TrimSpace(req.Account), cfg.Account)
 		m.activeHideWin = hideWin
+		m.hideWinAtomic.Store(hideWin)
 		m.voice = voice
 		m.muted = req.Muted
 		m.micLevel = 0
@@ -1067,6 +1093,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 		})
 	} else {
 		if req.HideWindows != nil {
+			m.hideWinAtomic.Store(hideWin)
 			m.mu.Lock()
 			m.activeHideWin = hideWin
 			m.notifyLocked()
@@ -1095,24 +1122,27 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 
 // Order sends a control command ("text", "pause", "resume", "stop", "end", "approve", "reject", "clear", "speed", "display", "letgo") to the active Engine.
 func (m *Manager) Order(ctx context.Context, o Order) Snapshot {
+	cleanText := strings.TrimSpace(o.Text)
 	m.mu.Lock()
 	eng := m.ensureEngineLocked()
+	host := m.host
 	if o.Do == "clear" {
 		m.directInkShown = false
-		if m.host != nil {
-			m.host.ClearDrawings()
-		}
 	}
-	if o.Do == "letgo" && m.host != nil {
-		m.host.LetGo()
-	}
-	if o.Do == "text" && strings.TrimSpace(o.Text) != "" {
-		m.prompt = strings.TrimSpace(o.Text)
-		if m.currentSettings().Remember {
-			_ = memory.AddTypedIn(m.memoryDir, o.Text, time.Now())
-		}
+	if o.Do == "text" && cleanText != "" {
+		m.prompt = cleanText
 	}
 	m.mu.Unlock()
+
+	if o.Do == "clear" && host != nil {
+		host.ClearDrawings()
+	}
+	if o.Do == "letgo" && host != nil {
+		host.LetGo()
+	}
+	if o.Do == "text" && cleanText != "" && m.currentSettings().Remember {
+		_ = memory.AddTypedIn(m.memoryDir, o.Text, time.Now())
+	}
 	eng.Do(o)
 	return m.Status(ctx)
 }
@@ -1172,6 +1202,9 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 	if m.audioGuard != nil {
 		guardTele = m.audioGuard.Telemetry()
 	}
+	memKept := m.book.Kept()
+	typedHist := memory.TypedIn(m.memoryDir, time.Now())
+	magpieOK := m.cachedMagpieDetected(ctx, cfg.BaseURL, cfg.APIKey)
 
 	m.mu.Lock()
 	eng := m.ensureEngineLocked()
@@ -1210,22 +1243,23 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 		ModeHint:           MCPDirectModeHint,
 		HUD:                m.computeHUDStateLocked(cfg),
 		Voiceprint:         vpStatus,
-		AudioGuard:      guardTele,
-		ActiveModel:     m.activeModel,
-		ActiveMode:      m.activeMode,
-		ActiveGateway:   m.activeGW,
-		ShowsDrawings:   m.shows || m.directInkShown,
-		CircuitBreaker:  m.circuitBreaker,
-		CircuitReason:   m.circuitReason,
-		HumanYielding:   m.state == Yielding || m.directHumanYieldingLocked(onBoth, time.Now()),
-		TapActive:       m.tapActive,
-		ReviewMs:        m.reviewMs,
-		MemoryKept:      m.book.Kept(),
-		HideWindows:     hideWin,
-		Settings:        cfg,
-		Steps:           slices.Clone(m.steps),
-		TypedHistory:    memory.TypedIn(m.memoryDir, time.Now()),
-		UpdatedAt:       m.updatedAt.Format(time.RFC3339),
+		AudioGuard:         guardTele,
+		ActiveModel:        m.activeModel,
+		ActiveMode:         m.activeMode,
+		ActiveGateway:      m.activeGW,
+		ShowsDrawings:      m.shows || m.directInkShown,
+		CircuitBreaker:     m.circuitBreaker,
+		CircuitReason:      m.circuitReason,
+		HumanYielding:      m.state == Yielding || m.directHumanYieldingLocked(onBoth, time.Now()),
+		TapActive:          m.tapActive,
+		ReviewMs:           m.reviewMs,
+		MemoryKept:         memKept,
+		HideWindows:        hideWin,
+		MagpieDetected:     magpieOK,
+		Settings:           cfg,
+		Steps:              slices.Clone(m.steps),
+		TypedHistory:       typedHist,
+		UpdatedAt:          m.updatedAt.Format(time.RFC3339),
 	}
 	_ = eng
 	m.mu.Unlock()
@@ -1248,7 +1282,6 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 			snap.Grants[2] = "muted"
 		}
 	}
-	snap.MagpieDetected = m.cachedMagpieDetected(ctx, cfg.BaseURL, cfg.APIKey)
 	return snap
 }
 

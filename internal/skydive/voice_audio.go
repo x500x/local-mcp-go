@@ -20,35 +20,39 @@ type MicHardwareHealth struct {
 	Issue          string  `json:"issue,omitempty"`
 }
 
-// IsStills reports whether the current Engine session runs in turn-based stills or zero-config
+// IsStills reports lock-freely whether the current Engine session runs in turn-based stills or zero-config
 // MCP direct voice mode (streaming 16 kHz PCM) rather than continuous H.264/Opus WebRTC mode.
 func (e *Engine) IsStills() bool {
 	if e == nil {
 		return false
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.stills || e.directVoiceSink != nil
+	return e.stillsAtomic.Load()
 }
 
-// IsReadingTTS reports whether Skydive is currently reading TTS aloud (or inside its post-TTS echo tail).
+// IsReadingTTS reports lock-freely whether Skydive is currently reading TTS aloud (or inside its post-TTS echo tail).
 func (e *Engine) IsReadingTTS() bool {
 	if e == nil {
 		return false
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.aloud.deaf()
+	st := e.aloudStateAtomic.Load()
+	return st == reading || st == readOut
 }
 
-// IsSpeakingAloud reports whether Skydive is actively playing TTS/streamed speech right now (excluding post-speech echo tail).
+// IsSpeakingAloud reports lock-freely (zero mutexes acquired — safe from any Manager/HUD lock context)
+// whether Skydive is actively playing TTS/streamed speech right now (excluding post-speech echo tail).
 func (e *Engine) IsSpeakingAloud() bool {
 	if e == nil {
 		return false
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.aloud.on()
+	return e.aloudStateAtomic.Load() == reading
+}
+
+// SpeakingLevel returns the instantaneous [0, 1] output loudness of active TTS/streamed playback without acquiring any mutex.
+func (e *Engine) SpeakingLevel() float64 {
+	if e == nil || e.aloudStateAtomic.Load() != reading {
+		return 0
+	}
+	return math.Float64frombits(e.speakLevelBits.Load())
 }
 
 // pcm16RMS computes the normalized root mean square [0, 1] of little-endian 16-bit signed PCM samples.

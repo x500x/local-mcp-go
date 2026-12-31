@@ -766,6 +766,22 @@ func main() {
 					core.LogWarn("config", "failed to persist %s: %v", cfg.State().EnvFilePath, err)
 				}
 			},
+			IsSkydiveHUDVisible: func() bool {
+				return srv.Skydive != nil && srv.Skydive.HUDStatus().Visible
+			},
+			OnToggleSkydiveHUD: func() {
+				if srv.Skydive != nil {
+					srv.Skydive.ToggleHUDVisibility()
+				}
+			},
+			IsSkydiveRecording: func() bool {
+				return srv.Skydive != nil && srv.Skydive.HUDStatus().Recording
+			},
+			OnToggleSkydiveMic: func() {
+				if srv.Skydive != nil {
+					_, _ = srv.Skydive.ToggleHUDRecording()
+				}
+			},
 			OnQuit:            cancel,
 			OnBeforeTerminate: cleanupResources,
 			ShowDockIcon:      detectShowDockIcon(*hideWindowFlag),

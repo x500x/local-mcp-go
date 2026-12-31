@@ -15,6 +15,10 @@ type Config struct {
 	OnToggleWindow      func()
 	IsHideTaskWindows   func() bool
 	OnToggleTaskWindows func()
+	IsSkydiveHUDVisible func() bool
+	OnToggleSkydiveHUD  func()
+	IsSkydiveRecording  func() bool
+	OnToggleSkydiveMic  func()
 	OnQuit              func()
 	// OnBeforeTerminate runs synchronous cleanup before macOS AppKit terminates
 	// the process directly (e.g. Dock -> Quit, AppleEvent quit, or OS logout).

@@ -179,6 +179,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 	case r.Method == http.MethodPost && p == "/api/ui/skydive/hud":
 		var body struct {
 			Visible         *bool   `json:"visible"`
+			Compact         *bool   `json:"compact"`
 			Reply           *string `json:"reply"`
 			Status          *string `json:"status"`
 			ToggleRecording bool    `json:"toggleRecording"`
@@ -189,6 +190,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 		}
 		snap, err := u.skydive.SetHUD(skydive.HUDUpdate{
 			Visible:         body.Visible,
+			Compact:         body.Compact,
 			Reply:           body.Reply,
 			Status:          body.Status,
 			ToggleRecording: body.ToggleRecording,

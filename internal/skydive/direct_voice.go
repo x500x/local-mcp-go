@@ -21,8 +21,8 @@ const (
 	directVoiceIdleTimeout = 15 * time.Minute
 
 	// MCPDirectModeHint clarifies to upstream MCP models that zero local VLM/API-key configuration is needed
-	// and native 16 kHz audio/wav is delivered first without ASR blocking by default.
-	MCPDirectModeHint = "Zero-config MCP direct audio-first mode ready: upstream MCP model drives live voice (voice/listen/speak/hush with local voiceprint lock, anti-echo guard, native 16 kHz audio/wav delivery, and desktop floating HUD showing model replies via speak/hud/hud_text plus interactive on-screen recording toggle) and desktop vision/control (screenshot/wait_still/click/type/ink/exec) directly without configuring any local VLM model or API key."
+	// and encourages single-roundtrip compound voice+vision calls rather than multi-turn voice -> speak -> listen ping-pong.
+	MCPDirectModeHint = "Zero-config MCP direct audio-first mode ready: do NOT split voice -> speak -> listen across 3 turns! Call computer(action='listen', speak_text='...') or skydive(action='listen', speak_text='...') (or pass speak_text + capture_after=true + listen_next_ms=12000 on click/type/batch) to speak your reply, execute actions, and receive [16 kHz audio/wav, 1:1 desktop screenshot, <2ms Win32 UI coordinates] in ONE single MCP round-trip."
 )
 
 // DirectUtterance represents one VAD-segmented, anti-echo-filtered, voiceprint-verified spoken utterance
@@ -68,15 +68,12 @@ type DirectListenResult struct {
 	Utterance         *DirectUtterance `json:"utterance,omitempty"`
 }
 
-// IsSubloopActive reports whether an optional local VLM sub-loop session is currently active.
+// IsSubloopActive reports lock-freely whether an optional local VLM sub-loop session is currently active.
 func (m *Manager) IsSubloopActive() bool {
 	if m == nil {
 		return false
 	}
-	m.mu.Lock()
-	st := m.state
-	m.mu.Unlock()
-	return st != "" && st != Idle && st != Ended
+	return m.subloopAtomic.Load()
 }
 
 func (m *Manager) touchDirectVoiceIdleLocked() {
@@ -370,8 +367,10 @@ func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
 	}
 	if transcript != "" {
 		m.lastHeard = transcript
+	} else if verified && similarity > 0 {
+		m.lastHeard = fmt.Sprintf("语音 %.1f秒 · 声纹 %.0f%%", float64(durMs)/1000.0, similarity*100)
 	} else {
-		m.lastHeard = fmt.Sprintf("[voice %.1fs]", float64(durMs)/1000.0)
+		m.lastHeard = fmt.Sprintf("语音 %.1f秒", float64(durMs)/1000.0)
 	}
 	m.notifyLocked()
 	m.mu.Unlock()
@@ -438,6 +437,7 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 
 	// Fast path: return immediately if a queued utterance already satisfies AfterSeq.
 	m.mu.Lock()
+	m.lastMCPListenAt = time.Now()
 	if utt, ok := m.popNextDirectUtteranceLocked(opts.AfterSeq); ok {
 		m.touchDirectVoiceIdleLocked()
 		res := DirectListenResult{
@@ -453,6 +453,7 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		}
 		m.notifyLocked()
 		m.mu.Unlock()
+		m.syncHUD(false)
 		res.Utterance = finalizeUtterance(ctx, utt)
 		return res, nil
 	}
@@ -512,11 +513,14 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 	ch := make(chan struct{}, 1)
 	m.mu.Lock()
 	m.waiters[ch] = struct{}{}
+	m.lastMCPListenAt = time.Now()
 	m.mu.Unlock()
+	m.syncHUD(false)
 	defer func() {
 		m.mu.Lock()
 		delete(m.waiters, ch)
 		m.mu.Unlock()
+		m.syncHUD(false)
 	}()
 
 	for {
@@ -600,6 +604,7 @@ func (m *Manager) SpeakDirectVoice(text string) error {
 	m.mu.Lock()
 	eng := m.ensureEngineLocked()
 	m.hudReply = clean
+	m.hudCompact = false
 	m.hudSpeaking = true
 	m.hudDismissed = false
 	m.hudVisible = true

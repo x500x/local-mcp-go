@@ -3,6 +3,7 @@ package skydive
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -623,4 +624,113 @@ func TestDirectSpeakAcousticBargeInClearsOnSpeechCallback(t *testing.T) {
 	}
 	t.Fatalf("expected acoustic barge-in stopReading() to clear speakingState (%v) and IsSpeakingAloud (%v)",
 		speakingState.Load(), eng.IsSpeakingAloud())
+}
+
+// TestSpeakPlusLoudPlusQueuedUtteranceListenStatusNoDeadlock reproduces the exact real-world deadlock
+// where active DirectSpeak (hudSpeaking=true) + concurrent Engine.Loud(rms) + queued voiceprint-verified
+// utterance + ListenDirectVoice + Status previously caused a single-goroutine self-deadlock / AB-BA inversion
+// between Engine.mu and Manager.mu.
+func TestSpeakPlusLoudPlusQueuedUtteranceListenStatusNoDeadlock(t *testing.T) {
+	mgr := NewManager(t.TempDir(), func() Settings {
+		return Settings{
+			BaseURL:          "http://127.0.0.1:39991",
+			Mode:             "auto",
+			Speed:            Fast,
+			VoiceLock:        false,
+			VoiceThreshold:   0.78,
+			SystemAudioGuard: false,
+			HUD:              true,
+		}
+	}, nil)
+	defer mgr.Close()
+
+	// Substitute synthetic box Host so no physical audio hardware is blocked during concurrent torture.
+	b := &box{grants: [3]Grant{Granted, Granted, Granted}}
+	mgr.mu.Lock()
+	eng := mgr.ensureEngineLocked()
+	eng.Host = b
+	mgr.host = b
+	mgr.directVoice = true
+	mgr.hudVisible = true
+	mgr.mu.Unlock()
+	eng.mu.Lock()
+	eng.mic = true
+	eng.syncAtomicsLocked()
+	eng.mu.Unlock()
+
+	// Seed 1 voiced utterance (1.3s @ 16 kHz) so queuedUtterances == 1 when speak & listen collide.
+	makeVoicedPCM := func() []byte {
+		buf := make([]byte, 16000*2)
+		for i := 0; i+1 < len(buf); i += 2 {
+			v := int16(4800)
+			if (i/64)%2 == 1 {
+				v = -4800
+			}
+			binary.LittleEndian.PutUint16(buf[i:i+2], uint16(v))
+		}
+		// Append 500ms trailing silence so fast VAD commits cleanly.
+		return append(buf, make([]byte, 8000*2)...)
+	}
+	mgr.InjectDirectMicPCM16KForTest(makeVoicedPCM())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+
+		// 1. Continuous mic Loud + TTS Played stream (simulates 20ms waveIn / waveOut callbacks).
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 160; i++ {
+				lvl := 0.02 + float64(i%7)*0.04
+				eng.Played(0.06)
+				eng.Loud(lvl)
+				time.Sleep(time.Millisecond)
+			}
+		}()
+
+		// 2. Concurrent SpeakDirectVoice + HushDirectVoice + HUD toggles.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				_ = mgr.SpeakDirectVoice("Skydive 已开启，正在听你说话，请下达指令。")
+				_ = mgr.HUDStatus()
+				mgr.HandleHUDAction(HUDActionToggleCompact)
+				if i%4 == 3 {
+					mgr.HushDirectVoice()
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}()
+
+		// 3. Concurrent ListenDirectVoice + utterance injection + Status queries.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				if i%3 == 0 {
+					mgr.InjectDirectMicPCM16KForTest(makeVoicedPCM())
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+				_, _ = mgr.ListenDirectVoice(ctx, DirectListenOptions{
+					Timeout:       15 * time.Millisecond,
+					KeepListening: true,
+				})
+				cancel()
+				sctx, scancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				_ = mgr.Status(sctx)
+				scancel()
+			}
+		}()
+
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("DEADLOCK DETECTED: concurrent SpeakDirectVoice + Engine.Loud + ListenDirectVoice + Status hung > 4s")
+	}
 }

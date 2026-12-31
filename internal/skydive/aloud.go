@@ -2,6 +2,7 @@ package skydive
 
 import (
 	"errors"
+	"math"
 	"strings"
 	"time"
 	"unicode"
@@ -251,6 +252,7 @@ func (e *Engine) readAloud(say string) {
 		return
 	}
 	e.aloud.begin(now)
+	e.syncAtomicsLocked()
 	e.readings++
 	n := e.readings
 	e.fact("what it says is read aloud")
@@ -272,6 +274,7 @@ func (e *Engine) readAloud(say string) {
 			e.fact("it couldn't be read aloud")
 			if e.readings == n {
 				e.aloud.end(e.awake())
+				e.syncAtomicsLocked()
 				if e.OnSpeech != nil {
 					go e.OnSpeech(false, "")
 				}
@@ -285,6 +288,7 @@ func (e *Engine) hush() {
 	e.mu.Lock()
 	on := e.aloud.on()
 	e.aloud.end(e.awake())
+	e.syncAtomicsLocked()
 	e.mu.Unlock()
 	if on {
 		if e.OnSpeech != nil {
@@ -307,6 +311,7 @@ func (e *Engine) stopReading() {
 	if e.aloud.on() {
 		e.aloud.end(e.awake())
 	}
+	e.syncAtomicsLocked()
 	e.mu.Unlock()
 	// Always notify OnSpeech(false) when stopReading fires: aloud.hears() transitions state from
 	// reading -> spokenOver/notReading BEFORE invoking stopReading(), so checking aloud.on() alone
@@ -335,6 +340,7 @@ func (e *Engine) PlayStreamPCM(pcm []byte, sampleRate, channels int) error {
 	if started {
 		e.readings++
 		e.aloud.begin(e.awake())
+		e.syncAtomicsLocked()
 	}
 	e.mu.Unlock()
 	if started && e.OnSpeech != nil {
@@ -356,6 +362,7 @@ func (e *Engine) FlushStreamPCM() {
 	if wasOn {
 		e.aloud.end(e.awake())
 	}
+	e.syncAtomicsLocked()
 	e.mu.Unlock()
 	if wasOn && e.OnSpeech != nil {
 		go e.OnSpeech(false, "")
@@ -372,6 +379,8 @@ func (e *Engine) StreamPlayed(rms float64) {
 		e.aloud.begin(e.awake())
 	}
 	e.aloud.plays(e.awake(), rms)
+	e.syncAtomicsLocked()
+	e.speakLevelBits.Store(math.Float64bits(loudness(rms)))
 	e.mu.Unlock()
 }
 
@@ -385,6 +394,7 @@ func (e *Engine) StreamDrained() {
 	if wasOn {
 		e.aloud.end(e.awake())
 	}
+	e.syncAtomicsLocked()
 	e.mu.Unlock()
 	if wasOn && e.OnSpeech != nil {
 		go e.OnSpeech(false, "")
@@ -394,8 +404,12 @@ func (e *Engine) StreamDrained() {
 // Played is a moment of what is read, by its root mean square.
 func (e *Engine) Played(rms float64) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	e.aloud.plays(e.awake(), rms)
+	if e.aloud.on() {
+		e.speakLevelBits.Store(math.Float64bits(loudness(rms)))
+	}
+	e.syncAtomicsLocked()
+	e.mu.Unlock()
 }
 
 // Spoken is reading n having come to its end by itself.
@@ -404,6 +418,7 @@ func (e *Engine) Spoken(n int) {
 	ended := false
 	if e.readings == n {
 		e.aloud.end(e.awake())
+		e.syncAtomicsLocked()
 		ended = true
 	}
 	e.mu.Unlock()

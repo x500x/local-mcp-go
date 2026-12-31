@@ -2,6 +2,8 @@
 
 package skydive
 
+func hostInitHUD(_ func(HUDAction)) {}
+
 func hostUpdateHUD(_ HUDState, _ func(HUDAction)) {}
 
 func hostCloseHUD() {}

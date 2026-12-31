@@ -285,46 +285,46 @@ type Engine struct {
 	mu              sync.Mutex
 	directVoiceSink func(pcm16k []byte, at time.Time)
 	cfg             Config
-	link      Link
-	shot      shot // what is in the picture
-	state     string
-	reason    string
-	label     string
-	created   bool // session.created was heard
-	sees      bool // the screen is being taken
-	seen      bool // a whole picture was sent
-	begun     bool // both: the model has what it needs for a task
-	open      bool // and the picture is of the right display: it is given it
-	mic       bool // the microphone runs
-	asking    bool // macOS asks the user for the microphone
-	voice     bool
-	muted     bool
-	loud      float64       // what the window was told of the microphone last,
-	loudAt    time.Duration // and when
-	peak      float64       // the loudest since
-	aloud     aloud         // what it says, read to the user
-	readings  int           // how many there were
-	deaf      bool          // nobody there writes down what the user says
-	drawn     bool          // drawings are on the screen
-	typing    bool          // the composer has the keyboard
-	through   bool          // and lets the pointer through
-	hold      string
-	dark      bool               // no picture is sent until the next whole one
-	closer    *closeUp           // sent for the model to look at closer, until the video goes on
-	closeUps  []*closeUp         // those commands may be decided on by
-	wanted    bool               // something was asked of the model, or it listens
-	told      time.Time          // when it was last told what the user typed
-	aside     string             // what it is to know once something is asked of it
-	gone      context.CancelFunc // ends the session's goroutines
-	ctx       context.Context
-	work      context.CancelFunc // ends the command being done
-	queue     chan Update
-	turning   bool      // the picture is going to another display
-	texts     []string  // typed and not sent yet
-	turned    time.Time // since when the picture has been of what it is of
-	barrier   time.Time
-	halted    time.Time // when the user last stopped or paused it
-	barrierBy string
+	link            Link
+	shot            shot // what is in the picture
+	state           string
+	reason          string
+	label           string
+	created         bool // session.created was heard
+	sees            bool // the screen is being taken
+	seen            bool // a whole picture was sent
+	begun           bool // both: the model has what it needs for a task
+	open            bool // and the picture is of the right display: it is given it
+	mic             bool // the microphone runs
+	asking          bool // macOS asks the user for the microphone
+	voice           bool
+	muted           bool
+	loud            float64       // what the window was told of the microphone last,
+	loudAt          time.Duration // and when
+	peak            float64       // the loudest since
+	aloud           aloud         // what it says, read to the user
+	readings        int           // how many there were
+	deaf            bool          // nobody there writes down what the user says
+	drawn           bool          // drawings are on the screen
+	typing          bool          // the composer has the keyboard
+	through         bool          // and lets the pointer through
+	hold            string
+	dark            bool               // no picture is sent until the next whole one
+	closer          *closeUp           // sent for the model to look at closer, until the video goes on
+	closeUps        []*closeUp         // those commands may be decided on by
+	wanted          bool               // something was asked of the model, or it listens
+	told            time.Time          // when it was last told what the user typed
+	aside           string             // what it is to know once something is asked of it
+	gone            context.CancelFunc // ends the session's goroutines
+	ctx             context.Context
+	work            context.CancelFunc // ends the command being done
+	queue           chan Update
+	turning         bool      // the picture is going to another display
+	texts           []string  // typed and not sent yet
+	turned          time.Time // since when the picture has been of what it is of
+	barrier         time.Time
+	halted          time.Time // when the user last stopped or paused it
+	barrierBy       string
 	// what the user is at, as the model is told; when it last was, and that
 	// it is about to be
 	hands   [len(userScopes)]atHand
@@ -347,6 +347,27 @@ type Engine struct {
 	idle    *time.Timer
 	settle  *time.Timer
 	answer  chan Order
+
+	// Lock-free atomic mirrors of aloud/stills state so Manager/HUD/mic threads never acquire e.mu across locks:
+	aloudStateAtomic atomic.Int32
+	speakLevelBits   atomic.Uint64
+	stillsAtomic     atomic.Bool
+	vpBargeBuf       []byte
+	vpBargeFrames    int
+}
+
+// syncAtomicsLocked publishes aloud.state and stills/directVoiceSink flags to lock-free atomics (requires e.mu held).
+func (e *Engine) syncAtomicsLocked() {
+	st := int32(e.aloud.state)
+	e.aloudStateAtomic.Store(st)
+	if st != reading {
+		e.speakLevelBits.Store(0)
+		if len(e.vpBargeBuf) > 0 {
+			e.vpBargeBuf = e.vpBargeBuf[:0]
+		}
+		e.vpBargeFrames = 0
+	}
+	e.stillsAtomic.Store(e.stills || e.directVoiceSink != nil)
 }
 
 // unasked is a session connected before the user asked for one, so that they
@@ -683,6 +704,7 @@ func (e *Engine) openSession(cfg Config, ahead *unasked) {
 		e.bitrate = 0
 	}
 	e.aloud, e.deaf = aloud{}, false
+	e.syncAtomicsLocked()
 	e.wanted = e.stills || e.cfg.Voice
 	e.tally.again(e.clock())
 	e.queue = make(chan Update, 256)
@@ -1141,12 +1163,53 @@ func (e *Engine) over(seen time.Time) {
 }
 
 func (e *Engine) Sound(b []byte, at time.Time) {
+	var vpProbe []byte
 	e.mu.Lock()
 	l, sink := e.link, e.directVoiceSink
 	wasReading := e.aloud.on()
+	isPCM16K := e.stills || sink != nil
 	goes := e.aloud.sound(heardSound{b, at, e.awake()})
 	bargeIn := wasReading && !e.aloud.on()
+	if wasReading && !bargeIn && isPCM16K && len(b) > 0 && e.AudioGuard != nil && e.AudioGuard.IsVoiceLockActive() {
+		if pcm16RMS(b) >= 0.020 {
+			e.vpBargeBuf = append(e.vpBargeBuf, b...)
+			// Cap rolling probe to last 640ms (20480 bytes @ 16 kHz s16le)
+			if len(e.vpBargeBuf) > 20480 {
+				e.vpBargeBuf = slices.Clone(e.vpBargeBuf[len(e.vpBargeBuf)-20480:])
+			}
+			e.vpBargeFrames++
+			// Check enrolled voiceprint every 6 frames (120ms) once >= 12 voiced frames (~240ms) accumulate
+			if e.vpBargeFrames >= 12 && len(e.vpBargeBuf) >= 7680 && e.vpBargeFrames%6 == 0 {
+				vpProbe = slices.Clone(e.vpBargeBuf)
+			}
+		} else if e.vpBargeFrames > 0 {
+			e.vpBargeFrames = max(0, e.vpBargeFrames-1)
+		}
+	}
+	e.syncAtomicsLocked()
 	e.mu.Unlock()
+
+	if !bargeIn && len(vpProbe) > 0 && e.AudioGuard != nil {
+		if _, matched := e.AudioGuard.MatchBargeInPCM16K(vpProbe); matched {
+			e.mu.Lock()
+			if e.aloud.on() || e.aloud.state == spokenOver || e.aloud.state == readOut {
+				now := e.awake()
+				flushed := slices.Clone(e.aloud.held)
+				e.aloud.held = nil
+				e.aloud.state = notReading
+				e.aloud.ended = now
+				e.aloud.voiced = now
+				e.aloud.any = true
+				e.syncAtomicsLocked()
+				bargeIn = true
+				if len(goes) == 0 {
+					goes = flushed
+				}
+			}
+			e.mu.Unlock()
+		}
+	}
+
 	if bargeIn {
 		go e.stopReading()
 	}
@@ -1183,6 +1246,7 @@ func (e *Engine) SetDirectMic(sink func(pcm16k []byte, at time.Time)) error {
 			e.silent()
 		}
 	}
+	e.syncAtomicsLocked()
 	e.mu.Unlock()
 
 	if hasLink {
@@ -1201,11 +1265,13 @@ func (e *Engine) SetDirectMic(sink func(pcm16k []byte, at time.Time)) error {
 		e.mu.Lock()
 		e.directVoiceSink = nil
 		e.mic = false
+		e.syncAtomicsLocked()
 		e.mu.Unlock()
 		return err
 	}
 	e.mu.Lock()
 	e.mic = true
+	e.syncAtomicsLocked()
 	e.mu.Unlock()
 	return nil
 }
@@ -1226,11 +1292,13 @@ func (e *Engine) DirectSpeak(text string) error {
 	e.readings++
 	n := e.readings
 	e.aloud.begin(e.awake())
+	e.syncAtomicsLocked()
 	e.mu.Unlock()
 	if err := e.Host.Speak(n, text); err != nil {
 		e.mu.Lock()
 		if e.readings == n {
 			e.aloud.end(e.awake())
+			e.syncAtomicsLocked()
 		}
 		e.mu.Unlock()
 		return err
@@ -2232,6 +2300,7 @@ func (e *Engine) openMic() error {
 	e.mu.Lock()
 	e.mic = e.listens()
 	keep := e.mic
+	e.syncAtomicsLocked()
 	e.mu.Unlock()
 	if !keep {
 		e.Host.StopMic()

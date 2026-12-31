@@ -112,8 +112,16 @@ func stepHasWriteModifier(m map[string]any) bool {
 	if strings.TrimSpace(strArg(m, "speak_text")) != "" {
 		return true
 	}
-	if extra, ok := m["arguments"].(map[string]any); ok && strings.TrimSpace(strArg(extra, "speak_text")) != "" {
+	if strings.EqualFold(strings.TrimSpace(strArg(m, "action")), "listen") && strings.TrimSpace(strArg(m, "text")) != "" {
 		return true
+	}
+	if extra, ok := m["arguments"].(map[string]any); ok {
+		if strings.TrimSpace(strArg(extra, "speak_text")) != "" {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(strArg(m, "action")), "listen") && strings.TrimSpace(strArg(extra, "text")) != "" {
+			return true
+		}
 	}
 	return false
 }
@@ -279,9 +287,22 @@ func runDirectVoiceListenToolCall(
 	args map[string]any,
 	controlPin string,
 	authCtx core.AuthContext,
+	preSpoken string,
 ) core.ToolResult {
 	if mgr == nil {
 		return core.ErrorResult(fmt.Errorf("skydive desktop subsystem is disabled or unavailable"))
+	}
+	spoken := strings.TrimSpace(preSpoken)
+	if spoken == "" {
+		spoken = cmp.Or(strings.TrimSpace(strArg(args, "speak_text")), strings.TrimSpace(strArg(args, "text")))
+		if spoken != "" {
+			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+				return core.ErrorResult(err)
+			}
+			if err := mgr.SpeakDirectVoice(spoken); err != nil {
+				return core.ErrorResult(err)
+			}
+		}
 	}
 	rawSave := strings.TrimSpace(strArg(args, "savePath"))
 	var saveTarget string
@@ -359,6 +380,21 @@ func runDirectVoiceListenToolCall(
 		return core.ErrorResult(err)
 	}
 	if !res.Heard || res.Utterance == nil {
+		if spoken != "" {
+			return core.JSONResult(map[string]any{
+				"ok":                 res.OK,
+				"heard":              false,
+				"timedOut":           res.TimedOut,
+				"listening":          res.Listening,
+				"muted":              res.Muted,
+				"spoken":             spoken,
+				"audioPrimary":       res.AudioPrimary,
+				"transcribeEnabled":  res.TranscribeEnabled,
+				"latestUtteranceSeq": res.LatestSeq,
+				"queuedUtterances":   res.QueuedUtterances,
+				"micLevel":           res.MicLevel,
+			})
+		}
 		return core.JSONResult(res)
 	}
 
@@ -397,6 +433,9 @@ func runDirectVoiceListenToolCall(
 	}
 	if res.AudioPrimary {
 		meta["audioHint"] = "Speech transcription is disabled (audio-first mode); listen to the attached 16 kHz audio/wav block (or fetch mediaUrl) directly."
+	}
+	if spoken != "" {
+		meta["spoken"] = spoken
 	}
 	if utt.Transcript != "" {
 		meta["transcript"] = utt.Transcript
@@ -1126,7 +1165,8 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			if err != nil {
 				return core.ErrorResult(err)
 			}
-			return runDirectVoiceListenToolCall(cfg, auth, mgr, merged, controlPin, authCtx)
+			preSpoken := strings.TrimSpace(strArg(merged, "speak_text"))
+			return runDirectVoiceListenToolCall(cfg, auth, mgr, merged, controlPin, authCtx, preSpoken)
 
 		case "voice":
 			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
@@ -1635,10 +1675,11 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 							}}, mediaBlocks...)
 						}
 						// Refresh instant warm frame & UI context right at utterance end so model sees current screen
-						if wantCaptureAfter {
+						autoSnap := wantCaptureAfter || (cfg.State().AllowGui && cfg.State().AllowScreenshot && androidBridgeURL() == "" && boolArg(topMerged, "capture_after", true))
+						if autoSnap {
 							capturePostFrame(false)
 						}
-						if wantUI {
+						if wantUI || (cfg.State().AllowGui && androidBridgeURL() == "" && boolArg(topMerged, "include_ui_context", true)) {
 							if uiCtx := captureFastDesktopUIContext(); uiCtx != nil {
 								metaMap["uiContext"] = uiCtx
 							}

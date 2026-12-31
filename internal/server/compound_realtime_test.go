@@ -203,4 +203,16 @@ func TestPureMCPSingleRoundtripAutoBundledListenAndCompoundExecution(t *testing.
 		t.Fatalf("expected /api/ui/skydive/config to persist SKYDIVE_MODE=live, code=%d mode=%q body=%s",
 			cfgRec.Code, cfg.State().SkydiveMode, cfgRec.Body.String())
 	}
+
+	// 6. Verify skydive(action="listen") single-roundtrip compound HUD/status update without multi-turn ping-pong.
+	srv.Skydive.InjectDirectMicPCM16KForTest(uttPCM)
+	sdRes := srv.Registry.CallTool("skydive", map[string]any{
+		"action":        "listen",
+		"wait_ms":       200,
+		"capture_still": false,
+	}, secretCtx)
+	if sdRes.IsError || len(sdRes.Content) < 2 || sdRes.Content[0].Type != "audio" {
+		t.Fatalf("expected skydive(action=listen) to return queued audio/wav in 1 call, isErr=%v content=%+v",
+			sdRes.IsError, sdRes.Content)
+	}
 }

@@ -31,25 +31,31 @@ func loudness(rms float64) float64 {
 // Loud is a moment of the microphone, by its root mean square.
 func (e *Engine) Loud(rms float64) {
 	l := loudness(rms)
+	var stop, tell bool
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if !e.mic { // closed meanwhile
+		e.mu.Unlock()
 		return
 	}
 	now := e.awake()
-	if e.aloud.hears(now, rms) {
-		go e.stopReading()
-	}
+	stop = e.aloud.hears(now, rms)
+	e.syncAtomicsLocked()
 	if e.aloud.deaf() {
 		l = 0 // it is what is read, not the user
 	}
 	e.peak = max(e.peak, l)
-	if e.loudAt != 0 && now-e.loudAt < loudEvery {
-		return
+	if e.loudAt == 0 || now-e.loudAt >= loudEvery {
+		l, e.peak = e.peak, 0
+		if l != e.loud {
+			e.loud, e.loudAt = l, now
+			tell = true
+		}
 	}
-	l, e.peak = e.peak, 0
-	if l != e.loud {
-		e.loud, e.loudAt = l, now
+	e.mu.Unlock()
+	if stop {
+		go e.stopReading()
+	}
+	if tell && e.Tell != nil {
 		e.Tell(Note{Note: "loud", Level: l})
 	}
 }

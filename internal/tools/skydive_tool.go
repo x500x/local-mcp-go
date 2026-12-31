@@ -23,6 +23,9 @@ func IsReadOnlySkydiveCall(args map[string]any) bool {
 	if action == "" {
 		action = "status"
 	}
+	if action == "listen" && (strings.TrimSpace(strArg(args, "speak_text")) != "" || strings.TrimSpace(strArg(args, "text")) != "") {
+		return false
+	}
 	switch action {
 	case "status", "diagnostics", "wait", "listen":
 		return true
@@ -49,7 +52,7 @@ func parseSkydiveSpeed(raw string) (skydive.Speed, error) {
 func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr func() *skydive.Manager) ToolDef {
 	return ToolDef{
 		Name:        "skydive",
-		Description: "Skydive desktop subsystem controller: zero-config MCP direct live voice I/O with enrolled voiceprint speaker lock & anti-echo guard (voice / listen / speak / hush / mute — NO local VLM model or API key required; upstream MCP model drives voice & screen directly!), subsystem health/topology/circuit-breaker status, frame-space computer.* command batches, or optional local VLM sub-loop delegation (hardware self-check & voiceprint calibration belong in /admin).",
+		Description: "Skydive desktop subsystem controller: zero-config MCP direct live voice & companion HUD with enrolled voiceprint speaker lock & anti-echo guard (SINGLE-ROUNDTRIP FAST LOOP: pass speak_text on action=listen, or listen_after=true / listen_next_ms on action=speak/voice, to speak aloud + wait for user's reply + receive [16kHz audio/wav, 1:1 desktop screenshot, <2ms Win32 UI coordinates] in ONE MCP call without multi-turn ping-pong!), subsystem health/topology/circuit-breaker status, frame-space computer.* command batches, or autonomous full-duplex Live/Magpie sub-loop (start/delegate).",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -65,29 +68,35 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 						"approve", "reject",
 					},
 				},
-				"prompt":         map[string]any{"type": "string", "description": "Task prompt for optional local VLM sub-loop (action=start/delegate) or spoken text fallback (action=speak)."},
-				"text":           map[string]any{"type": "string", "description": "Text to speak aloud on host speakers (action=speak), follow-up sub-loop instruction (action=say), or stop/reject reason."},
-				"model":          map[string]any{"type": "string", "description": "Optional local VLM model override (only used by action=start/delegate; not needed for MCP direct voice/listen/speak)."},
-				"mode":           map[string]any{"type": "string", "enum": []string{"auto", "direct", "live", "webrtc"}},
-				"speed":          map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
-				"display":        map[string]any{"type": "integer", "minimum": 0},
-				"voice":          map[string]any{"type": "boolean", "description": "Enable or disable zero-config MCP direct live voice listening (or toggle voice on an active sub-loop)."},
-				"muted":          map[string]any{"type": "boolean", "description": "Mute or unmute microphone during active voice mode."},
-				"keep_listening": map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
-				"transcribe":     map[string]any{"type": "boolean", "description": "Run local/configured ASR speech transcription on action=listen (default false / SKYDIVE_VOICE_TRANSCRIBE=0 so multimodal models rely directly on native 16 kHz audio/wav with <1ms commit latency)."},
-				"silence_ms":     map[string]any{"type": "integer", "minimum": 120, "maximum": 3000, "description": "Optional trailing-silence threshold in ms before VAD commits a spoken utterance on action=listen (default adaptive 320-380ms)."},
-				"hud_visible":    map[string]any{"type": "boolean", "description": "Show or hide the desktop Skydive floating HUD window (action=hud; pass text to display model reply on screen)."},
-				"includeAudio":   map[string]any{"type": "boolean", "description": "Include native MCP audio/wav block in action=listen response (default true)."},
-				"includeBase64":  map[string]any{"type": "boolean", "description": "Also include raw WAV dataBase64 in JSON metadata for text-only MCP channels (default false)."},
-				"savePath":       map[string]any{"type": "string", "description": "Optional path inside allowed roots to save the captured spoken WAV (action=listen)."},
-				"instructions":   map[string]any{"type": "string"},
-				"folder":         map[string]any{"type": "string"},
-				"new_session":    map[string]any{"type": "boolean"},
-				"wait_ms":        map[string]any{"type": "integer", "minimum": 0, "maximum": maxSkydiveWaitMs},
-				"after_seq":      map[string]any{"type": "integer", "minimum": 0},
-				"wait_turn_done": map[string]any{"type": "boolean"},
-				"capture_still":  map[string]any{"type": "boolean"},
-				"yield_on_human": map[string]any{"type": "boolean"},
+				"prompt":             map[string]any{"type": "string", "description": "Task prompt for optional local VLM sub-loop (action=start/delegate) or spoken text fallback (action=speak)."},
+				"text":               map[string]any{"type": "string", "description": "Text to speak aloud on host speakers (action=speak), follow-up sub-loop instruction (action=say), or stop/reject reason."},
+				"model":              map[string]any{"type": "string", "description": "Optional local VLM model override (only used by action=start/delegate; not needed for MCP direct voice/listen/speak)."},
+				"mode":               map[string]any{"type": "string", "enum": []string{"auto", "direct", "live", "webrtc"}},
+				"speed":              map[string]any{"type": "string", "enum": []string{"deliberate", "balanced", "fast"}},
+				"display":            map[string]any{"type": "integer", "minimum": 0},
+				"voice":              map[string]any{"type": "boolean", "description": "Enable or disable zero-config MCP direct live voice listening (or toggle voice on an active sub-loop)."},
+				"muted":              map[string]any{"type": "boolean", "description": "Mute or unmute microphone during active voice mode."},
+				"keep_listening":     map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
+				"transcribe":         map[string]any{"type": "boolean", "description": "Run local/configured ASR speech transcription on action=listen (default false / SKYDIVE_VOICE_TRANSCRIBE=0 so multimodal models rely directly on native 16 kHz audio/wav with <1ms commit latency)."},
+				"silence_ms":         map[string]any{"type": "integer", "minimum": 120, "maximum": 3000, "description": "Optional trailing-silence threshold in ms before VAD commits a spoken utterance on action=listen (default adaptive 320-380ms)."},
+				"hud_visible":        map[string]any{"type": "boolean", "description": "Show or hide the desktop Skydive floating HUD window (action=hud; pass text to display model reply on screen)."},
+				"hud_compact":        map[string]any{"type": "boolean", "description": "Collapse (true) or expand (false) the desktop Skydive floating companion bar between sleek capsule pill and reply card (action=hud)."},
+				"speak_text":         map[string]any{"type": "string", "description": "Spoken reply to update the Floating HUD and read aloud non-blockingly in the same round-trip on action=listen or action=voice."},
+				"listen_after":       map[string]any{"type": "boolean", "description": "On action=speak or action=voice, immediately wait for the user's next spoken command and return [audio/wav, screenshot, uiContext] in the same single MCP call."},
+				"listen_next_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": maxSkydiveWaitMs, "description": "On action=speak or action=voice, wait up to listen_next_ms for the user's next spoken reply in the same single MCP call."},
+				"include_ui_context": map[string]any{"type": "boolean", "description": "Bundle <2ms pure-Go Win32 foreground window & control coordinates snapshot on listen (default true when ALLOW_GUI=1)."},
+				"includeImage":       map[string]any{"type": "boolean", "description": "Include bundled 1:1 desktop screenshot image block on listen (default true when ALLOW_GUI=1 && ALLOW_SCREENSHOT=1)."},
+				"includeAudio":       map[string]any{"type": "boolean", "description": "Include native MCP audio/wav block in action=listen response (default true)."},
+				"includeBase64":      map[string]any{"type": "boolean", "description": "Also include raw WAV dataBase64 in JSON metadata for text-only MCP channels (default false)."},
+				"savePath":           map[string]any{"type": "string", "description": "Optional path inside allowed roots to save the captured spoken WAV (action=listen)."},
+				"instructions":       map[string]any{"type": "string"},
+				"folder":             map[string]any{"type": "string"},
+				"new_session":        map[string]any{"type": "boolean"},
+				"wait_ms":            map[string]any{"type": "integer", "minimum": 0, "maximum": maxSkydiveWaitMs},
+				"after_seq":          map[string]any{"type": "integer", "minimum": 0},
+				"wait_turn_done":     map[string]any{"type": "boolean"},
+				"capture_still":      map[string]any{"type": "boolean"},
+				"yield_on_human":     map[string]any{"type": "boolean"},
 				"commands": map[string]any{
 					"type":     "array",
 					"minItems": 1,
@@ -141,7 +150,7 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
 
 			case "listen":
-				return runDirectVoiceListenToolCall(cfg, auth, mgr, args, strArg(args, "control_pin"), authCtx)
+				return runDirectVoiceListenToolCall(cfg, auth, mgr, args, strArg(args, "control_pin"), authCtx, "")
 			}
 
 			if err := auth.VerifyControlPin(authCtx, strArg(args, "control_pin")); err != nil {
@@ -266,7 +275,34 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				if err != nil {
 					return core.ErrorResult(err)
 				}
-				return core.JSONResult(map[string]any{"ok": true, "voice": snap.Voice, "directVoice": snap.DirectVoice, "skydive": snap})
+				spoken := ""
+				if on {
+					if greet := cmp.Or(strings.TrimSpace(strArg(args, "speak_text")), strings.TrimSpace(strArg(args, "text"))); greet != "" {
+						if serr := mgr.SpeakDirectVoice(greet); serr != nil {
+							return core.ErrorResult(serr)
+						}
+						spoken = greet
+					}
+					listenMs := cmp.Or(intArg(args, "listen_next_ms", 0), intArg(args, "wait_ms", 0))
+					if boolArg(args, "listen_after", false) && listenMs <= 0 {
+						listenMs = 12000
+					}
+					if listenMs > 0 {
+						largs := make(map[string]any, len(args)+1)
+						for k, v := range args {
+							if k != "text" && k != "speak_text" {
+								largs[k] = v
+							}
+						}
+						largs["wait_ms"] = listenMs
+						return runDirectVoiceListenToolCall(cfg, auth, mgr, largs, strArg(args, "control_pin"), authCtx, spoken)
+					}
+				}
+				out := map[string]any{"ok": true, "voice": snap.Voice, "directVoice": snap.DirectVoice, "skydive": snap}
+				if spoken != "" {
+					out["spoken"] = spoken
+				}
+				return core.JSONResult(out)
 
 			case "mute":
 				on := boolArg(args, "muted", true)
@@ -277,12 +313,26 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				return core.JSONResult(map[string]any{"ok": true, "muted": snap.Muted, "skydive": snap})
 
 			case "speak":
-				txt := cmp.Or(strings.TrimSpace(strArg(args, "text")), strings.TrimSpace(strArg(args, "prompt")))
+				txt := cmp.Or(strings.TrimSpace(strArg(args, "text")), strings.TrimSpace(strArg(args, "speak_text")), strings.TrimSpace(strArg(args, "prompt")))
 				if txt == "" {
 					return core.ErrorResult(fmt.Errorf("text or prompt is required for action=speak"))
 				}
 				if err := mgr.SpeakDirectVoice(txt); err != nil {
 					return core.ErrorResult(err)
+				}
+				listenMs := cmp.Or(intArg(args, "listen_next_ms", 0), intArg(args, "wait_ms", 0))
+				if boolArg(args, "listen_after", false) && listenMs <= 0 {
+					listenMs = 12000
+				}
+				if listenMs > 0 {
+					largs := make(map[string]any, len(args)+1)
+					for k, v := range args {
+						if k != "text" && k != "speak_text" && k != "prompt" {
+							largs[k] = v
+						}
+					}
+					largs["wait_ms"] = listenMs
+					return runDirectVoiceListenToolCall(cfg, auth, mgr, largs, strArg(args, "control_pin"), authCtx, txt)
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
@@ -308,6 +358,10 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				} else if upd.Reply != nil {
 					v := true
 					upd.Visible = &v
+				}
+				if _, hasComp := args["hud_compact"]; hasComp {
+					c := boolArg(args, "hud_compact", false)
+					upd.Compact = &c
 				}
 				snap, err := mgr.SetHUD(upd)
 				if err != nil {
