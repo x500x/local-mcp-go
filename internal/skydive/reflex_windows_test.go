@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
+	"unsafe"
 )
 
 var (
@@ -451,4 +453,90 @@ func TestSherpaStreamingNoTrailingSyllableClippingOnCalc(t *testing.T) {
 		t.Fatalf("expected <700ms Stage-1 commit preserving full '计算器' without swallowing '器', got %d ms %q", latencyMs, got)
 	}
 }
+
+func TestWin11NotepadStrictMatchFocusClearOverwriteAndContinuationE2E(t *testing.T) {
+	// 1. Browser/chat window whose title mentions "记事本" MUST NEVER match "记事本" / "notepad"
+	fakeWins := []ReflexWindow{
+		{HWND: 9001, Process: "chrome.exe", ClassName: "Chrome_WidgetWin_1", Title: "修复 Skydive 记事本关闭 - Google Chrome"},
+		{HWND: 9002, Process: "Typora.exe", ClassName: "Chrome_WidgetWin_1", Title: "notepad 笔记 - Typora"},
+	}
+	if got, ok := matchReflexWindow(fakeWins, "记事本"); ok {
+		t.Fatalf("expected browser/editor mentioning '记事本' in title NOT to hijack Notepad match, got %+v", got)
+	}
+	if !isGhostwriteIntoEditorIntent("打开记事本写个小说") || !isGhostwriteIntoEditorIntent("在记事本里随便写篇小说") {
+		t.Fatalf("expected compound '打开记事本写个小说' to route directly to Ghostwriter")
+	}
+
+	// 2. Real Win11 Notepad E2E: save prior foreground window, launch/focus Notepad, verify true foreground + clear + write + append + clean close
+	prevFG := getInteractiveForegroundHWND()
+	npHWND, title, ok := FocusOrLaunchWindow("记事本")
+	if !ok || npHWND == 0 {
+		t.Skip("Notepad unavailable in this environment")
+	}
+	defer func() {
+		_, _ = DirectWriteWindowEdit(npHWND, "", true, false)
+		time.Sleep(50 * time.Millisecond)
+		postCleanWindowClose(npHWND)
+		time.Sleep(120 * time.Millisecond)
+		if prevFG != 0 && prevFG != npHWND {
+			forceForegroundHWND(prevFG)
+		}
+	}()
+
+	fgNow := getInteractiveForegroundHWND()
+	if fgNow != npHWND {
+		t.Fatalf("expected Notepad HWND %d (%q) to hold real foreground focus, got fg=%d", npHWND, title, fgNow)
+	}
+	editChild := findBestEditableChildHWND(npHWND, true)
+	if editChild == 0 {
+		t.Fatalf("expected visible RichEditD2DPT/Edit child inside Notepad HWND %d", npHWND)
+	}
+
+	readEditText := func() string {
+		var buf [1024]uint16
+		var copied uintptr
+		_, _, _ = pSendMessageTimeoutWWin.Call(editChild, 0x000D, uintptr(len(buf)), uintptr(unsafe.Pointer(&buf[0])), smtoBlockAbortIfHungWin, 150, uintptr(unsafe.Pointer(&copied)))
+		n := min(int(copied), len(buf)-1)
+		return string(utf16.Decode(buf[:max(0, n)]))
+	}
+
+	// Seed stale dirty text (simulating Win11 Notepad TabState session restore)
+	if _, ok := DirectWriteWindowEdit(npHWND, "残留的旧小说垃圾内容_MUST_BE_CLEARED", true, false); !ok {
+		t.Fatal("DirectWriteWindowEdit seed failed")
+	}
+	if got := readEditText(); !strings.Contains(got, "MUST_BE_CLEARED") {
+		t.Fatalf("expected seeded dirty text, got %q", got)
+	}
+
+	// Steal focus back to previous foreground window (simulating Chrome stealing focus), then overwrite with clearFirst=true!
+	if prevFG != 0 && prevFG != npHWND {
+		forceForegroundHWND(prevFG)
+		time.Sleep(40 * time.Millisecond)
+	}
+	novelPart1 := "第一章 零点星河\n风雪掠过荒原，远处的灯塔忽然亮起。"
+	if _, ok := DirectWriteWindowEdit(npHWND, novelPart1, true, false); !ok {
+		t.Fatal("DirectWriteWindowEdit clear+overwrite failed")
+	}
+	if fgAfter := getInteractiveForegroundHWND(); fgAfter != npHWND {
+		t.Fatalf("expected DirectWriteWindowEdit to restore Notepad foreground focus, got fg=%d want=%d", fgAfter, npHWND)
+	}
+	gotAfterOverwrite := readEditText()
+	if strings.Contains(gotAfterOverwrite, "MUST_BE_CLEARED") {
+		t.Fatalf("stale text was NOT cleared: %q", gotAfterOverwrite)
+	}
+	if gotAfterOverwrite != "第一章 零点星河\r\n风雪掠过荒原，远处的灯塔忽然亮起。" {
+		t.Fatalf("unexpected text after overwrite: %q", gotAfterOverwrite)
+	}
+
+	// Append continuation without clearing
+	if _, ok := DirectWriteWindowEdit(npHWND, "\n少年推开了木门。", false, true); !ok {
+		t.Fatal("DirectWriteWindowEdit continuation append failed")
+	}
+	gotAfterAppend := readEditText()
+	wantFull := "第一章 零点星河\r\n风雪掠过荒原，远处的灯塔忽然亮起。\r\n少年推开了木门。"
+	if gotAfterAppend != wantFull {
+		t.Fatalf("unexpected text after continuation:\ngot:  %q\nwant: %q", gotAfterAppend, wantFull)
+	}
+}
+
 

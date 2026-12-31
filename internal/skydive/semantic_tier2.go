@@ -359,24 +359,47 @@ func isEditableControl(c *ReflexControl) bool {
 	return false
 }
 
-func isGhostwriteIntoEditorIntent(clean string) bool {
-	low := strings.ToLower(strings.TrimSpace(clean))
-	// Multi-step commands asking to open a new app first ("打开记事本写点小说") go to the multi-op agent so Step 1 opens the app.
-	for _, nav := range []string{"打开", "启动", "新建文件", "搜索", "关闭", "关掉", "点击"} {
-		if strings.HasPrefix(low, nav) {
-			return false
-		}
-	}
+func hasGhostwriteVerb(low string) bool {
 	for _, kw := range []string{
 		"写点", "写一段", "写一篇", "写首", "写一首", "写个", "写一个", "写封", "写一封", "写两", "写几",
+		"写篇", "写部", "写本", "写小说", "写故事", "写诗", "写文章",
 		"随便写", "帮我写", "往里面写", "在里面写", "在这里写", "里面写",
-		"编一个", "编一段", "来一段", "生成一段", "起草", "续写", "接着写", "继续写", "接着往下写",
+		"编一个", "编一段", "来一段", "生成一段", "创作", "起草", "续写", "接着写", "继续写", "接着往下写",
 	} {
 		if strings.Contains(low, kw) {
 			return true
 		}
 	}
 	return false
+}
+
+func extractExplicitEditorTarget(low string) string {
+	switch {
+	case strings.Contains(low, "记事本") || strings.Contains(low, "记实本") || strings.Contains(low, "计事本") || strings.Contains(low, "notepad"):
+		return "记事本"
+	case strings.Contains(low, "typora"):
+		return "typora"
+	default:
+		return ""
+	}
+}
+
+func isGhostwriteIntoEditorIntent(clean string) bool {
+	low := strings.ToLower(strings.TrimSpace(clean))
+	if !hasGhostwriteVerb(low) {
+		return false
+	}
+	// Allow compound editor+write commands like "打开记事本写个小说" / "启动记事本随便写篇小说" directly in Ghostwriter,
+	// while still routing non-editor navigation commands ("打开浏览器搜索...", "关闭...") to the multi-op vision agent.
+	for _, nav := range []string{"搜索", "关闭", "关掉", "点击"} {
+		if strings.HasPrefix(low, nav) {
+			return false
+		}
+	}
+	if strings.HasPrefix(low, "打开") || strings.HasPrefix(low, "启动") {
+		return extractExplicitEditorTarget(low) != ""
+	}
+	return true
 }
 
 // ExecuteInPlaceSemanticTask runs an open-ended spoken or HUD-typed desktop instruction (such as "往里面随便写点小说",
@@ -480,25 +503,23 @@ func (m *Manager) ExecuteInPlaceSemanticTask(rawInstruction string) {
 	}()
 }
 
-func (m *Manager) ensureEditorFocusedForGhostwrite(ctx context.Context, clean string, ui ReflexUISnapshot) (string, ReflexUISnapshot, error) {
+func isLiveDesktopHost(h Host) bool {
+	return isNativeDesktopHost(h)
+}
+
+func (m *Manager) ensureEditorFocusedForGhostwrite(ctx context.Context, clean string, ui ReflexUISnapshot) (string, uintptr, ReflexUISnapshot, error) {
 	m.mu.Lock()
 	_ = m.ensureEngineLocked()
 	host := m.host
 	m.mu.Unlock()
 	if host == nil {
-		return "", ui, errors.New("desktop host unavailable")
+		return "", 0, ui, errors.New("desktop host unavailable")
 	}
+	liveHost := isLiveDesktopHost(host)
 
-	// If the user mentioned a specific open editor ("在记事本里...") or just opened an editor ("打开记事本" -> "往里面随便写点小说")
-	// while another window stole foreground focus, restore the target editor window first!
 	low := strings.ToLower(clean)
-	wantWin := ""
-	switch {
-	case strings.Contains(low, "记事本") || strings.Contains(low, "notepad"):
-		wantWin = "记事本"
-	case strings.Contains(low, "typora"):
-		wantWin = "typora"
-	case !isEditorWindow(ui.ActiveWindow) && !isEditableControl(ui.FocusedControl):
+	wantWin := extractExplicitEditorTarget(low)
+	if wantWin == "" && !isEditorWindow(ui.ActiveWindow) && !isEditableControl(ui.FocusedControl) {
 		if recent := m.recentOpenedApp(45 * time.Second); recent != "" {
 			wantWin = recent
 		} else {
@@ -511,22 +532,40 @@ func (m *Manager) ensureEditorFocusedForGhostwrite(ctx context.Context, clean st
 			}
 		}
 	}
-	if wantWin != "" && (!isEditorWindow(ui.ActiveWindow) || (strings.Contains(wantWin, "记事本") && ui.ActiveWindow != nil && !strings.Contains(strings.ToLower(ui.ActiveWindow.Process), "notepad"))) {
-		if _, ok := reflexActivateMatchingWindow(ui.TopWindows, wantWin); ok {
-			time.Sleep(80 * time.Millisecond)
-			ui, _ = m.getPerceptionSnapshot(ctx, false)
+
+	var targetHWND uintptr
+	if wantWin != "" && liveHost {
+		needFocusOrLaunch := !isEditorWindow(ui.ActiveWindow) ||
+			(wantWin == "记事本" && (ui.ActiveWindow == nil || !strings.Contains(strings.ToLower(ui.ActiveWindow.Process), "notepad"))) ||
+			strings.HasPrefix(low, "打开") || strings.HasPrefix(low, "启动")
+		if needFocusOrLaunch {
+			if h, lbl, ok := FocusOrLaunchWindow(wantWin); ok && h != 0 {
+				targetHWND = h
+				m.noteOpenedApp(cmp.Or(lbl, wantWin))
+				time.Sleep(60 * time.Millisecond)
+				ui, _ = m.getPerceptionSnapshot(ctx, false)
+			} else if _, ok := reflexActivateMatchingWindow(ui.TopWindows, wantWin); ok {
+				time.Sleep(80 * time.Millisecond)
+				ui, _ = m.getPerceptionSnapshot(ctx, false)
+			}
 		}
 	}
+	if targetHWND == 0 && liveHost && ui.ActiveWindow != nil && ui.ActiveWindow.HWND != 0 {
+		targetHWND = uintptr(ui.ActiveWindow.HWND)
+	}
 
-	// Click editable child area once if window is active but focus isn't inside its text control yet.
+	// Click editable child area with a 25ms hold if window is active without a native UTF-16 edit control focused yet.
 	if !isEditableControl(ui.FocusedControl) {
 		for _, c := range ui.Controls {
 			cCopy := c
 			if c.Enabled && c.Bounds.Width > 40 && c.Bounds.Height > 24 && isEditableControl(&cCopy) {
 				if m.CheckDirectGuard(OnMouse, true) == nil {
-					_ = host.Move(float64(c.Bounds.ClickX), float64(c.Bounds.ClickY), "", 0)
-					_ = host.Button("left", true, float64(c.Bounds.ClickX), float64(c.Bounds.ClickY), 1, 0)
-					_ = host.Button("left", false, float64(c.Bounds.ClickX), float64(c.Bounds.ClickY), 1, 0)
+					cx := max(c.Bounds.X+24, min(c.Bounds.ClickX, c.Bounds.X+160))
+					cy := max(c.Bounds.Y+24, min(c.Bounds.ClickY, c.Bounds.Y+120))
+					_ = host.Move(float64(cx), float64(cy), "", 0)
+					_ = host.Button("left", true, float64(cx), float64(cy), 1, 0)
+					time.Sleep(25 * time.Millisecond)
+					_ = host.Button("left", false, float64(cx), float64(cy), 1, 0)
 					time.Sleep(35 * time.Millisecond)
 					ui, _ = m.getPerceptionSnapshot(ctx, false)
 				}
@@ -539,7 +578,7 @@ func (m *Manager) ensureEditorFocusedForGhostwrite(ctx context.Context, clean st
 	if ui.ActiveWindow != nil && strings.TrimSpace(ui.ActiveWindow.Title) != "" {
 		winName = ui.ActiveWindow.Title
 	}
-	return winName, ui, nil
+	return winName, targetHWND, ui, nil
 }
 
 func (m *Manager) typeMultilineTextLive(ctx context.Context, text string) error {
@@ -591,7 +630,7 @@ func (m *Manager) typeMultilineTextLive(ctx context.Context, text string) error 
 
 func (m *Manager) runStreamingGhostwriter(ctx context.Context, target semanticTarget, instruction string, ui ReflexUISnapshot) error {
 	started := time.Now()
-	winName, liveUI, err := m.ensureEditorFocusedForGhostwrite(ctx, instruction, ui)
+	winName, winHWND, liveUI, err := m.ensureEditorFocusedForGhostwrite(ctx, instruction, ui)
 	if err != nil {
 		return err
 	}
@@ -627,25 +666,50 @@ func (m *Manager) runStreamingGhostwriter(ctx context.Context, target semanticTa
 			}
 		}
 	}
-	hasDirtyScratchTab := strings.HasPrefix(strings.TrimSpace(winName), "*")
+	isNotepadTarget := (liveUI.ActiveWindow != nil && (strings.Contains(strings.ToLower(liveUI.ActiveWindow.Process), "notepad") || strings.EqualFold(liveUI.ActiveWindow.ClassName, "Notepad"))) ||
+		strings.Contains(strings.ToLower(winName), "notepad") || strings.Contains(winName, "记事本")
+	hasDirtyScratchTab := strings.HasPrefix(strings.TrimSpace(winName), "*") || isNotepadTarget
+	shouldClear := !isContinuation && (isReplace || isNotepadTarget || prevExcerpt != "" || hasDirtyScratchTab)
 
-	if (existingLen > 0 || hasDirtyScratchTab) && m.CheckDirectGuard(OnKeys, true) == nil {
+	useDirectEdit := false
+	if m.CheckDirectGuard(OnKeys, true) == nil {
 		m.mu.Lock()
 		host := m.host
 		m.mu.Unlock()
-		if host != nil {
-			if !isContinuation && (isReplace || prevExcerpt != "" || hasDirtyScratchTab) {
+		liveHost := isLiveDesktopHost(host)
+		if shouldClear {
+			if liveHost && winHWND != 0 {
+				if _, ok := DirectWriteWindowEdit(winHWND, "", true, false); ok {
+					useDirectEdit = true
+				}
+			}
+			if !useDirectEdit && (existingLen > 0 || hasDirtyScratchTab || isReplace) && host != nil {
 				_ = host.Press(reflexKey("a"), ModControl, "")
-				time.Sleep(20 * time.Millisecond)
+				time.Sleep(25 * time.Millisecond)
 				_ = host.Press(reflexKey("backspace"), 0, "")
-				time.Sleep(20 * time.Millisecond)
-			} else {
+				time.Sleep(25 * time.Millisecond)
+			}
+		} else if existingLen > 0 {
+			sep := "\n"
+			if !isContinuation {
+				sep = "\n\n"
+			}
+			if liveHost && winHWND != 0 {
+				if _, ok := DirectWriteWindowEdit(winHWND, sep, false, true); ok {
+					useDirectEdit = true
+				}
+			}
+			if !useDirectEdit && host != nil {
 				_ = host.Press(reflexKey("end"), ModControl, "")
 				time.Sleep(15 * time.Millisecond)
 				_ = host.Press(reflexKey("return"), 0, "")
 				if !isContinuation {
 					_ = host.Press(reflexKey("return"), 0, "")
 				}
+			}
+		} else if liveHost && winHWND != 0 {
+			if _, ok := DirectWriteWindowEdit(winHWND, "", false, true); ok {
+				useDirectEdit = true
 			}
 		}
 	}
@@ -698,8 +762,22 @@ func (m *Manager) runStreamingGhostwriter(ctx context.Context, target semanticTa
 		if s == "" {
 			return nil
 		}
-		if err := m.typeMultilineTextLive(ctx, s); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if err := m.CheckDirectGuard(OnKeys, true); err != nil {
+			return err
+		}
+		wroteDirect := false
+		if useDirectEdit {
+			if _, ok := DirectWriteWindowEdit(winHWND, s, false, true); ok {
+				wroteDirect = true
+			}
+		}
+		if !wroteDirect {
+			if err := m.typeMultilineTextLive(ctx, s); err != nil {
+				return err
+			}
 		}
 		typedRunes += utf8.RuneCountInString(s)
 		fullBuf.WriteString(s)
@@ -1029,9 +1107,14 @@ func (m *Manager) executeSemanticOp(ctx context.Context, op semanticDesktopOp) (
 		if err := m.CheckDirectGuard(OnMouse|OnKeys, true); err != nil {
 			return "", false, err
 		}
+		if _, lbl, ok := FocusOrLaunchWindow(op.Target); ok {
+			m.noteOpenedApp(lbl)
+			time.Sleep(80 * time.Millisecond)
+			return "opened " + lbl, false, nil
+		}
 		if lbl, ok := reflexLaunchKnownTarget(op.Target); ok {
 			m.noteOpenedApp(lbl)
-			time.Sleep(180 * time.Millisecond)
+			time.Sleep(220 * time.Millisecond)
 			return "opened " + lbl, false, nil
 		}
 		ui, _ := m.getPerceptionSnapshot(ctx, false)
@@ -1091,8 +1174,19 @@ func (m *Manager) executeSemanticOp(ctx context.Context, op semanticDesktopOp) (
 		if txt == "" {
 			txt = op.Target
 		}
-		if err := m.typeMultilineTextLive(ctx, txt); err != nil {
+		if err := m.CheckDirectGuard(OnKeys, true); err != nil {
 			return "", false, err
+		}
+		wrote := false
+		if isLiveDesktopHost(host) {
+			if _, ok := DirectWriteWindowEdit(0, txt, false, true); ok {
+				wrote = true
+			}
+		}
+		if !wrote {
+			if err := m.typeMultilineTextLive(ctx, txt); err != nil {
+				return "", false, err
+			}
 		}
 		if op.PressEnter {
 			_ = host.Press(reflexKey("return"), 0, "")

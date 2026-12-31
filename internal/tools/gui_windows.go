@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/x500x/local-mcp-go/internal/core"
+	"github.com/x500x/local-mcp-go/internal/skydive"
 )
 
 var (
@@ -285,9 +286,9 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 				}
 				_, _, _ = procSetCursorPos.Call(uintptr(int32(x)), uintptr(int32(y)))
 				for i := 0; i < clicks; i++ {
-					_, _, _ = procMouseEvent.Call(down, 0, 0, 0, 0)
+					_, _, _ = procMouseEvent.Call(down, 0, 0, 0, winSkydiveExtraMagic)
 					time.Sleep(25 * time.Millisecond)
-					_, _, _ = procMouseEvent.Call(up, 0, 0, 0, 0)
+					_, _, _ = procMouseEvent.Call(up, 0, 0, 0, winSkydiveExtraMagic)
 					if i+1 < clicks {
 						time.Sleep(60 * time.Millisecond)
 					}
@@ -347,13 +348,16 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 		},
 		{
 			Name:        "type_text",
-			Description: "Paste UTF-8 text into active Windows app.",
+			Description: "Paste or write UTF-8 text into the active or target Windows app (uses direct RichEdit/Edit messaging on Notepad/Win32 editors with optional clear, falling back to SendInput Ctrl+V).",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"text"},
 				"properties": map[string]any{
 					"text":             map[string]any{"type": "string"},
+					"app":              map[string]any{"type": "string", "description": "Optional target window/app (e.g. 'notepad' or '记事本') to focus or launch before writing."},
+					"target":           map[string]any{"type": "string", "description": "Alias of app for focusing/launching target editor window before writing."},
+					"clear":            map[string]any{"type": "boolean", "description": "Clear existing text in the target/active editor before writing."},
 					"restoreClipboard": map[string]any{"type": "boolean"},
 					"control_pin":      map[string]any{"type": "string"},
 				},
@@ -366,6 +370,49 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 					return core.ErrorResult(err)
 				}
 				text := strArg(args, "text")
+				clearFirst := boolArg(args, "clear", false)
+				targetApp := strings.TrimSpace(strArg(args, "app"))
+				if targetApp == "" {
+					targetApp = strings.TrimSpace(strArg(args, "target"))
+				}
+				var targetHWND uintptr
+				var focusedTitle string
+				if targetApp != "" {
+					if h, lbl, ok := skydive.FocusOrLaunchWindow(targetApp); ok && h != 0 {
+						targetHWND = h
+						focusedTitle = lbl
+					}
+				}
+				// Fast, deterministic, zero-clipboard direct write for Win11 Notepad (RichEditD2DPT) & Win32 Edit/RichEdit
+				if totalLen, ok := skydive.DirectWriteWindowEdit(targetHWND, text, clearFirst, !clearFirst); ok {
+					res := map[string]any{
+						"ok":          true,
+						"method":      "direct_edit",
+						"chars":       len([]rune(text)),
+						"totalLength": totalLen,
+						"cleared":     clearFirst,
+					}
+					if focusedTitle != "" {
+						res["window"] = focusedTitle
+					}
+					return core.JSONResult(res)
+				}
+
+				if clearFirst {
+					sendWinKeyVK(0x11, true)
+					time.Sleep(18 * time.Millisecond)
+					sendWinKeyVK('A', true)
+					time.Sleep(30 * time.Millisecond)
+					sendWinKeyVK('A', false)
+					time.Sleep(10 * time.Millisecond)
+					sendWinKeyVK(0x11, false)
+					time.Sleep(25 * time.Millisecond)
+					sendWinKeyVK(0x08, true)
+					time.Sleep(25 * time.Millisecond)
+					sendWinKeyVK(0x08, false)
+					time.Sleep(25 * time.Millisecond)
+				}
+
 				restore := boolArg(args, "restoreClipboard", false)
 				var prevText string
 				var hadPrevText bool
@@ -375,13 +422,15 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 				if err := setWinClipboardText(text); err != nil {
 					return core.ErrorResult(err)
 				}
-				_, _, _ = procKeybdEvent.Call(0x11, 0, 0, 0)
-				_, _, _ = procKeybdEvent.Call('V', 0, 0, 0)
-				time.Sleep(30 * time.Millisecond)
-				_, _, _ = procKeybdEvent.Call('V', 0, keyEventKeyUp, 0)
-				_, _, _ = procKeybdEvent.Call(0x11, 0, keyEventKeyUp, 0)
+				sendWinKeyVK(0x11, true)
+				time.Sleep(18 * time.Millisecond)
+				sendWinKeyVK('V', true)
+				time.Sleep(35 * time.Millisecond)
+				sendWinKeyVK('V', false)
+				time.Sleep(10 * time.Millisecond)
+				sendWinKeyVK(0x11, false)
 				if restore {
-					time.Sleep(80 * time.Millisecond)
+					time.Sleep(220 * time.Millisecond)
 					if hadPrevText {
 						_ = setWinClipboardText(prevText)
 					} else if openWinClipboard() == nil {
@@ -389,7 +438,17 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 						procCloseClipboard.Call()
 					}
 				}
-				return core.JSONResult(map[string]any{"ok": true, "chars": len([]rune(text)), "restoredClipboard": restore})
+				res := map[string]any{
+					"ok":                true,
+					"method":            "clipboard_paste",
+					"chars":             len([]rune(text)),
+					"cleared":           clearFirst,
+					"restoredClipboard": restore,
+				}
+				if focusedTitle != "" {
+					res["window"] = focusedTitle
+				}
+				return core.JSONResult(res)
 			},
 		},
 	}

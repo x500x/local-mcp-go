@@ -331,7 +331,7 @@ var (
 	fastTopWinAcc   []FastUIWindow
 	fastChildCBOnce = sync.OnceValue(func() uintptr {
 		return syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-			if len(fastChildAcc) >= 32 {
+			if len(fastChildAcc) >= 64 {
 				return 0
 			}
 			vis, _, _ := procIsWindowVisible.Call(hwnd)
@@ -467,6 +467,7 @@ func captureFastDesktopUIContext() *FastUIContext {
 		fastEnumMu.Unlock()
 
 		probedTextboxes := 0
+		var primaryTextbox *FastUIControl
 		for i := range out.Controls {
 			if out.Controls[i].Role != "textbox" {
 				continue
@@ -474,12 +475,19 @@ func captureFastDesktopUIContext() *FastUIContext {
 			if out.FocusedControl != nil && out.Controls[i].HWND == out.FocusedControl.HWND {
 				out.Controls[i].TextLength = out.FocusedControl.TextLength
 				out.Controls[i].ValuePreview = out.FocusedControl.ValuePreview
-				continue
-			}
-			if probedTextboxes < 2 {
+			} else if probedTextboxes < 3 {
 				out.Controls[i].TextLength, out.Controls[i].ValuePreview = fastTextboxContentPreview(uintptr(out.Controls[i].HWND))
 				probedTextboxes++
 			}
+			if out.Controls[i].Enabled && (primaryTextbox == nil || out.Controls[i].Bounds.Width*out.Controls[i].Bounds.Height > primaryTextbox.Bounds.Width*primaryTextbox.Bounds.Height) {
+				cCopy := out.Controls[i]
+				primaryTextbox = &cCopy
+			}
+		}
+		// When Win11 WinUI3/XAML Notepad temporarily leaves GetGUIThreadInfo.HwndFocus on DesktopChildSiteBridge or 0,
+		// surface the primary RichEditD2DPT/Edit textbox as FocusedControl so textLength & valuePreview are never hidden.
+		if primaryTextbox != nil && (out.FocusedControl == nil || (out.FocusedControl.Role == "" && out.FocusedControl.Text == "")) {
+			out.FocusedControl = primaryTextbox
 		}
 	}
 

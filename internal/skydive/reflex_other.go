@@ -2,6 +2,10 @@
 
 package skydive
 
+func isNativeDesktopHost(_ Host) bool {
+	return false
+}
+
 func reflexWindowShowState(_ string) bool {
 	return false
 }
@@ -27,3 +31,12 @@ func LaunchDesktopTargetForeground(_ string) bool {
 	return false
 }
 
+// FocusOrLaunchWindow is a non-Windows stub.
+func FocusOrLaunchWindow(_ string) (uintptr, string, bool) {
+	return 0, "", false
+}
+
+// DirectWriteWindowEdit is a non-Windows stub.
+func DirectWriteWindowEdit(_ uintptr, _ string, _ bool, _ bool) (int, bool) {
+	return 0, false
+}

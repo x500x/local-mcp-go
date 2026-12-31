@@ -49,7 +49,7 @@ var computerInspectActionMap = map[string]string{
 var computerCoreFields = []string{
 	"pid", "window_id", "app", "target", "background",
 	"x", "y", "x2", "y2", "dx", "dy", "w", "h", "radius", "button", "coord_space",
-	"text", "keys", "key", "holdMs",
+	"text", "clear", "keys", "key", "holdMs",
 	"restoreClipboard", "tool", "wait_ms",
 	"includeImage", "includeAudio", "includeBase64", "includeUiTree", "include_ui_context", "maxWidth", "savePath",
 	"voice", "muted", "after_seq", "keep_listening", "transcribe", "silence_ms", "listen_next_ms", "speak_text",
@@ -1142,6 +1142,12 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 		case "type":
 			if _, ok := byName["type_text"]; ok {
 				payload := map[string]any{"text": strArg(merged, "text")}
+				if app := strings.TrimSpace(cmp.Or(strArg(merged, "app"), strArg(merged, "target"))); app != "" {
+					payload["app"] = app
+				}
+				if _, hasClr := merged["clear"]; hasClr {
+					payload["clear"] = boolArg(merged, "clear", false)
+				}
 				if _, hasRC := merged["restoreClipboard"]; hasRC {
 					payload["restoreClipboard"] = boolArg(merged, "restoreClipboard", true)
 				}
@@ -1366,6 +1372,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"button":             map[string]any{"type": "string"},
 				"coord_space":        map[string]any{"type": "string", "enum": []string{"desktop", "frame", "normalized_1000"}, "description": "Coordinate space for x/y mouse actions: 'desktop' (default, 1:1 with native single-display screenshot & uiContext), 'frame' (scaled multi-display/4K Skydive frame pixels), or 'normalized_1000' (0..1000 grid)."},
 				"text":               map[string]any{"type": "string"},
+				"clear":              map[string]any{"type": "boolean", "description": "Clear existing text in the target/active editor before typing (action=type)."},
 				"keys":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"key":                map[string]any{"type": "string"},
 				"holdMs":             map[string]any{"type": "integer"},

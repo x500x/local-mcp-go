@@ -32,7 +32,9 @@ When the user asks to start or test Skydive voice control (for example, "开启 
    Track `lastSeq = utteranceSeq` (or `latestUtteranceSeq`) and pass `after_seq=lastSeq` on every follow-up `computer` or `skydive` call so multi-breath utterances spoken while you act are coalesced in order without skipping:
    - **Spoken stop**: If `listening` is already `false` in the response (0ms local stop triggered on "你可以停了") or the user asks to stop ("可以停了", "停止监听", "结束语音", "stop"), call `skydive(action="stop")` if still listening and conclude your turn cleanly.
    - **Desktop or writing action**: Execute via `computer` (using `batch` for multi-step sequences) with `after_seq=lastSeq`, `capture_after=true`, `include_ocr=true`, `include_ui_context=true`, `hud_text="✓ <concise status>"`, and `listen_next_ms=35000`.
-   - **Clean editor writes**: Before typing fresh or replacement content into an editor (`RichEditD2DPT`, `Edit`, etc.), check `focusedControl.textLength` and `valuePreview` (and leading `*` on `activeWindow.title`). If non-empty and the user did NOT ask to continue or append ("继续", "接着", "续写"), prepend `{action:"key", keys:["CTRL","A"]}` and `{action:"key", keys:["BACKSPACE"]}` in the same `batch` before `{action:"type", restoreClipboard:true, text:"..."}` so old or session-restored text is cleared first.
+   - **Atomic Notepad / editor writing (focus + clear + write)**: When writing fresh or replacement content into Notepad (`记事本`) or an editor (and the user did NOT ask to continue/append via "继续", "接着", "续写"):
+     - Prefer `computer(action="type", app="notepad", clear=true, restoreClipboard=true, text="...", after_seq=lastSeq, capture_after=true, include_ocr=true, include_ui_context=true, hud_text="✓ 已写入记事本", listen_next_ms=35000)` — this automatically launches or focuses Notepad, clears stale session-restored text, and writes directly into `RichEditD2DPT` without clipboard or IME glitches.
+     - On older binaries or non-Win32 editors (Typora, VS Code, browser textareas), click the editor interior (`clickX, clickY`), send `{action:"key", keys:["CTRL","A"]}` + `{action:"key", keys:["BACKSPACE"]}`, then `{action:"type", restoreClipboard=true, text:"..."}`.
    - **Spoken question**: When the user asks a direct question expecting an answer ("为什么…", "你回答问题", "屏幕上这是什么"), highlight the relevant area with `computer(action="ink", ...)` if helpful, and answer via `skydive(action="speak", text="<1-2 concise sentences>", tts=true, after_seq=lastSeq, listen_after=true, wait_ms=35000)` so the user hears your answer aloud AND sees it pinned in the detached whisper platter below the top-center capsule. Keep `tts=false` for routine desktop actions.
 
 4. **Keep looping inside the same turn while the conversation is active.**
@@ -45,11 +47,11 @@ When the user types a desktop task directly in chat without requesting live micr
 1. **Look first.**
    Call `computer(action="screenshot", wait_still=true, include_ui_context=true, include_ocr=true)` to inspect the settled 1:1 frame, UI controls, and OCR coordinates.
 2. **Batch every visible step into one action call.**
-   Combine visible steps (click field, clear if replacing, type text, press Enter) into one `computer(action="batch", steps=[...], capture_after=true, wait_still=true, hud_text="...")` call.
+   Combine visible steps (or pass `app="notepad", clear=true` on `action="type"` for Notepad writing) into one `computer` call with `capture_after=true, wait_still=true, hud_text="..."`.
 3. **Point things out visually with transparent screen ink.**
    Use `computer(action="ink", shape="rect", x=..., y=..., w=..., h=..., color="#22c55e", text="...")` and clear stale ink with `computer(action="clear_ink")`.
 4. **Verify from the post-action snapshot.**
-   Confirm the expected window or text change in `capture_after`'s `uiContext`, `screenText`, and frame; if unchanged, switch methods rather than repeating failed coordinates.
+   Confirm the expected window or text change in `capture_after`'s `uiContext` (`focusedControl.textLength` / `valuePreview`), `screenText`, and frame; if unchanged, switch methods rather than repeating failed coordinates.
 
 ## Skydive Principles & Gotchas
 
