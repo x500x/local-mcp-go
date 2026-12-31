@@ -156,6 +156,10 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 	for _, e := range s.EnabledSkills {
 		enabledSet[strings.ToLower(e)] = struct{}{}
 	}
+	disabledSet := make(map[string]struct{}, len(s.DisabledSkills))
+	for _, d := range s.DisabledSkills {
+		disabledSet[strings.ToLower(d)] = struct{}{}
+	}
 	pinnedSet := make(map[string]struct{}, len(s.PinnedSkills))
 	for _, p := range s.PinnedSkills {
 		pinnedSet[strings.ToLower(p)] = struct{}{}
@@ -203,6 +207,21 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 	}
 
 	seen := make(map[string]struct{})
+	builtinNames := make(map[string]struct{})
+	if entries, err := fs.ReadDir(bundledskills.BundledFS, "."); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			if b, err := fs.ReadFile(bundledskills.BundledFS, e.Name()+"/SKILL.md"); err == nil {
+				name, _ := parseSkillFrontmatter(string(b))
+				if name == "" {
+					name = e.Name()
+				}
+				builtinNames[strings.ToLower(name)] = struct{}{}
+			}
+		}
+	}
 	trySkillDir := func(srcID, skillDir string) bool {
 		skillFile := filepath.Join(skillDir, "SKILL.md")
 		b, err := os.ReadFile(skillFile)
@@ -219,14 +238,23 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 		}
 		seen[key] = struct{}{}
 		_, isEnabled := enabledSet[key]
+		_, isDisabled := disabledSet[key]
+		_, isBuiltinOverride := builtinNames[key]
 		_, isPinned := pinnedSet[key]
+		disabled := !isEnabled
+		if isBuiltinOverride {
+			disabled = isDisabled
+			if key == "localmcp-bootstrap" && !s.GeminiAutoReconnect && !s.GeminiCheckpointRelay {
+				disabled = true
+			}
+		}
 		skills = append(skills, DiscoveredSkill{
 			Name:        name,
 			Description: desc,
 			Path:        skillFile,
 			Dir:         skillDir,
 			Source:      srcID,
-			Disabled:    !isEnabled,
+			Disabled:    disabled,
 			Pinned:      isPinned,
 		})
 		return true
@@ -302,9 +330,10 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 			}
 			seen[key] = struct{}{}
 			_, isPinned := pinnedSet[key]
-			disabled := false
-			if key == "localmcp-bootstrap" {
-				disabled = !s.GeminiAutoReconnect && !s.GeminiCheckpointRelay
+			_, isDisabled := disabledSet[key]
+			disabled := isDisabled
+			if key == "localmcp-bootstrap" && !s.GeminiAutoReconnect && !s.GeminiCheckpointRelay {
+				disabled = true
 			}
 			skills = append(skills, DiscoveredSkill{
 				Name:        name,

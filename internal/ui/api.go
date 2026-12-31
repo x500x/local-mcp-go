@@ -925,12 +925,13 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		u.slowCache.skillSources = sources
 		u.slowMu.Unlock()
 		core.SendJSON(w, http.StatusOK, map[string]any{
-			"ok":            true,
-			"enabledSkills": u.config.State().EnabledSkills,
-			"pinnedSkills":  u.config.State().PinnedSkills,
-			"skills":        skills,
-			"sources":       sources,
-			"savedAt":       time.Now().Format(time.RFC3339),
+			"ok":             true,
+			"enabledSkills":  u.config.State().EnabledSkills,
+			"disabledSkills": u.config.State().DisabledSkills,
+			"pinnedSkills":   u.config.State().PinnedSkills,
+			"skills":         skills,
+			"sources":        sources,
+			"savedAt":        time.Now().Format(time.RFC3339),
 		}, nil)
 
 	case r.Method == http.MethodGet && p == "/api/ui/admin/skills/list":

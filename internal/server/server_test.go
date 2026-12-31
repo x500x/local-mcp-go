@@ -645,11 +645,39 @@ func TestFileShareUploadAndLocalSkills(t *testing.T) {
 		t.Fatalf("admin skills/read failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 5. Bundled localmcp-bootstrap skill is loaded & enabled by default
+	// 5. Bundled localmcp-bootstrap and skydive skills are loaded & enabled by default, and can be disabled via disabledSkills
 	listBundled := callMCP("local_skills", map[string]any{"action": "list", "query": "localmcp-bootstrap"})
 	listBundledText := listBundled["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	if !strings.Contains(listBundledText, `"name":"localmcp-bootstrap"`) || !strings.Contains(listBundledText, `"source":"builtin"`) {
 		t.Fatalf("expected bundled localmcp-bootstrap skill to be enabled by default, got: %s", listBundledText)
+	}
+	listSkydive := callMCP("local_skills", map[string]any{"action": "list", "query": "skydive"})
+	listSkydiveText := listSkydive["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(listSkydiveText, `"name":"skydive"`) {
+		t.Fatalf("expected bundled skydive skill to be enabled by default, got: %s", listSkydiveText)
+	}
+	// Disable both built-in skills via admin API and verify they are excluded by default
+	req = httptest.NewRequest(http.MethodPost, "/api/ui/admin/skills", strings.NewReader(`{"enabledSkills":["demo-skill"],"disabledSkills":["localmcp-bootstrap","skydive"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable built-in skills failed: %d %s", rec.Code, rec.Body.String())
+	}
+	listSkydiveOff := callMCP("local_skills", map[string]any{"action": "list", "query": "skydive"})
+	listSkydiveOffText := listSkydiveOff["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if strings.Contains(listSkydiveOffText, `"name":"skydive"`) {
+		t.Fatalf("expected skydive to be hidden when disabled via disabledSkills, got: %s", listSkydiveOffText)
+	}
+	// Re-enable built-in skills
+	req = httptest.NewRequest(http.MethodPost, "/api/ui/admin/skills", strings.NewReader(`{"enabledSkills":["demo-skill"],"disabledSkills":[]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("re-enable built-in skills failed: %d %s", rec.Code, rec.Body.String())
 	}
 	readBundled := callMCP("local_skills", map[string]any{"action": "read", "name": "localmcp-bootstrap"})
 	readBundledText := readBundled["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)

@@ -3678,12 +3678,18 @@ function renderSkills() {
   skillState.list = all;
 
   const enabled = new Set((d.enabledSkills || []).map(x => String(x).toLowerCase()));
+  const disabled = new Set((d.disabledSkills || []).map(x => String(x).toLowerCase()));
   const pinned = new Set((d.pinnedSkills || []).map(x => String(x).toLowerCase()));
+  const isSkillOn = (s) => {
+    const key = String(s.name || '').toLowerCase();
+    if (String(s.source || '') === 'builtin') return !disabled.has(key) && !s.disabled;
+    return enabled.has(key);
+  };
 
   let enabledCnt = 0, pinnedCnt = 0, disabledCnt = 0;
   all.forEach(s => {
     const key = String(s.name || '').toLowerCase();
-    if (enabled.has(key)) enabledCnt++;
+    if (isSkillOn(s)) enabledCnt++;
     else disabledCnt++;
     if (pinned.has(key)) pinnedCnt++;
   });
@@ -3735,7 +3741,7 @@ function renderSkills() {
   const q = (document.getElementById('skillSearch')?.value || '').trim().toLowerCase();
   const rows = all.map((s, idx) => ({ s, idx })).filter(({ s }) => {
     const key = String(s.name || '').toLowerCase();
-    const isOn = enabled.has(key);
+    const isOn = isSkillOn(s);
     const isPin = pinned.has(key);
     if (skillState.status === 'enabled' && !isOn) return false;
     if (skillState.status === 'disabled' && isOn) return false;
@@ -3759,7 +3765,7 @@ function renderSkills() {
   document.getElementById('skillsList').innerHTML = rows.map(({ s, idx }) => {
     const name = String(s.name || '');
     const key = name.toLowerCase();
-    const isOn = enabled.has(key);
+    const isOn = isSkillOn(s);
     const isPin = pinned.has(key);
     return '<div class="row" style="' + (!isOn ? 'opacity:0.75' : '') + '">' +
       '<div style="min-width:0;flex:1">' +
@@ -3863,11 +3869,13 @@ function scheduleSkillSave(toastMsg) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           enabledSkills: state.data?.enabledSkills || [],
+          disabledSkills: state.data?.disabledSkills || [],
           pinnedSkills: state.data?.pinnedSkills || []
         })
       });
       if (res && state.data) {
         if (Array.isArray(res.enabledSkills)) state.data.enabledSkills = res.enabledSkills;
+        if (Array.isArray(res.disabledSkills)) state.data.disabledSkills = res.disabledSkills;
         if (Array.isArray(res.pinnedSkills)) state.data.pinnedSkills = res.pinnedSkills;
         if (Array.isArray(res.skills)) state.data.skills = res.skills;
         if (Array.isArray(res.sources)) state.data.skillSources = res.sources;
@@ -3884,12 +3892,21 @@ function toggleSkillEnableByIdx(idx) {
   const sk = skillState.list[idx];
   if (!sk || !state.data) return;
   const name = sk.name;
-  const enabled = new Set(state.data.enabledSkills || []);
-  let found = null;
-  enabled.forEach(x => { if (String(x).toLowerCase() === name.toLowerCase()) found = x; });
-  if (found !== null) enabled.delete(found); else enabled.add(name);
-  state.data.enabledSkills = Array.from(enabled);
-  sk.disabled = found !== null;
+  if (String(sk.source || '') === 'builtin') {
+    const disabled = new Set(state.data.disabledSkills || []);
+    let found = null;
+    disabled.forEach(x => { if (String(x).toLowerCase() === name.toLowerCase()) found = x; });
+    if (found !== null) disabled.delete(found); else disabled.add(name);
+    state.data.disabledSkills = Array.from(disabled);
+    sk.disabled = found === null;
+  } else {
+    const enabled = new Set(state.data.enabledSkills || []);
+    let found = null;
+    enabled.forEach(x => { if (String(x).toLowerCase() === name.toLowerCase()) found = x; });
+    if (found !== null) enabled.delete(found); else enabled.add(name);
+    state.data.enabledSkills = Array.from(enabled);
+    sk.disabled = found !== null;
+  }
   renderSkills();
   scheduleSkillSave();
 }
@@ -3912,13 +3929,24 @@ function batchSetSkills(enable) {
   if (!state.data) return;
   const names = skillState.filteredNames || [];
   if (!names.length) { toast('当前列表没有可操作的技能'); return; }
-  const cur = new Map((state.data.enabledSkills || []).map(x => [String(x).toLowerCase(), x]));
+  const byLower = new Map((skillState.list || []).map(s => [String(s.name || '').toLowerCase(), s]));
+  const curEn = new Map((state.data.enabledSkills || []).map(x => [String(x).toLowerCase(), x]));
+  const curDis = new Map((state.data.disabledSkills || []).map(x => [String(x).toLowerCase(), x]));
   names.forEach(n => {
     const key = n.toLowerCase();
-    if (enable) cur.set(key, n);
-    else cur.delete(key);
+    const sk = byLower.get(key);
+    if (sk && String(sk.source || '') === 'builtin') {
+      if (enable) curDis.delete(key);
+      else curDis.set(key, n);
+      sk.disabled = !enable;
+    } else {
+      if (enable) curEn.set(key, n);
+      else curEn.delete(key);
+      if (sk) sk.disabled = !enable;
+    }
   });
-  state.data.enabledSkills = Array.from(cur.values());
+  state.data.enabledSkills = Array.from(curEn.values());
+  state.data.disabledSkills = Array.from(curDis.values());
   renderSkills();
   scheduleSkillSave(enable ? t('已启用当前列表 {0} 项技能', names.length) : t('已禁用当前列表 {0} 项技能', names.length));
 }
@@ -3926,6 +3954,14 @@ function batchSetSkills(enable) {
 function disableAllSkills() {
   if (!state.data) return;
   state.data.enabledSkills = [];
+  const dis = new Map((state.data.disabledSkills || []).map(x => [String(x).toLowerCase(), x]));
+  (skillState.list || []).forEach(sk => {
+    if (String(sk.source || '') === 'builtin' && sk.name) {
+      dis.set(String(sk.name).toLowerCase(), sk.name);
+    }
+    sk.disabled = true;
+  });
+  state.data.disabledSkills = Array.from(dis.values());
   renderSkills();
   scheduleSkillSave('已禁用全部本机技能');
 }
