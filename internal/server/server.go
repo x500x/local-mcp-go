@@ -85,6 +85,7 @@ func New(cfg *core.RuntimeConfig) *Server {
 			Speed:            skydive.Speed(st.SkydiveSpeed),
 			Display:          uint32(max(0, st.SkydiveDisplay)),
 			Voice:            st.SkydiveVoice,
+			VoiceSpeak:       st.SkydiveVoiceSpeak,
 			VoiceTranscribe:  st.SkydiveVoiceTranscribe,
 			VoiceLock:        st.SkydiveVoiceLock,
 			VoiceThreshold:   st.SkydiveVoiceThreshold,
@@ -195,6 +196,7 @@ func (s *Server) Close() {
 	if s.Skydive != nil {
 		s.Skydive.Close()
 	}
+	tools.CloseScreenOCR()
 	if s.UIRouter != nil {
 		s.UIRouter.Close()
 	}

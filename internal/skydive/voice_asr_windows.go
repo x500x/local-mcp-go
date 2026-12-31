@@ -129,6 +129,7 @@ func (d *winASRDaemon) recognize(ctx context.Context, wav []byte) (string, strin
 		}
 		cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command", psASRWorkerScript)
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: winNoWindow}
+		cmd.Stderr = io.Discard
 		inPipe, err := cmd.StdinPipe()
 		if err != nil {
 			return "", "", 0, err

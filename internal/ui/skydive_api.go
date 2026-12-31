@@ -74,6 +74,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			Speed            *string  `json:"speed"`
 			Display          *int     `json:"display"`
 			Voice            *bool    `json:"voice"`
+			VoiceSpeak       *bool    `json:"voiceSpeak"`
 			VoiceTranscribe  *bool    `json:"voiceTranscribe"`
 			VoiceLock        *bool    `json:"voiceLock"`
 			VoiceThreshold   *float64 `json:"voiceThreshold"`
@@ -125,6 +126,9 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			}
 			if body.Voice != nil {
 				cs.SkydiveVoice = *body.Voice
+			}
+			if body.VoiceSpeak != nil {
+				cs.SkydiveVoiceSpeak = *body.VoiceSpeak
 			}
 			if body.VoiceTranscribe != nil {
 				cs.SkydiveVoiceTranscribe = *body.VoiceTranscribe

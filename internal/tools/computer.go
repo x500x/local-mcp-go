@@ -299,8 +299,15 @@ func runDirectVoiceListenToolCall(
 			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
 				return core.ErrorResult(err)
 			}
-			if err := mgr.SpeakDirectVoice(spoken); err != nil {
+			if err := mgr.CheckDirectGuard(0, false); err != nil {
 				return core.ErrorResult(err)
+			}
+			if cfg.State().SkydiveVoiceSpeak || boolArg(args, "tts", false) {
+				if err := mgr.SpeakDirectVoice(spoken); err != nil {
+					return core.ErrorResult(err)
+				}
+			} else {
+				mgr.SetHUDModelReply(spoken, true)
 			}
 		}
 	}
@@ -362,9 +369,16 @@ func runDirectVoiceListenToolCall(
 	includeBase64 := boolArg(args, "includeBase64", false)
 	silenceMs := max(0, intArg(args, "silence_ms", 0))
 	var transcribePtr *bool
+	autoBridgeTranscribe := false
 	if _, hasTr := args["transcribe"]; hasTr {
 		v := boolArg(args, "transcribe", false)
 		transcribePtr = &v
+	} else if authCtx.IsCloudTextBridge {
+		// Cloud HTTP MCP connectors (such as Gemini Web) strip binary audio/wav blocks and block sandbox mediaUrl egress;
+		// auto-enable zero-config speech transcription so spoken commands always arrive as actionable text.
+		v := true
+		transcribePtr = &v
+		autoBridgeTranscribe = true
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+3*time.Second)
@@ -431,6 +445,12 @@ func runDirectVoiceListenToolCall(
 		"voiceprintVerified":   utt.VoiceprintVerified,
 		"voiceprintSimilarity": utt.VoiceprintSimilarity,
 	}
+	if autoBridgeTranscribe {
+		meta["transcribeAutoBridge"] = true
+	}
+	if utt.Typed {
+		meta["typed"] = true
+	}
 	if res.AudioPrimary {
 		meta["audioHint"] = "Speech transcription is disabled (audio-first mode); listen to the attached 16 kHz audio/wav block (or fetch mediaUrl) directly."
 	}
@@ -484,11 +504,12 @@ func runDirectVoiceListenToolCall(
 	}
 
 	metaBytes, _ := json.Marshal(meta)
-	if !includeAudio && len(extraMedia) == 0 {
+	hasWAV := includeAudio && len(utt.WAVBytes) > 44
+	if !hasWAV && len(extraMedia) == 0 {
 		return core.TextResult(string(metaBytes))
 	}
 	items := make([]core.ContentItem, 0, 2+len(extraMedia))
-	if includeAudio {
+	if hasWAV {
 		items = append(items, core.ContentItem{
 			Type:     "audio",
 			MimeType: "audio/wav",
@@ -500,7 +521,7 @@ func runDirectVoiceListenToolCall(
 		Type: "text",
 		Text: string(metaBytes),
 	})
-	return core.ToolResult{Content: items}
+	return enrichResultWithBridgeScreenText(core.ToolResult{Content: items}, args, authCtx)
 }
 
 func shouldUseSkydiveCapture(merged map[string]any) bool {
@@ -1226,13 +1247,21 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			if txt == "" {
 				return core.ErrorResult(fmt.Errorf("text is required for action=speak"))
 			}
-			if err := mgr.SpeakDirectVoice(txt); err != nil {
+			if err := mgr.CheckDirectGuard(0, false); err != nil {
 				return core.ErrorResult(err)
+			}
+			if cfg.State().SkydiveVoiceSpeak || boolArg(merged, "tts", false) {
+				if err := mgr.SpeakDirectVoice(txt); err != nil {
+					return core.ErrorResult(err)
+				}
+			} else {
+				mgr.SetHUDModelReply(txt, true)
 			}
 			return core.JSONResult(map[string]any{
 				"ok":     true,
 				"action": "speak",
 				"spoken": txt,
+				"silent": !cfg.State().SkydiveVoiceSpeak && !boolArg(merged, "tts", false),
 			})
 
 		case "hush":
@@ -1294,7 +1323,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 
 	return ToolDef{
 		Name:        "computer",
-		Description: "Unified desktop/mobile computer-use tool powered by the Skydive subsystem: zero-config multi-display topology & thumbnail strip (displays / screenshot with include_strip), zero-config live voice I/O with enrolled voiceprint speaker lock, anti-echo guard & desktop floating HUD showing model replies and interactive recording toggle (voice / listen / speak / hush / mute / hud), visual stillness waiting (wait_still), transparent screen ink annotations (ink / clear_ink), human-takeover yield & circuit-breaker safety (yield_on_human), keyboard/mouse/drag/scroll/exec/CUA/batch actions, and optional local VLM sub-loop delegation (delegate).",
+		Description: "Unified desktop/mobile computer-use tool powered by the Skydive subsystem (authentic OpenAI Skydive silent action-first mode — NO voice TTS readout by default): top-center Liquid-Glass floating bar ('Talk or type', Ctrl+Shift+Space), zero-config live voice & typed input listening with enrolled voiceprint speaker lock & anti-echo guard (listen / voice / mute / hud), 1:1 multi-display vision with stillness waiting & automatic Win32 UI + WinRT OCR coordinates (displays / screenshot / wait_still), transparent on-screen ink callouts (ink / clear_ink), human-takeover yield & Esc-Esc circuit-breaker safety (yield_on_human), keyboard/mouse/drag/scroll/exec/CUA/batch actions, and optional local VLM sub-loop delegation (delegate).",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -1344,9 +1373,11 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"muted":              map[string]any{"type": "boolean", "description": "Mute or unmute microphone during active voice listening (action=mute)."},
 				"after_seq":          map[string]any{"type": "integer", "minimum": 0, "description": "Return next spoken utterance after utteranceSeq (action=listen)."},
 				"keep_listening":     map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
-				"transcribe":         map[string]any{"type": "boolean", "description": "Run local/configured ASR speech transcription on action=listen (default false / SKYDIVE_VOICE_TRANSCRIBE=0 so multimodal models rely directly on native 16 kHz audio/wav with <1ms commit latency)."},
+				"transcribe":         map[string]any{"type": "boolean", "description": "Run local/gateway ASR speech transcription on action=listen (auto-enabled on text-only cloud MCP connectors; defaults to SKYDIVE_VOICE_TRANSCRIBE on native audio clients)."},
+				"include_ocr":        map[string]any{"type": "boolean", "description": "Extract ~38ms local WinRT OCR visible text phrases with 1:1 desktop click coordinates into screenText (auto-enabled on text-only cloud MCP connectors)."},
+				"tts":                map[string]any{"type": "boolean", "description": "Explicitly force audible host speaker TTS on action=speak (default false; Skydive acts silently like OpenAI Skydive unless SKYDIVE_VOICE_SPEAK=1 or tts=true)."},
 				"silence_ms":         map[string]any{"type": "integer", "minimum": 120, "maximum": 3000, "description": "Optional trailing-silence threshold in ms before VAD commits a spoken utterance on action=listen (default adaptive 320-380ms)."},
-				"speak_text":         map[string]any{"type": "string", "description": "Compound single-roundtrip spoken reply: updates the Floating HUD immediately and speaks non-blockingly via pipelined clause TTS while executing click/type/key/steps[] in the same call."},
+				"speak_text":         map[string]any{"type": "string", "description": "Optional brief visual status note displayed silently on the Skydive floating bar (no speaker TTS unless SKYDIVE_VOICE_SPEAK=1 or tts=true)."},
 				"capture_after":      map[string]any{"type": "boolean", "description": "Compound single-roundtrip post-action vision: capture settled desktop frame (and <2ms Win32 UI snapshot) immediately after executing action or batch steps[]."},
 				"listen_next_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": maxComputerDelegateWaitMs, "description": "Compound single-roundtrip follow-up listening: wait up to listen_next_ms after the action for the user's next spoken reply and return [audio/wav, image/jpeg, metadata] in the same call."},
 				"hud_text":           map[string]any{"type": "string", "description": "Optional model reply or live progress note to display in the desktop Skydive floating HUD window (usable on action=hud or piggybacked onto any computer action)."},
@@ -1427,8 +1458,15 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				if boolArg(topMerged, "capture_after", false) && !cfg.State().AllowScreenshot {
 					return core.ErrorResult(fmt.Errorf("screenshots are disabled (ALLOW_SCREENSHOT=0)"))
 				}
-				if err := getSkydive().SpeakDirectVoice(speakText); err != nil {
+				if err := getSkydive().CheckDirectGuard(0, false); err != nil {
 					return core.ErrorResult(err)
+				}
+				if cfg.State().SkydiveVoiceSpeak || boolArg(topMerged, "tts", false) {
+					if err := getSkydive().SpeakDirectVoice(speakText); err != nil {
+						return core.ErrorResult(err)
+					}
+				} else {
+					getSkydive().SetHUDModelReply(speakText, true)
 				}
 			} else if hudTxt := strings.TrimSpace(strArg(topMerged, "hud_text")); hudTxt != "" && action == "batch" && getSkydive != nil {
 				if auth.VerifyControlPin(authCtx, controlPin) == nil {
@@ -1577,7 +1615,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			listenNextMs := intArg(topMerged, "listen_next_ms", 0)
 
 			if speakText == "" && !wantCaptureAfter && !wantUI && listenNextMs <= 0 {
-				return baseRes
+				return enrichResultWithBridgeScreenText(baseRes, topMerged, authCtx)
 			}
 			if wantCaptureAfter && !cfg.State().AllowScreenshot {
 				return core.ErrorResult(fmt.Errorf("screenshots are disabled (ALLOW_SCREENSHOT=0)"))
@@ -1652,6 +1690,9 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				if _, hasTr := topMerged["transcribe"]; hasTr {
 					v := boolArg(topMerged, "transcribe", false)
 					trPtr = &v
+				} else if authCtx.IsCloudTextBridge {
+					v := true
+					trPtr = &v
 				}
 				dur := time.Duration(listenNextMs) * time.Millisecond
 				lctx, lcancel := context.WithTimeout(context.Background(), dur+3*time.Second)
@@ -1666,8 +1707,8 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				if lerr == nil {
 					metaMap["listenNext"] = lres
 					if lres.Heard && lres.Utterance != nil {
-						wavB64 := base64.StdEncoding.EncodeToString(lres.Utterance.WAVBytes)
-						if boolArg(topMerged, "includeAudio", true) {
+						if boolArg(topMerged, "includeAudio", true) && len(lres.Utterance.WAVBytes) > 44 {
+							wavB64 := base64.StdEncoding.EncodeToString(lres.Utterance.WAVBytes)
 							mediaBlocks = append([]core.ContentItem{{
 								Type:     "audio",
 								MimeType: "audio/wav",
@@ -1698,7 +1739,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				Type: "text",
 				Text: string(metaBytes),
 			})
-			return core.ToolResult{Content: items}
+			return enrichResultWithBridgeScreenText(core.ToolResult{Content: items}, topMerged, authCtx)
 		},
 	}
 }

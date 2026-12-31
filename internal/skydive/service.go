@@ -65,6 +65,7 @@ type Settings struct {
 	Speed            Speed   `json:"speed"` // "deliberate", "balanced", "fast"
 	Display          uint32  `json:"display"`
 	Voice            bool    `json:"voice"`
+	VoiceSpeak       bool    `json:"voiceSpeak"`
 	VoiceTranscribe  bool    `json:"voiceTranscribe"`
 	VoiceLock        bool    `json:"voiceLock"`
 	VoiceThreshold   float64 `json:"voiceThreshold"`
@@ -219,6 +220,10 @@ type Manager struct {
 	micHealthMu     sync.Mutex
 	micHealthCached MicHardwareHealth
 	micHealthAt     time.Time
+
+	transcribeMu sync.Mutex
+	cachedVT     *voiceTranscriber
+	cachedVTKey  string
 
 	hudVisible       bool
 	hudDismissed     bool
@@ -657,13 +662,36 @@ func ProbeLocalMagpie(ctx context.Context, baseURL, apiKey string) (reachable bo
 }
 
 func looksLikeVisionModel(id string) bool {
-	low := strings.ToLower(id)
-	for _, kw := range []string{"vl", "vision", "omni", "gemini", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "claude-3", "claude-4", "claude-sonnet", "claude-opus", "kimi-k2.5", "kimi-k3", "glm-4v", "glm-4.6v", "glm-5", "pixtral", "step-", "minimax-m", "qwen3", "qwen4", "group/", "auto/"} {
+	low := strings.ToLower(strings.TrimSpace(id))
+	if idx := strings.LastIndexByte(low, '/'); idx >= 0 && idx+1 < len(low) {
+		low = low[idx+1:]
+	}
+	// Exclude text-only / reasoning-only / audio-only model families unless explicitly marked VL/vision/omni.
+	if !strings.Contains(low, "vl") && !strings.Contains(low, "vision") && !strings.Contains(low, "omni") {
+		for _, nonVis := range []string{"deepseek", "coder", "embed", "rerank", "whisper", "transcribe", "tts", "bge-"} {
+			if strings.Contains(low, nonVis) {
+				return false
+			}
+		}
+	}
+	for _, kw := range []string{"vl", "vision", "omni", "gemini", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "claude-3", "claude-4", "claude-sonnet", "claude-opus", "kimi-k2.5", "kimi-k3", "glm-4v", "glm-4.6v", "glm-5", "pixtral", "step-1v", "step-2v", "qwen3-vl", "qwen4-vl", "qwen2.5-vl"} {
 		if strings.Contains(low, kw) {
 			return true
 		}
 	}
 	return false
+}
+
+func visionModelPriority(id string) int {
+	low := strings.ToLower(strings.TrimSpace(id))
+	switch {
+	case strings.Contains(low, "gpt-6") || strings.Contains(low, "gemini") || strings.Contains(low, "claude-sonnet") || strings.Contains(low, "claude-opus"):
+		return 3
+	case strings.Contains(low, "gpt-5") || strings.Contains(low, "gpt-4o") || strings.Contains(low, "vl") || strings.Contains(low, "omni"):
+		return 2
+	default:
+		return 1
+	}
 }
 
 type offerBinder interface {
@@ -720,21 +748,27 @@ func (m *Manager) newSessionLink(on LinkEvents) (Link, error) {
 		return NewWebRTCLink(on)
 	}
 	if mode == "live" {
+		silent := !cfg.VoiceSpeak
+		var playFn func(pcm []byte, sr, ch int) error
+		if !silent {
+			playFn = func(pcm []byte, sr, ch int) error {
+				if eng == nil {
+					return nil
+				}
+				return eng.PlayStreamPCM(pcm, sr, ch)
+			}
+		}
 		ll, sid := NewLiveLink(LiveLinkOptions{
 			BaseURL:      gw,
 			APIKey:       apiKey,
 			Account:      account,
 			Model:        model,
+			SilentVoice:  silent,
 			Instructions: cfg.Instructions,
 			Platform:     PlatformName(),
 			Privacy:      m.privacy,
 			AudioGuard:   m.audioGuard,
-			PlayAudio: func(pcm []byte, sr, ch int) error {
-				if eng == nil {
-					return nil
-				}
-				return eng.PlayStreamPCM(pcm, sr, ch)
-			},
+			PlayAudio:    playFn,
 			FlushAudio: func() {
 				if eng != nil {
 					eng.FlushStreamPCM()
@@ -995,10 +1029,13 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 	isReqLive := lowReqMode == "live" || lowReqMode == "realtime" || lowReqMode == "gemini-live" || lowReqMode == "openai-realtime"
 	if model == "" && !isReqLive && lowReqMode != "webrtc" {
 		if ok, models, _ := ProbeLocalMagpie(ctx, baseURL, apiKey); ok {
+			bestPrio := 0
 			for _, mo := range models {
 				if mo.Mode == "direct" || mo.Mode == "live" {
-					model = mo.ID
-					break
+					if p := visionModelPriority(mo.ID); p > bestPrio {
+						bestPrio = p
+						model = mo.ID
+					}
 				}
 			}
 		}
@@ -1087,6 +1124,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 				Muted:        req.Muted,
 				Instructions: cmp.Or(strings.TrimSpace(req.Instructions), cfg.Instructions),
 				Folder:       cmp.Or(strings.TrimSpace(req.Folder), cfg.Folder),
+				SilentVoice:  !cfg.VoiceSpeak,
 				Drawing:      DrawingNames(),
 				Speech:       turn.Speech{Known: []string{"zh-CN", "en-US"}},
 			},

@@ -1468,7 +1468,7 @@ func getKbdHookCallback() uintptr {
 	kbdHookOnce.Do(func() {
 		kbdHookCB = syscall.NewCallback(func(nCode int, wParam uintptr, kb *wKbdLLHookStruct) uintptr {
 			if nCode >= 0 && kb != nil && (wParam == wmKeyDown || wParam == wmSysKeyDown) {
-				if kb.DwExtraInfo != skydiveWinMagic && (kb.Flags&llkhfInjected) == 0 {
+				if kb.DwExtraInfo != skydiveWinMagic && (kb.Flags&llkhfInjected) == 0 && !isHUDTypingFocused() {
 					if h := activeTapHost.Load(); h != nil && h.eng != nil {
 						vk := uint16(kb.VkCode & 0xFF)
 						code := winVKCustomFlag | vk

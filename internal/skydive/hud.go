@@ -1,25 +1,28 @@
 package skydive
 
 import (
+	"cmp"
 	"context"
-	"fmt"
 	"strings"
 	"time"
 )
 
-// HUDAction identifies an interactive button click or global shortcut inside the desktop Skydive floating HUD window.
+// HUDAction identifies an interactive button click or global shortcut inside the desktop Skydive floating bar.
 type HUDAction int
 
 const (
 	HUDActionToggleRecording HUDAction = iota + 1
 	HUDActionHush
+	HUDActionStop
 	HUDActionClose
 	HUDActionToggleCompact
 	HUDActionToggleAutonomous
 	HUDActionHotkeyToggle
+	HUDActionApprove
+	HUDActionReject
 )
 
-// HUDState describes the current observable state of the desktop Skydive floating companion bar.
+// HUDState describes the current observable state of the desktop Skydive top-center floating capsule bar.
 type HUDState struct {
 	Enabled          bool    `json:"enabled"`
 	Visible          bool    `json:"visible"`
@@ -29,6 +32,7 @@ type HUDState struct {
 	Muted            bool    `json:"muted"`
 	Speaking         bool    `json:"speaking"`
 	Working          bool    `json:"working"`
+	Reviewing        bool    `json:"reviewing,omitempty"`
 	MCPListening     bool    `json:"mcpListening"`
 	QueuedCount      int     `json:"queuedCount,omitempty"`
 	SubloopLive      bool    `json:"subloopLive"`
@@ -36,6 +40,7 @@ type HUDState struct {
 	MicLevel         float64 `json:"micLevel"`
 	SpeakLevel       float64 `json:"speakLevel"`
 	StatusLabel      string  `json:"statusLabel"`
+	ActionLabel      string  `json:"actionLabel,omitempty"`
 	ModelReply       string  `json:"modelReply,omitempty"`
 	LastHeardSummary string  `json:"lastHeard,omitempty"`
 	VoiceLockActive  bool    `json:"voiceLockActive"`
@@ -43,7 +48,7 @@ type HUDState struct {
 	UpdatedAt        string  `json:"updatedAt,omitempty"`
 }
 
-// HUDUpdate specifies fields to update on the Skydive floating HUD window.
+// HUDUpdate specifies fields to update on the Skydive floating bar.
 type HUDUpdate struct {
 	Visible         *bool
 	Compact         *bool
@@ -52,13 +57,13 @@ type HUDUpdate struct {
 	ToggleRecording bool
 }
 
-// InitDesktopHUD pre-initializes the native desktop companion HUD controller (hidden until summoned or active)
-// so its global desktop shortcut (Alt+Shift+S) is responsive immediately after server startup.
+// InitDesktopHUD pre-initializes the native desktop top-center Skydive bar (hidden until summoned or active)
+// so its global shortcuts (Ctrl+Shift+Space and Alt+Shift+S) respond immediately after server startup.
 func (m *Manager) InitDesktopHUD() {
 	if m == nil {
 		return
 	}
-	hostInitHUD(m.HandleHUDAction)
+	hostInitHUD(m.HandleHUDAction, m.SubmitHUDText)
 }
 
 func (m *Manager) peekCachedMagpieOK() bool {
@@ -82,6 +87,7 @@ func (m *Manager) computeHUDStateLocked(cfg Settings) HUDState {
 	if speaking && m.eng != nil {
 		speakLvl = max(0.0, min(1.0, m.eng.SpeakingLevel()))
 	}
+	reviewing := subloopLive && m.state == Reviewing
 	working := subloopLive && (m.state == Connecting || m.state == Working || m.state == Reviewing)
 
 	mcpListening := !subloopLive && (len(m.waiters) > 0 || (!m.lastMCPListenAt.IsZero() && time.Since(m.lastMCPListenAt) < 15*time.Second))
@@ -91,37 +97,29 @@ func (m *Manager) computeHUDStateLocked(cfg Settings) HUDState {
 	autoActive := voiceActive || speaking || subloopLive
 	visible := cfg.HUD && !m.circuitBreaker && (m.hudVisible || (!m.hudDismissed && autoActive))
 
+	actionLbl := strings.TrimSpace(m.label)
 	status := strings.TrimSpace(m.hudCustomStatus)
 	if status == "" {
 		switch {
 		case m.circuitBreaker:
-			status = "紧急熔断已开启"
-		case speaking:
-			status = "正在语音播报"
-		case subloopLive && m.state == Reviewing:
-			status = "等待确认敏感操作"
+			status = "Stopped"
+		case reviewing:
+			status = cmp.Or(actionLbl, "Review action")
 		case subloopLive && m.state == Yielding:
-			status = "礼让人工键鼠"
-		case subloopLive && recording:
-			status = "实时全双工对话中"
-		case subloopLive && working:
-			status = "实时执行桌面操作"
-		case recording && mcpListening:
-			status = "录音中 · MCP 实时聆听"
-		case recording && queued > 0:
-			status = fmt.Sprintf("录音中 · 已录 %d 条待取", queued)
-		case recording:
-			status = "录音中 · 待命聆听"
-		case voiceActive && muted:
-			status = "麦克风已静音"
+			status = "Paused (mouse active)"
 		case working:
-			status = "正在执行桌面操作"
+			status = cmp.Or(actionLbl, "Working…")
+		case recording:
+			status = "Listening"
+		case voiceActive && muted:
+			status = "Mic muted"
+		case speaking:
+			status = "Speaking"
 		default:
-			status = "录音已关闭"
+			status = "Talk or type"
 		}
 	}
 
-	// Lock-free atomic reads from AudioGuard (zero mutexes, zero COM calls).
 	var lockActive bool
 	var voiceSim float64
 	if m.audioGuard != nil {
@@ -146,6 +144,7 @@ func (m *Manager) computeHUDStateLocked(cfg Settings) HUDState {
 		Muted:            muted,
 		Speaking:         speaking,
 		Working:          working,
+		Reviewing:        reviewing,
 		MCPListening:     mcpListening,
 		QueuedCount:      queued,
 		SubloopLive:      subloopLive,
@@ -153,6 +152,7 @@ func (m *Manager) computeHUDStateLocked(cfg Settings) HUDState {
 		MicLevel:         lvl,
 		SpeakLevel:       speakLvl,
 		StatusLabel:      status,
+		ActionLabel:      actionLbl,
 		ModelReply:       m.hudReply,
 		LastHeardSummary: m.lastHeard,
 		VoiceLockActive:  lockActive,
@@ -183,7 +183,7 @@ func (m *Manager) syncHUD(levelOnly bool) {
 	m.mu.Lock()
 	st := m.computeHUDStateLocked(cfg)
 	if levelOnly {
-		if !st.Visible || now.Sub(m.hudLastLevelPush) < 40*time.Millisecond {
+		if !st.Visible || now.Sub(m.hudLastLevelPush) < 33*time.Millisecond {
 			m.mu.Unlock()
 			return
 		}
@@ -194,11 +194,10 @@ func (m *Manager) syncHUD(levelOnly bool) {
 	}
 	m.mu.Unlock()
 
-	hostUpdateHUD(st, m.HandleHUDAction)
+	hostUpdateHUD(st, m.HandleHUDAction, m.SubmitHUDText)
 }
 
-// SetHUDModelReply updates the model reply text shown in the floating HUD window and (when autoShow is true)
-// unhides and expands the floating companion card if SKYDIVE_HUD is enabled.
+// SetHUDModelReply updates the brief visual note shown in the detached whisper platter below the top-center Skydive bar.
 func (m *Manager) SetHUDModelReply(reply string, autoShow bool) {
 	if m == nil {
 		return
@@ -208,8 +207,8 @@ func (m *Manager) SetHUDModelReply(reply string, autoShow bool) {
 		return
 	}
 	m.mu.Lock()
+	m.hudReply = clean
 	if clean != "" {
-		m.hudReply = clean
 		m.hudCompact = false
 	}
 	m.hudCustomStatus = ""
@@ -223,7 +222,7 @@ func (m *Manager) SetHUDModelReply(reply string, autoShow bool) {
 	m.syncHUD(false)
 }
 
-// SetHUD updates the floating HUD visibility, compact/expanded mode, model reply text, custom status subtitle, or toggles recording.
+// SetHUD updates the floating bar visibility, whisper-platter collapse state, visual note text, custom status, or toggles recording.
 func (m *Manager) SetHUD(upd HUDUpdate) (Snapshot, error) {
 	if m == nil {
 		return Snapshot{}, nil
@@ -267,7 +266,7 @@ func (m *Manager) SetHUD(upd HUDUpdate) (Snapshot, error) {
 	return m.Status(ctx), nil
 }
 
-// ToggleHUDVisibility shows or hides the desktop Skydive floating companion bar (e.g. from the System Tray menu).
+// ToggleHUDVisibility shows or hides the desktop Skydive floating bar (e.g. from the System Tray menu).
 func (m *Manager) ToggleHUDVisibility() Snapshot {
 	if m == nil {
 		return Snapshot{}
@@ -278,8 +277,7 @@ func (m *Manager) ToggleHUDVisibility() Snapshot {
 	return snap
 }
 
-// ToggleHUDRecording toggles Skydive microphone recording on or off while keeping the floating HUD visible
-// so the user can turn recording on/off repeatedly right from the desktop floating window.
+// ToggleHUDRecording toggles Skydive microphone listening on or off while keeping the top-center floating pill open.
 func (m *Manager) ToggleHUDRecording() (Snapshot, error) {
 	if m == nil {
 		return Snapshot{}, nil
@@ -324,7 +322,7 @@ func (m *Manager) ToggleHUDRecording() (Snapshot, error) {
 	snap, err := m.SetDirectVoice(true)
 	if err != nil {
 		m.mu.Lock()
-		m.hudReply = "无法开启录音：" + err.Error()
+		m.hudReply = "无法开启麦克风：" + err.Error()
 		m.hudCompact = false
 		m.notifyLocked()
 		m.mu.Unlock()
@@ -333,7 +331,7 @@ func (m *Manager) ToggleHUDRecording() (Snapshot, error) {
 	return snap, err
 }
 
-// ToggleHUDAutonomousMode starts or stops an autonomous full-duplex Live/Magpie desktop session directly from the HUD.
+// ToggleHUDAutonomousMode starts or stops an autonomous local VLM/Live Skydive session directly from the floating bar.
 func (m *Manager) ToggleHUDAutonomousMode() {
 	if m == nil {
 		return
@@ -353,18 +351,11 @@ func (m *Manager) ToggleHUDAutonomousMode() {
 		NewSession: true,
 	})
 	if err != nil {
-		m.mu.Lock()
-		m.hudReply = "实时直连未就绪：" + err.Error()
-		m.hudCompact = false
-		m.hudVisible = true
-		m.hudDismissed = false
-		m.notifyLocked()
-		m.mu.Unlock()
-		m.syncHUD(false)
+		m.SetHUDModelReply("实时引擎未就绪："+err.Error(), true)
 	}
 }
 
-// HandleHUDAction processes interactive button clicks and global hotkeys from the native desktop floating HUD window.
+// HandleHUDAction processes interactive button clicks and global hotkeys from the native desktop Skydive floating bar.
 func (m *Manager) HandleHUDAction(act HUDAction) {
 	if m == nil {
 		return
@@ -374,9 +365,35 @@ func (m *Manager) HandleHUDAction(act HUDAction) {
 		_, _ = m.ToggleHUDRecording()
 	case HUDActionHush:
 		m.HushDirectVoice()
+	case HUDActionStop:
+		m.HushDirectVoice()
+		if m.IsSubloopActive() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = m.Order(ctx, Order{Do: "stop", Reason: "hud_stop"})
+			cancel()
+		}
+		m.syncHUD(false)
+	case HUDActionApprove:
+		if m.IsSubloopActive() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = m.Order(ctx, Order{Do: "approve"})
+			cancel()
+		}
+		m.syncHUD(false)
+	case HUDActionReject:
+		if m.IsSubloopActive() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = m.Order(ctx, Order{Do: "reject"})
+			cancel()
+		}
+		m.syncHUD(false)
 	case HUDActionToggleCompact:
 		m.mu.Lock()
-		m.hudCompact = !m.hudCompact
+		if m.hudReply != "" && !m.hudCompact {
+			m.hudCompact = true
+		} else {
+			m.hudCompact = !m.hudCompact
+		}
 		m.hudUpdatedAt = time.Now()
 		m.notifyLocked()
 		m.mu.Unlock()
@@ -388,9 +405,6 @@ func (m *Manager) HandleHUDAction(act HUDAction) {
 		if !st.Visible {
 			vis := true
 			_, _ = m.SetHUD(HUDUpdate{Visible: &vis})
-			if !st.Recording {
-				_, _ = m.ToggleHUDRecording()
-			}
 		} else {
 			_, _ = m.ToggleHUDRecording()
 		}

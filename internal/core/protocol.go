@@ -248,19 +248,27 @@ func HandleMCPRPCWithMedia(w http.ResponseWriter, r *http.Request, handler MCPHa
 
 	reqProto := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version"))
 	reqUA := strings.TrimSpace(r.Header.Get("User-Agent"))
+	authCtx.UserAgent = reqUA
 	if reqSessionID != "" && authCtx.SessionID == "" {
 		authCtx.SessionID = reqSessionID
 	}
-	if auth != nil && authCtx.ClientName == "" {
+	if auth != nil {
 		if reqSessionID != "" {
-			if sess, ok := auth.LookupMCPSession(reqSessionID); ok && sess.ClientName != "" {
-				authCtx.ClientName = sess.ClientName
+			if sess, ok := auth.LookupMCPSession(reqSessionID); ok {
+				if authCtx.ClientName == "" && sess.ClientName != "" {
+					authCtx.ClientName = sess.ClientName
+				}
+				if (authCtx.UserAgent == "" || !isGeminiCloudClient("", authCtx.UserAgent)) && sess.UserAgent != "" {
+					authCtx.UserAgent = sess.UserAgent
+				}
 			}
 		}
 		if authCtx.ClientName == "" {
 			authCtx.ClientName = auth.LookupCallerClientName(authCtx)
 		}
 	}
+	authCtx.IsCloudTextBridge = isGeminiCloudClient(authCtx.ClientName, authCtx.UserAgent) ||
+		(reqSessionID == "" && auth != nil && auth.HasRecentGeminiCloudSession())
 	baseMcpEndpoint := ""
 	if media != nil && auth != nil && auth.config != nil {
 		st := auth.config.State()
@@ -545,7 +553,7 @@ func dispatchSingleRPCWithMedia(req RPCRequest, handler MCPHandler, auth *AuthSe
 		result := handler.CallTool(params.Name, params.Arguments, authCtx)
 		result = SanitizeToolResultForWire(result)
 		if media != nil && baseMcpEndpoint != "" {
-			result = media.EnrichToolResultForHTTP(result, baseMcpEndpoint, isGeminiCloudClient(authCtx.ClientName, userAgent))
+			result = media.EnrichToolResultForHTTP(result, baseMcpEndpoint, authCtx.IsCloudTextBridge || isGeminiCloudClient(authCtx.ClientName, userAgent))
 		}
 		if modern && result.ResultType == "" {
 			result.ResultType = "complete"

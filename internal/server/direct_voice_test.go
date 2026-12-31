@@ -19,6 +19,7 @@ import (
 	"github.com/x500x/local-mcp-go/internal/core"
 	"github.com/x500x/local-mcp-go/internal/server"
 	"github.com/x500x/local-mcp-go/internal/skydive"
+	"github.com/x500x/local-mcp-go/internal/tools"
 )
 
 // synthHarmonicSpeechPCM16K synthesizes a realistic harmonic voiced signal (fundamental f0 + formant envelope)
@@ -401,33 +402,177 @@ func TestSkydiveFloatingHUDModelRepliesAndRecordingToggle(t *testing.T) {
 		t.Fatalf("expected piggybacked hud_text to update HUD reply, got %q", got)
 	}
 
-	// 3. Simulate user clicking [○ 开启录音] -> [● 关闭录音] on the desktop floating window:
-	//    Turning recording OFF via HUD button MUST keep the floating window visible so the user can turn it back ON!
+	// 3. Simulate user clicking the circular Mic toggle on the top-center floating capsule:
+	//    Turning recording OFF via HUD button MUST keep the floating capsule visible so the user can turn it back ON or type!
 	snapOn, errOn := srv.Skydive.ToggleHUDRecording()
 	if errOn == nil {
-		if !snapOn.HUD.Visible || !snapOn.HUD.Recording || !strings.Contains(snapOn.HUD.StatusLabel, "录音中") {
-			t.Fatalf("expected HUD recording ON and visible, got %+v", snapOn.HUD)
+		if !snapOn.HUD.Visible || !snapOn.HUD.Recording || snapOn.HUD.StatusLabel != "Listening" {
+			t.Fatalf("expected HUD recording ON with status 'Listening', got %+v", snapOn.HUD)
 		}
 		snapOff, errOff := srv.Skydive.ToggleHUDRecording()
 		if errOff != nil {
 			t.Fatalf("ToggleHUDRecording OFF failed: %v", errOff)
 		}
-		if !snapOff.HUD.Visible || snapOff.HUD.Recording || snapOff.HUD.StatusLabel != "录音已关闭" {
-			t.Fatalf("expected HUD to stay visible with status '录音已关闭' after toggling recording OFF, got %+v", snapOff.HUD)
+		if !snapOff.HUD.Visible || snapOff.HUD.Recording || snapOff.HUD.StatusLabel != "Talk or type" {
+			t.Fatalf("expected HUD to stay visible with status 'Talk or type' after toggling recording OFF, got %+v", snapOff.HUD)
 		}
 	}
 
-	// 4. Clicking [×] (HUDActionClose) dismisses the floating window until a new model reply / voice turn arrives.
+	// 4. Authentic silent Skydive behavior: action="speak" updates the floating whisper note silently (Speaking=false) when SKYDIVE_VOICE_SPEAK=0.
+	silentSpeak := srv.Registry.CallTool("computer", map[string]any{
+		"action": "speak",
+		"text":   "已完成整理",
+	}, secretCtx)
+	if silentSpeak.IsError || srv.Skydive.HUDStatus().Speaking || srv.Skydive.HUDStatus().ModelReply != "已完成整理" {
+		t.Fatalf("expected silent on-screen whisper note without TTS Speaking=true, got res=%+v hud=%+v", silentSpeak, srv.Skydive.HUDStatus())
+	}
+
+	// 5. Clicking [×] (HUDActionClose) minimizes the floating capsule until a new visual note / voice turn arrives.
 	srv.Skydive.HandleHUDAction(skydive.HUDActionClose)
 	if srv.Skydive.HUDStatus().Visible {
 		t.Fatalf("expected HUDActionClose to hide floating HUD")
 	}
 	skRes := srv.Registry.CallTool("skydive", map[string]any{
 		"action": "hud",
-		"text":   "新的模型回复已送达",
+		"text":   "新的视觉提示已送达",
 	}, secretCtx)
-	if skRes.IsError || !srv.Skydive.HUDStatus().Visible || srv.Skydive.HUDStatus().ModelReply != "新的模型回复已送达" {
-		t.Fatalf("expected skydive(action=hud) to re-show HUD with new reply, got res=%+v hud=%+v", skRes, srv.Skydive.HUDStatus())
+	if skRes.IsError || !srv.Skydive.HUDStatus().Visible || srv.Skydive.HUDStatus().ModelReply != "新的视觉提示已送达" {
+		t.Fatalf("expected skydive(action=hud) to re-show HUD with new note, got res=%+v hud=%+v", skRes, srv.Skydive.HUDStatus())
 	}
 }
+
+func TestGeminiCloudTextOnlyBridgeAutoTranscribeMagpieAndScreenOCR(t *testing.T) {
+	// Mock local Magpie gateway exposing /v1/models (with text-only deepseek + vision gpt-6.3-astra)
+	// and /v1/models?kind=transcription -> workbuddy/workbuddy-transcribe + /v1/audio/transcriptions.
+	var transcribeHits atomic.Int32
+	mockMagpie := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models" && r.URL.Query().Get("kind") == "transcription":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"workbuddy/workbuddy-transcribe","kind":"transcription"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"auto/deepseek-v4.1-flash-free","owned_by":"opencode"},{"id":"xingchiapi/gpt-6.3-astra","owned_by":"xingchiapi"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/audio/transcriptions":
+			transcribeHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"text":"打开任务管理器查看内存占用"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockMagpie.Close()
+
+	tools.SetScreenOCRHookForTest(func(_ context.Context, imgBytes []byte) []tools.ScreenTextItem {
+		if len(imgBytes) == 0 {
+			return nil
+		}
+		return []tools.ScreenTextItem{
+			{Text: "文件", ClickX: 65, ClickY: 38, X: 44, Y: 26, Width: 42, Height: 24},
+			{Text: "任务管理器", ClickX: 520, ClickY: 310, X: 470, Y: 298, Width: 100, Height: 24},
+		}
+	})
+	defer tools.SetScreenOCRHookForTest(nil)
+
+	// Verify ProbeLocalMagpie rejects text-only auto/deepseek-v4.1-flash-free and selects vision xingchiapi/gpt-6.3-astra.
+	okProbe, visModels, errProbe := skydive.ProbeLocalMagpie(context.Background(), mockMagpie.URL, "magpie")
+	if !okProbe || errProbe != nil {
+		t.Fatalf("ProbeLocalMagpie failed: ok=%v err=%v", okProbe, errProbe)
+	}
+	for _, m := range visModels {
+		if strings.Contains(m.ID, "deepseek") {
+			t.Fatalf("expected non-vision auto/deepseek-v4.1-flash-free to be filtered out, got %+v", visModels)
+		}
+	}
+
+	tmp := t.TempDir()
+	cfg := core.NewRuntimeConfigWithOverrides(tmp, map[string]string{
+		"LOCAL_CONTROL_ROOTS":      tmp,
+		"SECRET_KEY":               "cloud-bridge-secret",
+		"PUBLIC_MCP_URL":           "https://mcp.example.com/mcp",
+		"SKYDIVE_BASE_URL":         mockMagpie.URL,
+		"SKYDIVE_VOICE_TRANSCRIBE": "0", // Even with SKYDIVE_VOICE_TRANSCRIBE=0, Gemini Cloud bridge must auto-transcribe!
+		"ALLOW_GUI":                "1",
+		"ALLOW_SCREENSHOT":         "1",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+	h := srv.Handler()
+
+	// 1. Gemini Cloud MCP proxy performs initialize.
+	initBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-03-26",
+			"clientInfo":      map[string]any{"name": "Google-Gemini-MCP", "version": "1.0"},
+		},
+	})
+	initReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(initBody))
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("X-Secret-Key", "cloud-bridge-secret")
+	initRec := httptest.NewRecorder()
+	h.ServeHTTP(initRec, initReq)
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("initialize failed: %d %s", initRec.Code, initRec.Body.String())
+	}
+
+	// 2. Inject a voiced utterance and call skydive(action="listen") WITHOUT Mcp-Session-Id and with generic proxy User-Agent.
+	srv.Skydive.InjectDirectMicPCM16KForTest(synthHarmonicSpeechPCM16K(140.0, 1000.0, 900, 380))
+	listenBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "skydive",
+			"arguments": map[string]any{
+				"action":         "listen",
+				"wait_ms":        400,
+				"keep_listening": false,
+			},
+		},
+	})
+	listenReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(listenBody))
+	listenReq.Header.Set("Content-Type", "application/json")
+	listenReq.Header.Set("User-Agent", "frp-reverse-proxy/0.61")
+	listenReq.Header.Set("X-Secret-Key", "cloud-bridge-secret")
+	listenRec := httptest.NewRecorder()
+	h.ServeHTTP(listenRec, listenReq)
+	if listenRec.Code != http.StatusOK {
+		t.Fatalf("stateless Gemini bridge listen failed: %d %s", listenRec.Code, listenRec.Body.String())
+	}
+
+	var rpcResp struct {
+		Result struct {
+			Content []core.ContentItem `json:"content"`
+			IsError bool               `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(listenRec.Body.Bytes(), &rpcResp); err != nil || rpcResp.Result.IsError {
+		t.Fatalf("decode listen RPC response failed: err=%v body=%s", err, listenRec.Body.String())
+	}
+	var textBlock string
+	for _, blk := range rpcResp.Result.Content {
+		if blk.Type == "text" {
+			textBlock = blk.Text
+			break
+		}
+	}
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(textBlock), &meta); err != nil {
+		t.Fatalf("unmarshal listen text metadata: %v (%s)", err, textBlock)
+	}
+	if meta["transcript"] != "打开任务管理器查看内存占用" || meta["transcriptEngine"] != "workbuddy/workbuddy-transcribe" || meta["transcribeAutoBridge"] != true {
+		t.Fatalf("expected zero-config Magpie auto-transcription for Gemini cloud bridge, got hits=%d meta=%+v", transcribeHits.Load(), meta)
+	}
+	// If host desktop screenshot succeeded on this test runner, screenText OCR items must also be bundled automatically!
+	if _, hasFrame := meta["frame"]; hasFrame {
+		stArr, ok := meta["screenText"].([]any)
+		if !ok || len(stArr) < 2 {
+			t.Fatalf("expected bundled WinRT OCR screenText items alongside frame for cloud bridge, got %+v", meta["screenText"])
+		}
+	}
+}
+
 

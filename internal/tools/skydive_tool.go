@@ -52,7 +52,7 @@ func parseSkydiveSpeed(raw string) (skydive.Speed, error) {
 func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr func() *skydive.Manager) ToolDef {
 	return ToolDef{
 		Name:        "skydive",
-		Description: "Skydive desktop subsystem controller: zero-config MCP direct live voice & companion HUD with enrolled voiceprint speaker lock & anti-echo guard (SINGLE-ROUNDTRIP FAST LOOP: pass speak_text on action=listen, or listen_after=true / listen_next_ms on action=speak/voice, to speak aloud + wait for user's reply + receive [16kHz audio/wav, 1:1 desktop screenshot, <2ms Win32 UI coordinates] in ONE MCP call without multi-turn ping-pong!), subsystem health/topology/circuit-breaker status, frame-space computer.* command batches, or autonomous full-duplex Live/Magpie sub-loop (start/delegate).",
+		Description: "Skydive desktop subsystem controller (authentic OpenAI Skydive silent action-first mode — NO voice TTS readout by default): top-center Liquid-Glass floating bar ('Talk or type', Ctrl+Shift+Space), zero-config live voice & typed instruction listening with enrolled voiceprint speaker lock & anti-echo guard (action=listen returns automatic speech transcript + 1:1 desktop vision + Win32 UI & WinRT OCR click coordinates in ONE call; NEVER waste turns calling speak!), subsystem health/topology/circuit-breaker status, frame-space computer.* command batches, or autonomous local VLM/Live sub-loop (start/delegate).",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -77,11 +77,13 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				"voice":              map[string]any{"type": "boolean", "description": "Enable or disable zero-config MCP direct live voice listening (or toggle voice on an active sub-loop)."},
 				"muted":              map[string]any{"type": "boolean", "description": "Mute or unmute microphone during active voice mode."},
 				"keep_listening":     map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
-				"transcribe":         map[string]any{"type": "boolean", "description": "Run local/configured ASR speech transcription on action=listen (default false / SKYDIVE_VOICE_TRANSCRIBE=0 so multimodal models rely directly on native 16 kHz audio/wav with <1ms commit latency)."},
+				"transcribe":         map[string]any{"type": "boolean", "description": "Run local/gateway ASR speech transcription on action=listen (auto-enabled on text-only cloud MCP connectors; defaults to SKYDIVE_VOICE_TRANSCRIBE on native audio clients)."},
+				"include_ocr":        map[string]any{"type": "boolean", "description": "Extract ~38ms local WinRT OCR visible text phrases with 1:1 desktop click coordinates into screenText (auto-enabled on text-only cloud MCP connectors)."},
+				"tts":                map[string]any{"type": "boolean", "description": "Explicitly force audible host speaker TTS on action=speak (default false; Skydive acts silently like OpenAI Skydive unless SKYDIVE_VOICE_SPEAK=1 or tts=true)."},
 				"silence_ms":         map[string]any{"type": "integer", "minimum": 120, "maximum": 3000, "description": "Optional trailing-silence threshold in ms before VAD commits a spoken utterance on action=listen (default adaptive 320-380ms)."},
-				"hud_visible":        map[string]any{"type": "boolean", "description": "Show or hide the desktop Skydive floating HUD window (action=hud; pass text to display model reply on screen)."},
-				"hud_compact":        map[string]any{"type": "boolean", "description": "Collapse (true) or expand (false) the desktop Skydive floating companion bar between sleek capsule pill and reply card (action=hud)."},
-				"speak_text":         map[string]any{"type": "string", "description": "Spoken reply to update the Floating HUD and read aloud non-blockingly in the same round-trip on action=listen or action=voice."},
+				"hud_visible":        map[string]any{"type": "boolean", "description": "Show or hide the desktop Skydive top-center floating pill (action=hud; pass text to display a brief visual note)."},
+				"hud_compact":        map[string]any{"type": "boolean", "description": "Hide (true) or show (false) the detached whisper note platter below the Skydive top-center floating pill (action=hud)."},
+				"speak_text":         map[string]any{"type": "string", "description": "Optional brief visual note shown silently on the Skydive floating bar (no speaker TTS unless SKYDIVE_VOICE_SPEAK=1 or tts=true)."},
 				"listen_after":       map[string]any{"type": "boolean", "description": "On action=speak or action=voice, immediately wait for the user's next spoken command and return [audio/wav, screenshot, uiContext] in the same single MCP call."},
 				"listen_next_ms":     map[string]any{"type": "integer", "minimum": 0, "maximum": maxSkydiveWaitMs, "description": "On action=speak or action=voice, wait up to listen_next_ms for the user's next spoken reply in the same single MCP call."},
 				"include_ui_context": map[string]any{"type": "boolean", "description": "Bundle <2ms pure-Go Win32 foreground window & control coordinates snapshot on listen (default true when ALLOW_GUI=1)."},
@@ -278,8 +280,15 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				spoken := ""
 				if on {
 					if greet := cmp.Or(strings.TrimSpace(strArg(args, "speak_text")), strings.TrimSpace(strArg(args, "text"))); greet != "" {
-						if serr := mgr.SpeakDirectVoice(greet); serr != nil {
-							return core.ErrorResult(serr)
+						if err := mgr.CheckDirectGuard(0, false); err != nil {
+							return core.ErrorResult(err)
+						}
+						if st.SkydiveVoiceSpeak || boolArg(args, "tts", false) {
+							if serr := mgr.SpeakDirectVoice(greet); serr != nil {
+								return core.ErrorResult(serr)
+							}
+						} else {
+							mgr.SetHUDModelReply(greet, true)
 						}
 						spoken = greet
 					}
@@ -317,8 +326,15 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				if txt == "" {
 					return core.ErrorResult(fmt.Errorf("text or prompt is required for action=speak"))
 				}
-				if err := mgr.SpeakDirectVoice(txt); err != nil {
+				if err := mgr.CheckDirectGuard(0, false); err != nil {
 					return core.ErrorResult(err)
+				}
+				if st.SkydiveVoiceSpeak || boolArg(args, "tts", false) {
+					if err := mgr.SpeakDirectVoice(txt); err != nil {
+						return core.ErrorResult(err)
+					}
+				} else {
+					mgr.SetHUDModelReply(txt, true)
 				}
 				listenMs := cmp.Or(intArg(args, "listen_next_ms", 0), intArg(args, "wait_ms", 0))
 				if boolArg(args, "listen_after", false) && listenMs <= 0 {

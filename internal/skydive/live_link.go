@@ -49,6 +49,7 @@ type LiveLinkOptions struct {
 	Account      string
 	Model        string
 	VoiceName    string // optional voice override (e.g. "Aoede"/"Puck" for Gemini, "alloy"/"marin" for OpenAI)
+	SilentVoice  bool   // authentic Skydive silent mode: act directly without generating spoken TTS audio
 	Instructions string
 	Platform     string
 	Privacy      *PrivacyHook
@@ -420,10 +421,16 @@ func (l *liveLink) markSetupDone(err error) {
 
 func (l *liveLink) buildLiveSystemInstruction(engineContext string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "You are Skydive Live, a real-time full-duplex voice and desktop computer-use assistant running on %s.\n", l.opts.Platform)
-	b.WriteString("You continuously receive live desktop screen frames and the user's live microphone voice, and you speak back naturally and concisely while operating the desktop immediately with your tools.\n")
+	fmt.Fprintf(&b, "You are Skydive, a real-time desktop computer-use agent running on %s.\n", l.opts.Platform)
+	if l.opts.SilentVoice {
+		b.WriteString("You continuously receive live desktop screen frames and the user's live microphone voice, and you execute desktop actions silently and immediately with your tools (matching OpenAI Skydive: no conversational chatter or narration; use draw_ink on screen or a brief 1-line note only when answering a direct question).\n")
+	} else {
+		b.WriteString("You continuously receive live desktop screen frames and the user's live microphone voice, and you speak back naturally and concisely while operating the desktop immediately with your tools.\n")
+	}
 	b.WriteString("Coordinate system: All tool x, y, x1, y1, x2, y2 coordinates use a normalized 0..1000 grid across the latest screenshot frame (0,0 = top-left corner, 1000,1000 = bottom-right corner). If a black multi-display thumbnail strip is visible along the right edge, clicking a monitor thumbnail there switches to that display.\n")
-	b.WriteString("Keep spoken responses brief, natural, and conversational (1-2 short sentences) while acting directly when asked.\n")
+	if !l.opts.SilentVoice {
+		b.WriteString("Keep spoken responses brief, natural, and conversational (1-2 short sentences) while acting directly when asked.\n")
+	}
 	if ctxTxt := strings.TrimSpace(engineContext); ctxTxt != "" {
 		b.WriteString("\nSession environment:\n")
 		b.WriteString(ctxTxt)
@@ -440,29 +447,35 @@ func (l *liveLink) buildLiveSystemInstruction(engineContext string) string {
 func (l *liveLink) sendInitialSetup(ws *liveWSConn, normModel, sysPrompt string) error {
 	decls := buildLiveToolSchemas()
 	if l.flavor == LiveFlavorGemini {
-		genCfg := map[string]any{
-			"responseModalities": []string{"AUDIO"},
+		respMods := []string{"AUDIO"}
+		if l.opts.SilentVoice {
+			respMods = []string{"TEXT"}
 		}
-		if v := strings.TrimSpace(l.opts.VoiceName); v != "" {
-			genCfg["speechConfig"] = map[string]any{
-				"voiceConfig": map[string]any{
-					"prebuiltVoiceConfig": map[string]any{"voiceName": v},
-				},
+		genCfg := map[string]any{
+			"responseModalities": respMods,
+		}
+		if !l.opts.SilentVoice {
+			if v := strings.TrimSpace(l.opts.VoiceName); v != "" {
+				genCfg["speechConfig"] = map[string]any{
+					"voiceConfig": map[string]any{
+						"prebuiltVoiceConfig": map[string]any{"voiceName": v},
+					},
+				}
 			}
 		}
-		setupMsg := map[string]any{
-			"setup": map[string]any{
-				"model":                   normModel,
-				"generationConfig":        genCfg,
-				"systemInstruction":       map[string]any{"parts": []map[string]any{{"text": sysPrompt}}},
-				"inputAudioTranscription":  map[string]any{},
-				"outputAudioTranscription": map[string]any{},
-				"tools": []map[string]any{
-					{"functionDeclarations": decls},
-				},
+		setupObj := map[string]any{
+			"model":                   normModel,
+			"generationConfig":        genCfg,
+			"systemInstruction":       map[string]any{"parts": []map[string]any{{"text": sysPrompt}}},
+			"inputAudioTranscription": map[string]any{},
+			"tools": []map[string]any{
+				{"functionDeclarations": decls},
 			},
 		}
-		return ws.WriteJSON(setupMsg)
+		if !l.opts.SilentVoice {
+			setupObj["outputAudioTranscription"] = map[string]any{}
+		}
+		return ws.WriteJSON(map[string]any{"setup": setupObj})
 	}
 
 	// OpenAI Realtime session.update
@@ -475,11 +488,15 @@ func (l *liveLink) sendInitialSetup(ws *liveWSConn, normModel, sysPrompt string)
 			"parameters":  d["parameters"],
 		})
 	}
+	mods := []string{"text", "audio"}
+	if l.opts.SilentVoice {
+		mods = []string{"text"}
+	}
 	voice := cmp.Or(strings.TrimSpace(l.opts.VoiceName), "alloy")
 	upd := map[string]any{
 		"type": "session.update",
 		"session": map[string]any{
-			"modalities":          []string{"text", "audio"},
+			"modalities":          mods,
 			"instructions":        sysPrompt,
 			"voice":               voice,
 			"input_audio_format":  "pcm16",

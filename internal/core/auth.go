@@ -37,13 +37,15 @@ const (
 
 // AuthContext represents an authenticated caller identity.
 type AuthContext struct {
-	Kind       string `json:"kind"` // "anonymous", "local", "secret-key", "oauth", "ui-cookie"
-	Token      string `json:"-"`
-	SessionID  string `json:"sessionId,omitempty"`
-	CallerID   string `json:"callerId,omitempty"`
-	ClientName string `json:"clientName,omitempty"`
-	Scope      string `json:"scope,omitempty"`
-	GrantID    string `json:"grantId,omitempty"`
+	Kind              string `json:"kind"` // "anonymous", "local", "secret-key", "oauth", "ui-cookie"
+	Token             string `json:"-"`
+	SessionID         string `json:"sessionId,omitempty"`
+	CallerID          string `json:"callerId,omitempty"`
+	ClientName        string `json:"clientName,omitempty"`
+	UserAgent         string `json:"-"`
+	IsCloudTextBridge bool   `json:"-"`
+	Scope             string `json:"scope,omitempty"`
+	GrantID           string `json:"grantId,omitempty"`
 }
 
 // LookupCallerClientName resolves an OAuth client's human-readable name from GrantID or CallerID when available.
@@ -706,6 +708,24 @@ func (a *AuthService) LookupMCPSession(id string) (MCPSession, bool) {
 	defer a.mu.RUnlock()
 	s, ok := a.mcpSessions[id]
 	return s, ok
+}
+
+// HasRecentGeminiCloudSession reports whether any non-expired MCP session on this server
+// was initialized by a Gemini Cloud / Google cloud MCP connector (covers stateless HTTP proxies
+// that strip Mcp-Session-Id and rewrite User-Agent on subsequent tools/call requests).
+func (a *AuthService) HasRecentGeminiCloudSession() bool {
+	if a == nil {
+		return false
+	}
+	cutoff := time.Now().UTC().Add(-12 * time.Hour)
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, s := range a.mcpSessions {
+		if s.CreatedAt.After(cutoff) && isGeminiCloudClient(s.ClientName, s.UserAgent) {
+			return true
+		}
+	}
+	return false
 }
 
 // DeleteMCPSession removes a terminated MCP session ID.

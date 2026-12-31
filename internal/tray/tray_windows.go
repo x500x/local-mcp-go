@@ -247,7 +247,7 @@ func showMenu(hwnd uintptr, cfg Config) {
 			if cfg.IsSkydiveHUDVisible != nil && cfg.IsSkydiveHUDVisible() {
 				flags |= mfChecked
 			}
-			u16, _ := syscall.UTF16PtrFromString("Skydive 桌面悬浮窗 (Alt+Shift+S)")
+			u16, _ := syscall.UTF16PtrFromString("Skydive 悬浮控制条 (Ctrl+Shift+Space)")
 			procAppendMenuW.Call(menu, flags, cmdToggleSkydiveHUD, uintptr(unsafe.Pointer(u16)))
 		}
 		if cfg.OnToggleSkydiveMic != nil {

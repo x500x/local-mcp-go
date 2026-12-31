@@ -194,6 +194,7 @@ type Config struct {
 	Muted        bool     `json:"muted,omitempty"` // the voice begins with the microphone off
 	Instructions string   `json:"instructions"`
 	Folder       string   `json:"folder"`
+	SilentVoice  bool     `json:"silentVoice,omitempty"`
 	SeeComposer  bool     `json:"seeComposer"`
 	Composer     []uint32 `json:"composer"` // its windows
 	Shades       []uint32 `json:"shades"`   // the ones drawn under them, which let the pointer through
@@ -1582,8 +1583,10 @@ func (e *Engine) finished(say string) {
 		e.state, e.reason = Ready, ""
 	}
 	e.tellState()
-	if nl, ok := e.link.(NativeAudioLink); !ok || !nl.NativeAudioOutput() {
-		e.readAloud(say)
+	if !e.cfg.SilentVoice {
+		if nl, ok := e.link.(NativeAudioLink); !ok || !nl.NativeAudioOutput() {
+			e.readAloud(say)
+		}
 	}
 }
 

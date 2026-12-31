@@ -20,13 +20,13 @@ const (
 	maxDirectUtterances    = 16
 	directVoiceIdleTimeout = 15 * time.Minute
 
-	// MCPDirectModeHint clarifies to upstream MCP models that zero local VLM/API-key configuration is needed
-	// and encourages single-roundtrip compound voice+vision calls rather than multi-turn voice -> speak -> listen ping-pong.
-	MCPDirectModeHint = "Zero-config MCP direct audio-first mode ready: do NOT split voice -> speak -> listen across 3 turns! Call computer(action='listen', speak_text='...') or skydive(action='listen', speak_text='...') (or pass speak_text + capture_after=true + listen_next_ms=12000 on click/type/batch) to speak your reply, execute actions, and receive [16 kHz audio/wav, 1:1 desktop screenshot, <2ms Win32 UI coordinates] in ONE single MCP round-trip."
+	// MCPDirectModeHint guides upstream MCP models to act silently and instantaneously like OpenAI ChatGPT Skydive
+	// (no unsolicited TTS voice readout, single-roundtrip action + vision + follow-up listen).
+	MCPDirectModeHint = "Zero-config silent Skydive mode ready (authentic OpenAI Skydive behavior — NO voice TTS playback): NEVER call speak or read chatty replies out loud. Call skydive(action='listen') or computer(action='listen') to receive the user's spoken or typed command (with speech transcript + 1:1 desktop vision + UI/OCR coordinates), then execute silent desktop actions immediately via computer(action='batch', steps=[...], hud_text='short status', capture_after=true, listen_next_ms=12000) or draw visual callouts on screen via computer(action='ink')."
 )
 
-// DirectUtterance represents one VAD-segmented, anti-echo-filtered, voiceprint-verified spoken utterance
-// captured for an upstream MCP model in Zero-Config MCP Direct Voice mode.
+// DirectUtterance represents one VAD-segmented, anti-echo-filtered, voiceprint-verified spoken (or HUD-typed) utterance
+// captured for an upstream MCP model in Zero-Config MCP Direct mode.
 type DirectUtterance struct {
 	Seq                  int64   `json:"utteranceSeq"`
 	Timestamp            string  `json:"timestamp"`
@@ -34,6 +34,7 @@ type DirectUtterance struct {
 	SampleRate           int     `json:"sampleRate"`
 	AudioBytes           int     `json:"audioBytes"`
 	RMS                  float64 `json:"rms"`
+	Typed                bool    `json:"typed,omitempty"`
 	AudioPrimary         bool    `json:"audioPrimary"`
 	Transcript           string  `json:"transcript,omitempty"`
 	TranscriptEngine     string  `json:"transcriptEngine,omitempty"`
@@ -148,7 +149,9 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 		defer cancel()
 		return m.Status(ctx), err
 	}
-	go prewarmHostTTS()
+	if m.currentSettings().VoiceSpeak {
+		go prewarmHostTTS()
+	}
 
 	m.mu.Lock()
 	m.directVoice = true
@@ -273,24 +276,46 @@ func (m *Manager) flushPendingDirectVAD() {
 	}
 }
 
+func (m *Manager) getOrCreateDirectTranscriber(cfg Settings) *voiceTranscriber {
+	key := strings.Join([]string{
+		strings.TrimSpace(cfg.BaseURL),
+		strings.TrimSpace(cfg.APIKey),
+		strings.TrimSpace(cfg.Account),
+		strings.TrimSpace(cfg.TranscribeModel),
+	}, "\x00")
+	m.transcribeMu.Lock()
+	defer m.transcribeMu.Unlock()
+	if m.cachedVT != nil && m.cachedVTKey == key {
+		return m.cachedVT
+	}
+	vt := &voiceTranscriber{
+		baseURL:         cfg.BaseURL,
+		apiKey:          cfg.APIKey,
+		account:         cfg.Account,
+		configuredModel: strings.TrimSpace(cfg.TranscribeModel),
+		client:          &http.Client{Timeout: 8 * time.Second},
+	}
+	m.cachedVT = vt
+	m.cachedVTKey = key
+	return vt
+}
+
 func (m *Manager) transcribeDirectWAV(ctx context.Context, wav []byte) (transcript, transEngine string, transConf float64) {
 	if m == nil || len(wav) <= 44 {
 		return "", "", 0
 	}
 	cfg := m.currentSettings()
-	if strings.TrimSpace(cfg.TranscribeModel) != "" {
-		vt := &voiceTranscriber{
-			baseURL:         cfg.BaseURL,
-			apiKey:          cfg.APIKey,
-			account:         cfg.Account,
-			configuredModel: strings.TrimSpace(cfg.TranscribeModel),
-			client:          &http.Client{Timeout: 8 * time.Second},
-		}
+	tryGateway := strings.TrimSpace(cfg.TranscribeModel) != "" ||
+		(strings.TrimSpace(cfg.BaseURL) != "" && strings.TrimSpace(cfg.APIKey) != "") ||
+		m.cachedMagpieDetected(ctx, cfg.BaseURL, cfg.APIKey)
+	if tryGateway {
+		vt := m.getOrCreateDirectTranscriber(cfg)
 		tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		if txt, err := vt.transcribeWAV(tctx, wav); err == nil {
+		if txt, err := vt.transcribeViaGateway(tctx, wav); err == nil {
 			transcript = cleanTranscribedText(txt)
 			if transcript != "" {
-				transEngine = strings.TrimSpace(cfg.TranscribeModel)
+				transEngine = cmp.Or(strings.TrimSpace(cfg.TranscribeModel), vt.resolveTranscriptionModel(tctx))
+				transConf = 0.98
 			}
 		}
 		cancel()
@@ -309,6 +334,73 @@ func (m *Manager) transcribeDirectWAV(ctx context.Context, wav []byte) (transcri
 		transcript = m.privacy.MaskText(transcript)
 	}
 	return transcript, transEngine, transConf
+}
+
+// SubmitHUDText submits a text instruction typed directly into the desktop Skydive floating bar ("Talk or type"):
+// routes to an active autonomous sub-loop if running, wakes any connected MCP listen session immediately,
+// or starts an autonomous local vision session when Magpie / SKYDIVE_MODEL is available.
+func (m *Manager) SubmitHUDText(raw string) {
+	if m == nil {
+		return
+	}
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return
+	}
+	if m.IsSubloopActive() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = m.Order(ctx, Order{Do: "text", Text: clean})
+		cancel()
+		m.syncHUD(false)
+		return
+	}
+
+	cfg := m.currentSettings()
+	subloopReady := strings.TrimSpace(cfg.Model) != "" || m.peekCachedMagpieOK()
+
+	m.mu.Lock()
+	mcpActive := len(m.waiters) > 0 || m.directVoice || (!m.lastMCPListenAt.IsZero() && time.Since(m.lastMCPListenAt) < 30*time.Second)
+	if mcpActive || !subloopReady {
+		m.directUtteranceSeq++
+		utt := DirectUtterance{
+			Seq:                  m.directUtteranceSeq,
+			Timestamp:            time.Now().UTC().Format(time.RFC3339Nano),
+			Typed:                true,
+			AudioPrimary:         false,
+			Transcript:           clean,
+			TranscriptEngine:     "hud-input",
+			TranscriptConfidence: 1.0,
+			VoiceprintVerified:   true,
+		}
+		m.directUtterances = append(m.directUtterances, utt)
+		if len(m.directUtterances) > maxDirectUtterances {
+			m.directUtterances = slices.Clone(m.directUtterances[len(m.directUtterances)-maxDirectUtterances:])
+		}
+		m.lastHeard = clean
+		m.prompt = clean
+		m.hudReply = ""
+		m.errText = ""
+		m.notifyLocked()
+		m.mu.Unlock()
+		m.syncHUD(false)
+		m.record.Add("Skydive HUD typed instruction #%d queued (%d bytes)", utt.Seq, len(clean))
+		return
+	}
+	m.lastHeard = clean
+	m.prompt = clean
+	m.hudReply = ""
+	m.errText = ""
+	m.notifyLocked()
+	m.mu.Unlock()
+	m.syncHUD(false)
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, err := m.Start(ctx, StartRequest{Prompt: clean}); err != nil {
+			m.SetHUDModelReply("无法启动任务："+err.Error(), true)
+		}
+	}()
 }
 
 func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
@@ -413,6 +505,10 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 			return nil
 		}
 		cp := *u
+		if cp.Typed {
+			cp.AudioPrimary = false
+			return &cp
+		}
 		if !wantTranscribe {
 			cp.AudioPrimary = true
 			cp.Transcript = ""
@@ -473,7 +569,9 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		if err := eng.SetDirectMic(m.onDirectMicPCM16K); err != nil {
 			return DirectListenResult{}, err
 		}
-		go prewarmHostTTS()
+		if m.currentSettings().VoiceSpeak {
+			go prewarmHostTTS()
+		}
 		m.mu.Lock()
 		m.directVoice = true
 		m.hudDismissed = false
