@@ -89,11 +89,11 @@ func (m *Manager) computeHUDStateLocked(cfg Settings) HUDState {
 		speakLvl = max(0.0, min(1.0, m.eng.SpeakingLevel()))
 	}
 	reviewing := subloopLive && m.state == Reviewing
-	working := subloopLive && (m.state == Connecting || m.state == Working || m.state == Reviewing)
+	working := (subloopLive && (m.state == Connecting || m.state == Working || m.state == Reviewing)) || m.semanticActive.Load()
 
 	mcpListening := !subloopLive && (len(m.waiters) > 0 || (!m.lastMCPListenAt.IsZero() && time.Since(m.lastMCPListenAt) < 15*time.Second))
 	queued := len(m.directUtterances)
-	subloopReady := subloopLive || strings.TrimSpace(cfg.Model) != "" || m.peekCachedMagpieOK()
+	subloopReady := subloopLive || strings.TrimSpace(cfg.Model) != "" || m.peekCachedMagpieOK() || m.semanticEndpointReady.Load()
 
 	autoActive := voiceActive || speaking || subloopLive
 	visible := cfg.HUD && !m.circuitBreaker && (m.hudVisible || (!m.hudDismissed && autoActive))
@@ -372,6 +372,7 @@ func (m *Manager) HandleHUDAction(act HUDAction) {
 	case HUDActionHush:
 		m.HushDirectVoice()
 	case HUDActionStop:
+		m.CancelActiveSemanticTask()
 		m.HushDirectVoice()
 		if m.IsSubloopActive() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -415,6 +416,7 @@ func (m *Manager) HandleHUDAction(act HUDAction) {
 			_, _ = m.ToggleHUDRecording()
 		}
 	case HUDActionClose:
+		m.CancelActiveSemanticTask()
 		m.HushDirectVoice()
 		if m.IsSubloopActive() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

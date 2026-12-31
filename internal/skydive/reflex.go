@@ -227,7 +227,8 @@ func trimCommandPolitePrefix(s string) string {
 			"往下", "向下", "往上", "向上", "滚到", "拉到", "滑到", "回到", "下一页", "上一页", "后退", "返回", "前进", "刷新",
 			"输入", "打字", "键入", "搜索", "查找", "切换到", "切到", "聚焦", "最小化", "最大化", "关闭", "关掉", "新建",
 			"复制", "粘贴", "全选", "撤销", "重做", "保存", "回车", "确认", "取消", "显示桌面",
-			"open ", "click ", "scroll", "type ", "search ", "switch to ",
+			"可以停了", "停止监听", "关闭监听", "退出监听", "关闭语音", "退出语音", "停止语音", "关闭麦克风", "关掉麦克风", "停止录音", "别听了", "不用听了", "不要听了", "停一下", "别写了", "不要写了", "打住",
+			"open ", "click ", "scroll", "type ", "search ", "switch to ", "stop listening",
 		}
 		for i := len(clauses) - 1; i >= 0; i-- {
 			cl := strings.TrimSpace(clauses[i])
@@ -278,13 +279,14 @@ func trimCommandPolitePrefix(s string) string {
 		case strings.HasSuffix(rest, "最大化"):
 			return "最大化"
 		case strings.HasSuffix(rest, "关掉") || strings.HasSuffix(rest, "关闭"):
-			target := strings.TrimSuffix(strings.TrimSuffix(rest, "关掉"), "关闭")
+			target := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(rest, "关掉"), "关闭"))
 			if strings.Contains(target, "标签") {
 				return "关闭标签页"
 			}
 			if target == "" || strings.Contains(target, "窗口") {
 				return "关闭窗口"
 			}
+			return "关闭" + target
 		case strings.HasSuffix(rest, "打开"):
 			target := strings.TrimSpace(strings.TrimSuffix(rest, "打开"))
 			if target != "" {
@@ -473,6 +475,39 @@ func reflexKey(name string) Key {
 	return Key{}
 }
 
+func isStopListeningReflexCommand(raw, clean string, hasActiveTask bool) bool {
+	for _, s := range []string{strings.ToLower(raw), strings.ToLower(clean)} {
+		for _, kw := range []string{
+			"你可以停了", "可以停了", "停止监听", "关闭监听", "退出监听",
+			"关闭语音", "退出语音", "停止语音", "关掉语音", "结束语音",
+			"关闭麦克风", "关掉麦克风", "停止录音", "关闭录音",
+			"别听了", "不用听了", "不要听了", "不需要听了",
+			"stop listening", "turn off voice", "stop voice",
+		} {
+			if strings.Contains(s, kw) {
+				return true
+			}
+		}
+	}
+	if !hasActiveTask {
+		norm := stripPunctAndSpace(clean)
+		switch norm {
+		case "停了", "停吧", "退下", "退下吧", "闭嘴":
+			return true
+		}
+	}
+	return false
+}
+
+func isInterruptTaskReflexCommand(clean string) bool {
+	norm := stripPunctAndSpace(clean)
+	switch norm {
+	case "停", "停下", "停一下", "停停", "停停停", "够了", "别写了", "不要写了", "不用写了", "别动", "别动了", "打住", "算了", "中止", "停止", "stop":
+		return true
+	}
+	return false
+}
+
 // ExecuteLocalReflex parses and immediately executes single-step spoken or HUD-typed desktop instructions
 // in-process (<50ms after ASR; <350-450ms total from end of speech), completely eliminating cloud MCP listen timeouts.
 func (m *Manager) ExecuteLocalReflex(ctx context.Context, rawTranscript string) ReflexResult {
@@ -487,19 +522,6 @@ func (m *Manager) ExecuteLocalReflex(ctx context.Context, rawTranscript string) 
 		return ReflexResult{}
 	}
 
-	clean := trimCommandPolitePrefix(rawTranscript)
-	if clean == "" || isComplexOrUnsafeForReflex(clean) {
-		return ReflexResult{}
-	}
-
-	m.mu.Lock()
-	_ = m.ensureEngineLocked()
-	host := m.host
-	m.mu.Unlock()
-	if host == nil {
-		return ReflexResult{}
-	}
-
 	finish := func(action, target, summary string, x, y int) ReflexResult {
 		ms := max(1, time.Since(started).Milliseconds())
 		return ReflexResult{
@@ -511,6 +533,54 @@ func (m *Manager) ExecuteLocalReflex(ctx context.Context, rawTranscript string) 
 			Summary:   fmt.Sprintf("%s (%dms)", summary, ms),
 			ElapsedMs: ms,
 		}
+	}
+
+	clean := trimCommandPolitePrefix(rawTranscript)
+	hasActiveTask := m.IsSemanticTaskActive() || m.IsSubloopActive()
+
+	// 0a. Instant spoken voice-stop command ("我已经发现问题了，你可以停了。" / "停止监听" / "关闭语音")
+	if isStopListeningReflexCommand(rawTranscript, clean, hasActiveTask) {
+		m.CancelActiveSemanticTask()
+		m.HushDirectVoice()
+		if m.IsSubloopActive() {
+			go func() {
+				sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = m.Order(sctx, Order{Do: "end", Reason: "voice_stop"})
+				scancel()
+			}()
+		}
+		// Stop directVoice asynchronously (25ms) so waveIn callback goroutines never self-deadlock on close.
+		time.AfterFunc(25*time.Millisecond, func() {
+			_, _ = m.SetDirectVoice(false)
+			m.SetHUDModelReply("✓ 已按语音指令停止监听", false)
+		})
+		return finish("stop_voice", "", "✓ 已停止语音监听", 0, 0)
+	}
+
+	// 0b. Instant spoken mid-task interrupt ("停" / "停一下" / "别写了" / "够了") while Tier-2 Ghostwriter or VLM is active
+	if hasActiveTask && isInterruptTaskReflexCommand(clean) {
+		m.CancelActiveSemanticTask()
+		m.HushDirectVoice()
+		if m.IsSubloopActive() {
+			go func() {
+				sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = m.Order(sctx, Order{Do: "stop", Reason: "voice_interrupt"})
+				scancel()
+			}()
+		}
+		return finish("cancel_task", "", "✓ 已中止当前动作", 0, 0)
+	}
+
+	if clean == "" || isComplexOrUnsafeForReflex(clean) {
+		return ReflexResult{}
+	}
+
+	m.mu.Lock()
+	_ = m.ensureEngineLocked()
+	host := m.host
+	m.mu.Unlock()
+	if host == nil {
+		return ReflexResult{}
 	}
 
 	norm := stripPunctAndSpace(clean)
@@ -723,7 +793,7 @@ func (m *Manager) ExecuteLocalReflex(ctx context.Context, rawTranscript string) 
 		return finish("alt_tab", "", "✓ 已切换窗口", 0, 0)
 	}
 
-	// 4. Switch to named open window ("切换到 XXX" / "切到 XXX" / "switch to XXX")
+	// 4. Switch to or Close named open window ("切换到 XXX" / "关闭 XXX" / "关掉计算器")
 	for _, p := range []string{"切换到", "切到", "切换至", "聚焦到", "激活窗口", "switch to "} {
 		if strings.HasPrefix(low, p) {
 			winQuery := strings.TrimSpace(clean[len(p):])
@@ -735,7 +805,26 @@ func (m *Manager) ExecuteLocalReflex(ctx context.Context, rawTranscript string) 
 				}
 				ui, _ := m.getPerceptionSnapshot(ctx, false)
 				if title, ok := reflexActivateMatchingWindow(ui.TopWindows, winQuery); ok {
+					m.noteOpenedApp(title)
 					return finish("focus_window", title, "✓ 已切换到: "+truncateRunes(title, 20), 0, 0)
+				}
+			}
+		}
+	}
+	for _, p := range []string{"关闭", "关掉", "退出", "close "} {
+		if strings.HasPrefix(low, p) {
+			winQuery := strings.TrimSpace(clean[len(p):])
+			winQuery = strings.TrimPrefix(winQuery, "刚才打开的")
+			winQuery = strings.TrimPrefix(winQuery, "刚才的")
+			winQuery = strings.TrimSuffix(winQuery, "窗口")
+			winQuery = strings.TrimSpace(winQuery)
+			if winQuery != "" && !strings.Contains(winQuery, "标签") && winQuery != "当前" {
+				if m.CheckDirectGuard(OnMouse|OnKeys, true) != nil {
+					return ReflexResult{}
+				}
+				ui, _ := m.getPerceptionSnapshot(ctx, false)
+				if title, ok := reflexCloseMatchingWindow(ui.TopWindows, winQuery); ok {
+					return finish("close_named_window", title, "✓ 已关闭: "+truncateRunes(title, 20), 0, 0)
 				}
 			}
 		}
@@ -813,11 +902,13 @@ func (m *Manager) ExecuteLocalReflex(ctx context.Context, rawTranscript string) 
 			}
 			// (a) Known Windows apps & popular sites launch instantaneously (<20ms)
 			if launchedLabel, ok := reflexLaunchKnownTarget(rest); ok {
+				m.noteOpenedApp(launchedLabel)
 				return finish("open_target", launchedLabel, "✓ 已打开: "+launchedLabel, 0, 0)
 			}
 			// (b) Already-open desktop window matching name
 			ui, _ := m.getPerceptionSnapshot(ctx, false)
 			if title, ok := reflexActivateMatchingWindow(ui.TopWindows, rest); ok {
+				m.noteOpenedApp(title)
 				return finish("focus_window", title, "✓ 已切换到: "+truncateRunes(title, 20), 0, 0)
 			}
 			// (c) On-screen menu/tab/button matching "打开 XXX" (e.g., "打开设置", "打开文件")

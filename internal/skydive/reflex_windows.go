@@ -65,10 +65,10 @@ func reflexWindowShowState(mode string) bool {
 	return false
 }
 
-func reflexActivateMatchingWindow(windows []ReflexWindow, rawQuery string) (string, bool) {
+func matchReflexWindow(windows []ReflexWindow, rawQuery string) (ReflexWindow, bool) {
 	qNorm := stripPunctAndSpace(rawQuery)
 	if qNorm == "" {
-		return "", false
+		return ReflexWindow{}, false
 	}
 	aliases := []string{qNorm}
 	switch qNorm {
@@ -82,6 +82,8 @@ func reflexActivateMatchingWindow(windows []ReflexWindow, rawQuery string) (stri
 		aliases = append(aliases, "explorer", "文件资源管理器")
 	case "记事本", "notepad":
 		aliases = append(aliases, "notepad", "记事本")
+	case "计算器", "calc", "calculator":
+		aliases = append(aliases, "calculator", "calc", "计算器")
 	case "微信", "wechat":
 		aliases = append(aliases, "wechat", "weixin", "微信")
 	}
@@ -111,10 +113,31 @@ func reflexActivateMatchingWindow(windows []ReflexWindow, rawQuery string) (stri
 		}
 	}
 	if bestScore == 0 || best.HWND == 0 {
+		return ReflexWindow{}, false
+	}
+	return best, true
+}
+
+func reflexActivateMatchingWindow(windows []ReflexWindow, rawQuery string) (string, bool) {
+	best, ok := matchReflexWindow(windows, rawQuery)
+	if !ok {
 		return "", false
 	}
-	hwnd := uintptr(best.HWND)
-	forceForegroundHWND(hwnd)
+	forceForegroundHWND(uintptr(best.HWND))
+	lbl := strings.TrimSpace(best.Title)
+	if lbl == "" {
+		lbl = best.Process
+	}
+	return lbl, true
+}
+
+func reflexCloseMatchingWindow(windows []ReflexWindow, rawQuery string) (string, bool) {
+	best, ok := matchReflexWindow(windows, rawQuery)
+	if !ok {
+		return "", false
+	}
+	const wmClose = 0x0010
+	_, _, _ = pPostMessageW.Call(uintptr(best.HWND), wmClose, 0, 0)
 	lbl := strings.TrimSpace(best.Title)
 	if lbl == "" {
 		lbl = best.Process

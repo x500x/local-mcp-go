@@ -1077,8 +1077,11 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			return callLegacy("get_cursor_position", map[string]any{})
 
 		case "open":
+			if mgr := getSkydive(); mgr != nil && boolArg(merged, "yield_on_human", true) {
+				mgr.WaitForActiveUserSpeech(900 * time.Millisecond)
+			}
 			payload := map[string]any{
-				"target": strArg(merged, "target"),
+				"target": cmp.Or(strArg(merged, "target"), strArg(merged, "app")),
 			}
 			if _, ok := merged["background"]; ok {
 				payload["background"] = boolArg(merged, "background", false)

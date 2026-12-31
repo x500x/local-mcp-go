@@ -52,7 +52,7 @@ func parseSkydiveSpeed(raw string) (skydive.Speed, error) {
 func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr func() *skydive.Manager) ToolDef {
 	return ToolDef{
 		Name:        "skydive",
-		Description: "Skydive desktop subsystem controller (event-driven <400ms local execution, ZERO listen timeout, NO voice TTS readout by default): call action='voice' (voice=true) once to activate the persistent top-center Liquid-Glass floating bar ('Talk or type', Ctrl+Shift+Space) and local voice loop — LocalMCP handles intermittent pauses naturally without ever timing out and executes spoken/typed clicks, scrolls, text input, window switches, and app launches locally in <400ms via in-process Sherpa-ONNX + Win32 UIA/WinRT OCR reflex (and auto-escalates multi-step tasks to any configured VLM plugin/gateway). Only call action='listen' when you explicitly want to pull a spoken prompt back into this MCP chat.",
+		Description: "Skydive desktop subsystem controller (single-brain event-driven <400ms local execution, ZERO listen timeout, NO voice TTS readout by default): call action='voice' (voice=true) once to activate the persistent top-center Liquid-Glass floating bar ('Talk or type', Ctrl+Shift+Space) and local voice loop — LocalMCP autonomously handles BOTH <250ms Tier-1 reflexes ('打开记事本', '往下滚', '关闭计算器', '你可以停了') AND open-ended Tier-2 tasks ('往里面随便写点小说', multi-step GUI operations, screen Q&A) while keeping 192-dim CAM++ Speaker Lock active. SINGLE-BRAIN RULE: Never inject unsolicited demo/test desktop actions while voice=true is active; either let the user speak directly to Skydive, or pass listen_after=true / action='listen' to wait passively for the user's spoken instruction first.",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -261,10 +261,23 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				snap := mgr.Order(ctx, skydive.Order{Do: action})
 				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
 
-			case "pause", "stop", "end", "reject":
+			case "pause", "reject":
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				snap := mgr.Order(ctx, skydive.Order{Do: action, Reason: strArg(args, "text")})
+				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
+
+			case "stop", "end":
+				mgr.CancelActiveSemanticTask()
+				mgr.HushDirectVoice()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				snap := mgr.Order(ctx, skydive.Order{Do: action, Reason: strArg(args, "text")})
+				if snap.DirectVoice {
+					if stoppedSnap, serr := mgr.SetDirectVoice(false); serr == nil {
+						snap = stoppedSnap
+					}
+				}
 				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
 
 			case "clear_drawings":

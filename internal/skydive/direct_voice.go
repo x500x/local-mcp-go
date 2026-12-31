@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -21,9 +20,8 @@ const (
 	maxDirectUtterances    = 16
 	directVoiceIdleTimeout = 12 * time.Hour
 
-	// MCPDirectModeHint guides upstream MCP models to prefer Skydive's zero-timeout sub-second local event loop
-	// rather than brittle 12-second cloud HTTP listen polling.
-	MCPDirectModeHint = "Event-driven sub-second Skydive mode ready (authentic OpenAI Skydive behavior — NO voice TTS playback, ZERO listen timeout): Call skydive(action='voice', voice=true) once to activate the persistent local desktop voice/capsule loop — LocalMCP handles intermittent pauses forever without timing out and executes spoken/typed desktop commands locally in <400ms via in-process Sherpa-ONNX + Win32 UIA/WinRT OCR reflex (and auto-escalates multi-step tasks to any configured VLM plugin/gateway). Only call action='listen' when you explicitly need to capture the next spoken prompt back into this MCP conversation."
+	// MCPDirectModeHint guides upstream MCP models to respect Skydive's single-brain voice loop without dual-brain collisions.
+	MCPDirectModeHint = "Single-brain event-driven Skydive mode ready (authentic OpenAI Skydive behavior — NO voice TTS playback, ZERO listen timeout): Call skydive(action='voice', voice=true) once to activate the persistent top-center Liquid-Glass capsule — LocalMCP handles BOTH <250ms Tier-1 reflexes ('打开记事本', '往下滚', '你可以停了') AND open-ended Tier-2 tasks ('往里面随便写点小说', '把计算器关掉') autonomously on the host while keeping 192-dim CAM++ Speaker Lock active. CRITICAL SINGLE-BRAIN RULE: Never inject unsolicited demo/test desktop actions while voice=true is active; either let the user speak directly to Skydive, or pass listen_after=true / action='listen' to wait passively for the user's spoken instruction first."
 )
 
 // DirectUtterance represents one VAD-segmented, anti-echo-filtered, voiceprint-verified spoken (or HUD-typed) utterance
@@ -730,41 +728,10 @@ func (m *Manager) dispatchLocalDesktopEvent(transcript string, uttSeq int64) {
 		return
 	}
 
-	// Tier 2: Auto-escalate ONLY genuinely actionable multi-step desktop tasks AND ONLY when the user explicitly
-	// configured SKYDIVE_MODEL or signed into a LocalMCP built-in vision plugin (NEVER hijack directVoice onto
-	// an unconfigured external 127.0.0.1:3425 model on casual conversational remarks!).
-	cfg := m.currentSettings()
-	explicitVLM := strings.TrimSpace(cfg.Model) != "" || m.hasPluginVisionModels()
-	if explicitVLM && looksLikeActionableVLMInstruction(clean) {
-		m.consumeQueuedUtteranceBySeq(uttSeq)
-		voiceOn := true
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if _, err := m.Start(ctx, StartRequest{Prompt: clean, Voice: &voiceOn}); err != nil {
-			m.SetHUDModelReply("子回路启动失败："+err.Error(), true)
-		}
-		return
-	}
-
-	// Keep directVoice + 20ms Streaming Zipformer active without blocking; show instant capsule feedback!
-	m.SetHUDModelReply("已听清：“"+truncateRunes(clean, 30)+"”（请说具体桌面动作，如：打开计算器 / 往下滚 / 点击 XXX）", false)
-}
-
-func looksLikeActionableVLMInstruction(s string) bool {
-	if utf8.RuneCountInString(s) < 5 {
-		return false
-	}
-	for _, chatter := range []string{"有在听吗", "听得到吗", "能听到吗", "实时性", "声音不行", "好卡", "喂喂"} {
-		if strings.Contains(s, chatter) {
-			return false
-		}
-	}
-	for _, verb := range []string{"打开", "点击", "搜索", "查找", "输入", "填写", "修改", "切换", "关闭", "复制", "移动", "拖拽", "下载", "保存", "查看", "帮我把", "然后", "接着"} {
-		if strings.Contains(s, verb) {
-			return true
-		}
-	}
-	return false
+	// Tier 2: In-place Streaming Ghostwriter & Vision-Action Agent (keeps directVoice + 20ms Streaming Zipformer + CAM++
+	// Speaker Lock alive without tearing down the mic stream, supporting open-ended prompts like "往里面随便写点小说" or "把计算器关掉").
+	m.consumeQueuedUtteranceBySeq(uttSeq)
+	m.ExecuteInPlaceSemanticTask(clean)
 }
 
 func (m *Manager) consumeQueuedUtteranceBySeq(seq int64) {

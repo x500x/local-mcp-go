@@ -253,6 +253,16 @@ type Manager struct {
 	hudUpdatedAt     time.Time
 	hudLastLevelPush time.Time
 	lastMCPListenAt  time.Time
+
+	semanticMu            sync.Mutex
+	semanticWG            sync.WaitGroup
+	semanticCancel        context.CancelFunc
+	semanticActive        atomic.Bool
+	semanticEndpointReady atomic.Bool
+	semanticCache         semanticDiscoveryCache
+	lastOpenedApp         string
+	lastOpenedAt          time.Time
+	lastGhostwriteText    string
 }
 
 // NewManager creates a Skydive Manager storing 30-day task memory under artifactDir/skydive-memory.
@@ -372,6 +382,8 @@ func (m *Manager) EffectiveHideWindows(globalFallback bool) bool {
 
 // Close stops any active Skydive session and releases held keys/buttons/hooks.
 func (m *Manager) Close() {
+	m.CancelActiveSemanticTask()
+	m.semanticWG.Wait()
 	m.StopHumanTap()
 	m.StopWarmScreen()
 	m.stopDirectVoiceAndHush()
@@ -1358,6 +1370,9 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 
 // Order sends a control command ("text", "pause", "resume", "stop", "end", "approve", "reject", "clear", "speed", "display", "letgo") to the active Engine.
 func (m *Manager) Order(ctx context.Context, o Order) Snapshot {
+	if o.Do == "stop" || o.Do == "end" {
+		m.CancelActiveSemanticTask()
+	}
 	cleanText := strings.TrimSpace(o.Text)
 	m.mu.Lock()
 	eng := m.ensureEngineLocked()
@@ -1768,6 +1783,7 @@ func (m *Manager) ExecCommandsWithYield(ctx context.Context, rawCommands []json.
 	}
 	if yieldOnHuman {
 		m.EnsureHumanTap()
+		m.WaitForActiveUserSpeech(900 * time.Millisecond)
 	}
 
 	m.directMu.Lock()

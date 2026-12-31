@@ -416,6 +416,13 @@ func TestSkydiveFloatingHUDModelRepliesAndRecordingToggle(t *testing.T) {
 		if !snapOff.HUD.Visible || snapOff.HUD.Recording || snapOff.HUD.StatusLabel != "Talk or type" {
 			t.Fatalf("expected HUD to stay visible with status 'Talk or type' after toggling recording OFF, got %+v", snapOff.HUD)
 		}
+		// Turning recording ON again and calling MCP tool skydive(action="stop") MUST stop directVoice recording too!
+		if _, errOn2 := srv.Skydive.ToggleHUDRecording(); errOn2 == nil {
+			stopRes := srv.Registry.CallTool("skydive", map[string]any{"action": "stop"}, secretCtx)
+			if stopRes.IsError || srv.Skydive.HUDStatus().Recording {
+				t.Fatalf("expected skydive(action=stop) to shut down directVoice recording, got res=%+v hud=%+v", stopRes, srv.Skydive.HUDStatus())
+			}
+		}
 	}
 
 	// 4. Authentic silent Skydive behavior: action="speak" updates the floating whisper note silently (Speaking=false) when SKYDIVE_VOICE_SPEAK=0.
