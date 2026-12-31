@@ -34,12 +34,14 @@ type ReflexWindow struct {
 
 // ReflexControl describes a labeled/interactive UI element inside the foreground window.
 type ReflexControl struct {
-	HWND      int64        `json:"hwnd"`
-	Role      string       `json:"role,omitempty"`
-	ClassName string       `json:"className,omitempty"`
-	Text      string       `json:"text,omitempty"`
-	Enabled   bool         `json:"enabled"`
-	Bounds    ReflexBounds `json:"bounds"`
+	HWND         int64        `json:"hwnd"`
+	Role         string       `json:"role,omitempty"`
+	ClassName    string       `json:"className,omitempty"`
+	Text         string       `json:"text,omitempty"`
+	TextLength   int          `json:"textLength,omitempty"`
+	ValuePreview string       `json:"valuePreview,omitempty"`
+	Enabled      bool         `json:"enabled"`
+	Bounds       ReflexBounds `json:"bounds"`
 }
 
 // ReflexOCRItem describes a visible on-screen text phrase extracted via local WinRT OCR with 1:1 desktop click coordinates.
@@ -476,12 +478,23 @@ func reflexKey(name string) Key {
 }
 
 func isStopListeningReflexCommand(raw, clean string, hasActiveTask bool) bool {
-	for _, s := range []string{strings.ToLower(raw), strings.ToLower(clean)} {
+	lowRaw := strings.ToLower(strings.TrimSpace(raw))
+	for _, listenStop := range []string{"别听了", "不用听了", "不要听了", "不需要听了"} {
+		if strings.Contains(lowRaw, listenStop) {
+			return true
+		}
+	}
+	for _, neg := range []string{"不要停", "别停", "不用停", "先别停", "不能停", "不准停", "don't stop", "do not stop"} {
+		if strings.Contains(lowRaw, neg) {
+			return false
+		}
+	}
+	for _, s := range []string{lowRaw, strings.ToLower(strings.TrimSpace(clean))} {
 		for _, kw := range []string{
-			"你可以停了", "可以停了", "停止监听", "关闭监听", "退出监听",
+			"你可以停了", "可以停了", "先停了吧", "停下来吧", "停止监听", "结束监听", "关闭监听", "退出监听",
 			"关闭语音", "退出语音", "停止语音", "关掉语音", "结束语音",
 			"关闭麦克风", "关掉麦克风", "停止录音", "关闭录音",
-			"别听了", "不用听了", "不要听了", "不需要听了",
+			"关闭skydive", "关掉skydive", "退出skydive",
 			"stop listening", "turn off voice", "stop voice",
 		} {
 			if strings.Contains(s, kw) {

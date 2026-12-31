@@ -375,6 +375,19 @@ func extractScreenTextItems(ctx context.Context, imgBytes []byte, scaleX, scaleY
 	return mapped
 }
 
+func extractBridgeScreenTextFromFrameBase64(imgB64 string, scaleX, scaleY, offX, offY float64, args map[string]any, authCtx core.AuthContext) []ScreenTextItem {
+	if imgB64 == "" || (!authCtx.IsCloudTextBridge && !boolArg(args, "include_ocr", false)) {
+		return nil
+	}
+	imgBytes, err := base64.StdEncoding.DecodeString(imgB64)
+	if err != nil || len(imgBytes) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+	defer cancel()
+	return extractScreenTextItems(ctx, imgBytes, scaleX, scaleY, offX, offY)
+}
+
 // enrichResultWithBridgeScreenText extracts ~38ms local WinRT OCR click targets into the text metadata block
 // whenever a cloud text-only MCP proxy (e.g. Gemini Web) strips binary image attachments or caller sets include_ocr=true.
 func enrichResultWithBridgeScreenText(res core.ToolResult, args map[string]any, authCtx core.AuthContext) core.ToolResult {

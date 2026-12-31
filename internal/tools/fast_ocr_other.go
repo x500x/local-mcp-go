@@ -25,6 +25,10 @@ func SetScreenOCRHookForTest(_ func(ctx context.Context, imgBytes []byte) []Scre
 // CloseScreenOCR is a cross-platform stub.
 func CloseScreenOCR() {}
 
+func extractBridgeScreenTextFromFrameBase64(_ string, _, _, _, _ float64, _ map[string]any, _ core.AuthContext) []ScreenTextItem {
+	return nil
+}
+
 func enrichResultWithBridgeScreenText(res core.ToolResult, _ map[string]any, _ core.AuthContext) core.ToolResult {
 	return res
 }

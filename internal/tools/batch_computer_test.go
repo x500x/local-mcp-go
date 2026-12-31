@@ -1,9 +1,12 @@
 package tools
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -308,3 +311,41 @@ func TestComputerAutoBatchAndGranularOAuthScope(t *testing.T) {
 	}
 }
 
+func TestBareAppTargetResolutionAndBridgeScreenTextFallback(t *testing.T) {
+	tmp := t.TempDir()
+	// 1. Restricted sandbox root (without C:\) must NOT resolve system binaries outside AllowedRoots.
+	cfgRestricted := core.NewRuntimeConfigWithOverrides(tmp, map[string]string{
+		"LOCAL_CONTROL_ROOTS": tmp,
+	})
+	if got, ok := resolveBareAppTargetPath(cfgRestricted, "notepad.exe"); ok {
+		t.Fatalf("expected restricted root to block system PATH binary outside AllowedRoots, got %q", got)
+	}
+	if _, ok := resolveBareAppTargetPath(cfgRestricted, ".env"); ok {
+		t.Fatalf("expected dot-prefixed sensitive filename to be rejected")
+	}
+
+	if runtime.GOOS == "windows" {
+		// 2. When C:\ is inside AllowedRoots, bare app names & Chinese aliases resolve cleanly via PATH.
+		cfgWin := core.NewRuntimeConfigWithOverrides(tmp, map[string]string{
+			"LOCAL_CONTROL_ROOTS": tmp + `;C:\`,
+		})
+		for _, alias := range []string{"notepad.exe", "notepad", "记事本"} {
+			got, ok := resolveBareAppTargetPath(cfgWin, alias)
+			if !ok || !strings.HasSuffix(strings.ToLower(got), `notepad.exe`) {
+				t.Fatalf("expected resolveBareAppTargetPath(%q) to resolve notepad.exe, got ok=%v path=%q", alias, ok, got)
+			}
+		}
+
+		// 3. Verify extractBridgeScreenTextFromFrameBase64 populates screenText on IsCloudTextBridge even when includeImage=false.
+		SetScreenOCRHookForTest(func(_ context.Context, _ []byte) []ScreenTextItem {
+			return []ScreenTextItem{{Text: "雨水把整个城市泡成了一块发灰的海绵", ClickX: 723, ClickY: 462, X: 330, Y: 180, Width: 400, Height: 24}}
+		})
+		defer SetScreenOCRHookForTest(nil)
+
+		dummyB64 := base64.StdEncoding.EncodeToString([]byte("fake-jpeg-bytes"))
+		items := extractBridgeScreenTextFromFrameBase64(dummyB64, 1, 1, 0, 0, map[string]any{"includeImage": false}, core.AuthContext{IsCloudTextBridge: true})
+		if len(items) != 1 || !strings.Contains(items[0].Text, "雨水把整个城市") {
+			t.Fatalf("expected OCR screenText fallback when includeImage=false on cloud text bridge, got %+v", items)
+		}
+	}
+}

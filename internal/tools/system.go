@@ -19,7 +19,51 @@ import (
 
 	"github.com/x500x/local-mcp-go/internal/agents"
 	"github.com/x500x/local-mcp-go/internal/core"
+	"github.com/x500x/local-mcp-go/internal/skydive"
 )
+
+func resolveBareAppTargetPath(cfg *core.RuntimeConfig, rawTarget string) (string, bool) {
+	trimmed := strings.TrimSpace(rawTarget)
+	if trimmed == "" || strings.HasPrefix(trimmed, ".") || strings.ContainsAny(trimmed, `/\:`) {
+		return "", false
+	}
+	low := strings.ToLower(trimmed)
+	candidates := []string{trimmed}
+	switch low {
+	case "记事本", "记实本", "计事本", "notepad":
+		candidates = []string{"notepad.exe"}
+	case "计算器", "计蒜器", "calc", "calculator":
+		candidates = []string{"calc.exe"}
+	case "画图", "paint", "mspaint":
+		candidates = []string{"mspaint.exe"}
+	case "资源管理器", "文件资源管理器", "explorer":
+		candidates = []string{"explorer.exe"}
+	case "任务管理器", "taskmgr":
+		candidates = []string{"taskmgr.exe"}
+	case "命令提示符", "cmd":
+		candidates = []string{"cmd.exe"}
+	case "powershell":
+		candidates = []string{"powershell.exe"}
+	case "chrome", "谷歌浏览器", "chrome浏览器":
+		candidates = []string{"chrome.exe"}
+	case "edge", "msedge", "edge浏览器", "微软浏览器":
+		candidates = []string{"msedge.exe"}
+	default:
+		if runtime.GOOS == "windows" && !strings.HasSuffix(low, ".exe") {
+			candidates = append(candidates, trimmed+".exe")
+		}
+	}
+	for _, cand := range candidates {
+		looked, err := exec.LookPath(cand)
+		if err != nil || looked == "" {
+			continue
+		}
+		if resolved, perr := cfg.ResolveAllowedPath(looked, true, "read"); perr == nil {
+			return resolved, true
+		}
+	}
+	return "", false
+}
 
 func normalizePNGImage(pngBytes []byte, maxWidth int) ([]byte, int, int) {
 	if len(pngBytes) == 0 {
@@ -1124,11 +1168,19 @@ func buildSystemTools(
 						return core.ErrorResult(fmt.Errorf("unsupported URI scheme %q in open_target", u.Scheme))
 					}
 				} else if !strings.HasPrefix(strings.ToLower(target), "mailto:") {
-					resolved, perr := cfg.ResolveAllowedPath(target, true, "read")
-					if perr != nil {
-						return core.ErrorResult(perr)
+					if runtime.GOOS == "windows" && (strings.EqualFold(target, "ms-settings:") || target == "设置" || target == "系统设置") {
+						target = "ms-settings:"
+					} else {
+						resolved, perr := cfg.ResolveAllowedPath(target, true, "read")
+						if perr != nil {
+							if appPath, ok := resolveBareAppTargetPath(cfg, target); ok {
+								resolved = appPath
+							} else {
+								return core.ErrorResult(perr)
+							}
+						}
+						target = resolved
 					}
-					target = resolved
 				}
 				bg := boolArg(args, "background", false)
 				if bg {
@@ -1136,6 +1188,9 @@ func buildSystemTools(
 						return core.ErrorResult(err)
 					}
 					return core.JSONResult(map[string]any{"ok": true, "opened": target, "background": true})
+				}
+				if runtime.GOOS == "windows" && skydive.LaunchDesktopTargetForeground(target) {
+					return core.JSONResult(map[string]any{"ok": true, "opened": target})
 				}
 				if err := OpenInOS(target); err != nil {
 					return core.ErrorResult(err)

@@ -222,3 +222,138 @@ func TestInPlaceVisionAgentMultiStepToolOps(t *testing.T) {
 		t.Fatalf("expected directVoice=true and HUD summary updated, got DirectVoice=%v Reply=%q", snap.DirectVoice, snap.HUD.ModelReply)
 	}
 }
+
+func TestMCPBrainLeaseNoUtteranceStealingCoalesceRewriteAndInstantStop(t *testing.T) {
+	var localTier2Hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"auto/deepseek-v4.1-flash","tool_call":true,"reasoning_levels":["none"],"native_endpoints":["/v1/chat/completions"],"modalities":{"input":["text"]}}]}`))
+		case "/v1/chat/completions":
+			localTier2Hits.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"全新的小说段落\"}}]}\n\ndata: [DONE]\n\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(t.TempDir(), func() Settings {
+		return Settings{BaseURL: srv.URL, HUD: false}
+	}, nil)
+	defer mgr.Close()
+
+	b := &box{grants: [3]Grant{Granted, Granted, Granted}}
+	mgr.mu.Lock()
+	eng := mgr.ensureEngineLocked()
+	eng.Host = b
+	mgr.host = b
+	mgr.directVoice = true
+	mgr.mu.Unlock()
+
+	mgr.SetScreenPerception(&ScreenPerception{
+		AllowAction: func() bool { return true },
+		CaptureUI: func() (ReflexUISnapshot, error) {
+			return ReflexUISnapshot{
+				ScreenWidth:  1920,
+				ScreenHeight: 1080,
+				ActiveWindow: &ReflexWindow{HWND: 2001, Process: "Notepad.exe", Title: "*旧内容 - Notepad", ClassName: "Notepad"},
+				FocusedControl: &ReflexControl{
+					HWND:         2002,
+					Role:         "textbox",
+					ClassName:    "RichEditD2DPT",
+					TextLength:   42,
+					ValuePreview: "之前没删掉的旧小说内容",
+					Enabled:      true,
+				},
+			}, nil
+		},
+	})
+
+	// 1. Standalone Ghostwriter rewrite with existing editor content (TextLength > 0):
+	//    MUST send Ctrl+A (key 0 with ModControl) + Backspace (key 51) before typing new text!
+	_ = b.desk.take()
+	mgr.dispatchLocalDesktopEvent("重新换写一段小说", 0)
+	deadline := time.Now().Add(2 * time.Second)
+	var rwLog string
+	for time.Now().Before(deadline) {
+		rwLog += b.desk.take()
+		if !mgr.IsSemanticTaskActive() && strings.Contains(rwLog, "全新的小说段落") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	idxClear := strings.Index(rwLog, "51(") // macOS key 51 = Backspace
+	idxType := strings.Index(rwLog, "全新的小说段落")
+	if idxClear < 0 || idxType < 0 || idxClear > idxType {
+		t.Fatalf("expected Ghostwriter to clear existing editor content (Ctrl+A + Backspace) before typing new text, got desk log: %q", rwLog)
+	}
+	localTier2Hits.Store(0)
+
+	// 2. Activate MCP Brain Lease via ListenDirectVoice returning Utterance #1, then simulate 2 utterances
+	//    arriving during the cloud model's inter-call thinking gap (when len(waiters) == 0!).
+	//    Local Tier-1/Tier-2 MUST NOT hijack or consume them, and the next ListenDirectVoice(afterSeq=1)
+	//    MUST coalesce both multi-breath utterances cleanly!
+	fakePCM := make([]byte, 16000) // 0.5s @ 16 kHz
+	mgr.commitDirectUtteranceInternal(fakePCM, "打开记事本。", "sherpa-onnx:dual", 0.99)
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	res1, err1 := mgr.ListenDirectVoice(ctx1, DirectListenOptions{Timeout: 100 * time.Millisecond, KeepListening: true})
+	cancel1()
+	if err1 != nil || !res1.Heard || res1.Utterance == nil || res1.Utterance.Seq != 1 {
+		t.Fatalf("expected ListenDirectVoice to return seq=1, got res=%+v err=%v", res1, err1)
+	}
+
+	// Pin a model reply in the HUD whisper platter; verify inter-call utterancesneither steal nor wipe it.
+	mgr.SetHUDModelReply("刚才是因为路径原因，现已补打开。", false)
+
+	// Now len(waiters) == 0 (inter-call gap), while MCP Brain Lease is active!
+	mgr.commitDirectUtteranceInternal(fakePCM, "之前的内容没删掉啊。", "sherpa-onnx:dual", 0.99)
+	mgr.commitDirectUtteranceInternal(fakePCM, "帮我换写一段。", "sherpa-onnx:dual", 0.99)
+	time.Sleep(60 * time.Millisecond)
+	if localTier2Hits.Load() != 0 {
+		t.Fatalf("expected 0 local Tier-2 hijack hits while MCP Brain Lease is active, got %d", localTier2Hits.Load())
+	}
+	if mgr.HUDStatus().ModelReply != "刚才是因为路径原因，现已补打开。" {
+		t.Fatalf("expected pinned HUD whisper platter reply to remain intact, got %q", mgr.HUDStatus().ModelReply)
+	}
+
+	trTrue := true
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	res2, err2 := mgr.ListenDirectVoice(ctx2, DirectListenOptions{AfterSeq: 1, Timeout: 100 * time.Millisecond, KeepListening: true, Transcribe: &trTrue})
+	cancel2()
+	if err2 != nil || !res2.Heard || res2.Utterance == nil {
+		t.Fatalf("expected coalesced utterance on follow-up ListenDirectVoice, got res=%+v err=%v", res2, err2)
+	}
+	if res2.Utterance.Seq != 3 || res2.Utterance.Transcript != "之前的内容没删掉啊。 帮我换写一段。" {
+		t.Fatalf("expected coalesced seq=3 transcript, got seq=%d transcript=%q", res2.Utterance.Seq, res2.Utterance.Transcript)
+	}
+
+	// 3. Compound conversational stop command ("我觉得你可以停了，因为我发现了一些问题那。") MUST cut off
+	//    directVoice in 0ms EVEN WHILE an MCP ListenDirectVoice waiter is actively waiting, whereas negation
+	//    ("先别停，继续听我说") MUST NOT stop!
+	if isStopListeningReflexCommand("先别停，继续听我说", "先别停", false) {
+		t.Fatalf("expected negation '先别停' NOT to trigger stop-listening")
+	}
+
+	waitDone := make(chan DirectListenResult, 1)
+	go func() {
+		lctx, lcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer lcancel()
+		r, _ := mgr.ListenDirectVoice(lctx, DirectListenOptions{AfterSeq: 3, Timeout: 1500 * time.Millisecond, KeepListening: true, Transcribe: &trTrue})
+		waitDone <- r
+	}()
+	time.Sleep(35 * time.Millisecond) // ensure waiter is registered
+	mgr.commitDirectUtteranceInternal(fakePCM, "我觉得你可以停了，因为我发现了一些问题那。", "sherpa-onnx:dual", 0.99)
+
+	select {
+	case rStop := <-waitDone:
+		if !rStop.Heard || rStop.Listening || rStop.Utterance == nil || !strings.Contains(rStop.Utterance.Transcript, "你可以停了") {
+			t.Fatalf("expected immediate wakeup with Heard=true Listening=false on compound stop command, got %+v", rStop)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for ListenDirectVoice to wake on compound stop command")
+	}
+}
+

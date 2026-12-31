@@ -19,6 +19,7 @@ const (
 
 	maxDirectUtterances    = 16
 	directVoiceIdleTimeout = 12 * time.Hour
+	mcpBrainLeaseTTL       = 45 * time.Second
 
 	// MCPDirectModeHint guides upstream MCP models to respect Skydive's single-brain voice loop without dual-brain collisions.
 	MCPDirectModeHint = "Single-brain event-driven Skydive mode ready (authentic OpenAI Skydive behavior — NO voice TTS playback, ZERO listen timeout): Call skydive(action='voice', voice=true) once to activate the persistent top-center Liquid-Glass capsule — LocalMCP handles BOTH <250ms Tier-1 reflexes ('打开记事本', '往下滚', '你可以停了') AND open-ended Tier-2 tasks ('往里面随便写点小说', '把计算器关掉') autonomously on the host while keeping 192-dim CAM++ Speaker Lock active. CRITICAL SINGLE-BRAIN RULE: Never inject unsolicited demo/test desktop actions while voice=true is active; either let the user speak directly to Skydive, or pass listen_after=true / action='listen' to wait passively for the user's spoken instruction first."
@@ -80,6 +81,57 @@ func (m *Manager) IsSubloopActive() bool {
 	return m.subloopAtomic.Load()
 }
 
+func (m *Manager) hasActiveMCPBrainLeaseLocked() bool {
+	if m == nil {
+		return false
+	}
+	subloopLive := m.state != "" && m.state != Idle && m.state != Ended
+	if subloopLive {
+		return false
+	}
+	return len(m.waiters) > 0 || (!m.lastMCPListenAt.IsZero() && time.Since(m.lastMCPListenAt) < mcpBrainLeaseTTL)
+}
+
+// TouchMCPBrainLease renews the upstream MCP model's single-brain ownership window during active Direct Voice sessions
+// so inter-call cloud thinking gaps never trigger local Tier-1/Tier-2 background hijacking or utterance swallowing.
+func (m *Manager) TouchMCPBrainLease() {
+	if m == nil {
+		return
+	}
+	m.CancelActiveSemanticTask()
+	m.mu.Lock()
+	if m.directVoice {
+		m.lastMCPListenAt = time.Now()
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) setTransientHUDStatus(status string, hold time.Duration) {
+	if m == nil || strings.TrimSpace(status) == "" {
+		return
+	}
+	clean := strings.TrimSpace(status)
+	m.mu.Lock()
+	m.hudCustomStatus = clean
+	m.notifyLocked()
+	m.mu.Unlock()
+	m.syncHUD(false)
+	if hold > 0 {
+		time.AfterFunc(hold, func() {
+			m.mu.Lock()
+			changed := false
+			if m.hudCustomStatus == clean {
+				m.hudCustomStatus = ""
+				changed = true
+			}
+			m.mu.Unlock()
+			if changed {
+				m.syncHUD(false)
+			}
+		})
+	}
+}
+
 func (m *Manager) touchDirectVoiceIdleLocked() {
 	if m.directVoiceTimer != nil {
 		m.directVoiceTimer.Stop()
@@ -117,6 +169,7 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 		m.directVoice = false
 		m.directVoicePersistent = false
 		m.directMuted = false
+		m.lastMCPListenAt = time.Time{}
 		if m.directVoiceTimer != nil {
 			m.directVoiceTimer.Stop()
 			m.directVoiceTimer = nil
@@ -236,6 +289,7 @@ func (m *Manager) stopDirectVoiceAndHush() {
 	m.directVoice = false
 	m.directVoicePersistent = false
 	m.directMuted = false
+	m.lastMCPListenAt = time.Time{}
 	if m.directVoiceTimer != nil {
 		m.directVoiceTimer.Stop()
 		m.directVoiceTimer = nil
@@ -298,9 +352,9 @@ func (m *Manager) onDirectSherpaFastReflex(pcm16k []byte, onlineText, engine str
 		return false
 	}
 	m.mu.Lock()
-	hasSyncWaiter := len(m.waiters) > 0
+	hasMCPBrain := m.hasActiveMCPBrainLeaseLocked()
 	m.mu.Unlock()
-	if hasSyncWaiter {
+	if hasMCPBrain {
 		return false
 	}
 
@@ -310,7 +364,8 @@ func (m *Manager) onDirectSherpaFastReflex(pcm16k []byte, onlineText, engine str
 			m.mu.Lock()
 			m.livePartial = ""
 			m.mu.Unlock()
-			m.SetHUDModelReply("🔒 "+cmp.Or(reason, "已过滤非本人音色"), false)
+			// Show transient status in the top pill without wiping any pinned model reply in the whisper platter.
+			m.setTransientHUDStatus("🔒 "+cmp.Or(reason, "已过滤非本人音色"), 1800*time.Millisecond)
 			m.record.Add("MCP direct voice utterance rejected (%s, sim=%.3f)", cmp.Or(reason, "guard"), math.Round(sim*1000)/1000)
 			return true
 		}
@@ -617,9 +672,9 @@ func (m *Manager) SubmitHUDText(raw string) {
 	autoLocal := m.canAutoActLocally()
 
 	m.mu.Lock()
-	hasSyncWaiter := len(m.waiters) > 0
-	if hasSyncWaiter || !autoLocal {
-		if hasSyncWaiter || !subloopReady {
+	hasMCPBrain := m.hasActiveMCPBrainLeaseLocked()
+	if hasMCPBrain || !autoLocal {
+		if hasMCPBrain || !subloopReady {
 			m.directUtteranceSeq++
 			utt := DirectUtterance{
 				Seq:                  m.directUtteranceSeq,
@@ -678,9 +733,9 @@ func (m *Manager) dispatchLocalDesktopEvent(transcript string, uttSeq int64) {
 	if clean == "" {
 		return
 	}
-	// If an MCP listen() waiter arrived in the narrow microsecond window before dispatch, let the waiter consume it.
+	// If an MCP brain owns the session, never hijack the utterance locally.
 	m.mu.Lock()
-	if len(m.waiters) > 0 && uttSeq > 0 {
+	if m.hasActiveMCPBrainLeaseLocked() && uttSeq > 0 {
 		m.mu.Unlock()
 		return
 	}
@@ -772,7 +827,7 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 			m.mu.Lock()
 			m.livePartial = ""
 			m.mu.Unlock()
-			m.SetHUDModelReply("🔒 "+cmp.Or(reason, "已过滤非本人音色"), false)
+			m.setTransientHUDStatus("🔒 "+cmp.Or(reason, "已过滤非本人音色"), 1800*time.Millisecond)
 			m.record.Add("MCP direct voice utterance rejected (%s, sim=%.3f)", cmp.Or(reason, "guard"), similarity)
 			return
 		}
@@ -799,6 +854,13 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 	}
 	if transcript != "" && m.privacy != nil && m.privacy.Enabled != nil && m.privacy.Enabled() && m.privacy.MaskText != nil {
 		transcript = m.privacy.MaskText(transcript)
+	}
+
+	spokenStopCmd := transcript != "" && !hasOfflineTranscribeHookForTest() &&
+		isStopListeningReflexCommand(transcript, trimCommandPolitePrefix(transcript), m.IsSemanticTaskActive() || m.IsSubloopActive())
+	if spokenStopCmd {
+		m.CancelActiveSemanticTask()
+		m.HushDirectVoice()
 	}
 
 	m.mu.Lock()
@@ -831,14 +893,32 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 	} else {
 		m.lastHeard = fmt.Sprintf("语音 %.1f秒", float64(durMs)/1000.0)
 	}
+	if spokenStopCmd {
+		// Cut off directVoice immediately in 0ms even when an upstream MCP listen() waiter is active
+		// so trailing side remarks are never recorded while the cloud response is in flight.
+		m.directVoice = false
+		m.directVoicePersistent = false
+		m.lastMCPListenAt = time.Time{}
+		m.hudCustomStatus = ""
+		m.hudReply = "✓ 已按语音指令停止监听"
+		m.hudCompact = false
+	}
 	m.notifyLocked()
-	hasSyncWaiter := len(m.waiters) > 0
-	autoAct := !hasSyncWaiter && transcript != "" && !hasOfflineTranscribeHookForTest() && m.canAutoActLocally()
+	hasMCPBrain := m.hasActiveMCPBrainLeaseLocked()
+	autoAct := !spokenStopCmd && !hasMCPBrain && transcript != "" && !hasOfflineTranscribeHookForTest() && m.canAutoActLocally()
 	uttSeq := utt.Seq
 	m.mu.Unlock()
 	m.syncHUD(false)
 
 	m.record.Add("MCP direct voice utterance #%d captured (%d ms, verified=%v, audioPrimary=%v, transcript=%v)", utt.Seq, durMs, verified, utt.AudioPrimary, transcript != "")
+	if spokenStopCmd {
+		m.record.Add("Skydive instant voice-stop executed on utterance #%d [heard=%q]", utt.Seq, transcript)
+		time.AfterFunc(15*time.Millisecond, func() {
+			_, _ = m.SetDirectVoice(false)
+			m.SetHUDModelReply("✓ 已按语音指令停止监听", false)
+		})
+		return
+	}
 	if autoAct {
 		go m.dispatchLocalDesktopEvent(transcript, uttSeq)
 	}
@@ -851,8 +931,35 @@ func (m *Manager) popNextDirectUtteranceLocked(afterSeq int64) (*DirectUtterance
 	for i, u := range m.directUtterances {
 		if afterSeq <= 0 || u.Seq > afterSeq {
 			picked := u
-			// Consume up through picked index so sequential listen() calls without after_seq advance naturally.
-			m.directUtterances = slices.Clone(m.directUtterances[i+1:])
+			nextIdx := i + 1
+			// In an active multi-turn MCP session (afterSeq > 0), coalesce consecutive already-transcribed
+			// utterances spoken during the model's previous action so multi-breath thoughts are never split or lagged.
+			if afterSeq > 0 && picked.Transcript != "" {
+				var parts []string
+				parts = append(parts, picked.Transcript)
+				for nextIdx < len(m.directUtterances) {
+					nxt := m.directUtterances[nextIdx]
+					if nxt.Transcript == "" || nxt.Typed != picked.Typed {
+						break
+					}
+					parts = append(parts, nxt.Transcript)
+					picked.Seq = nxt.Seq
+					picked.Timestamp = nxt.Timestamp
+					picked.DurationMs += nxt.DurationMs
+					if nxt.VoiceprintSimilarity > picked.VoiceprintSimilarity {
+						picked.VoiceprintSimilarity = nxt.VoiceprintSimilarity
+					}
+					if len(nxt.WAVBytes) > 44 {
+						picked.WAVBytes = nxt.WAVBytes
+						picked.AudioBytes = nxt.AudioBytes
+					}
+					nextIdx++
+				}
+				if len(parts) > 1 {
+					picked.Transcript = strings.Join(parts, " ")
+				}
+			}
+			m.directUtterances = slices.Clone(m.directUtterances[nextIdx:])
 			return &picked, true
 		}
 	}
@@ -934,9 +1041,15 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		}
 	}
 
+	m.CancelActiveSemanticTask()
 	m.mu.Lock()
 	m.lastMCPListenAt = time.Now()
 	if utt, ok := m.popNextDirectUtteranceLocked(opts.AfterSeq); ok {
+		if m.directVoice {
+			m.lastMCPListenAt = time.Now()
+		} else {
+			m.lastMCPListenAt = time.Time{}
+		}
 		m.touchDirectVoiceIdleLocked()
 		res := buildResultLocked(true, false)
 		m.notifyLocked()
@@ -1017,6 +1130,11 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 	defer func() {
 		m.mu.Lock()
 		delete(m.waiters, ch)
+		if m.directVoice {
+			m.lastMCPListenAt = time.Now()
+		} else {
+			m.lastMCPListenAt = time.Time{}
+		}
 		m.mu.Unlock()
 		m.syncHUD(false)
 	}()

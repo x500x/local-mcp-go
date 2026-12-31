@@ -91,7 +91,7 @@ func (m *Manager) computeHUDStateLocked(cfg Settings) HUDState {
 	reviewing := subloopLive && m.state == Reviewing
 	working := (subloopLive && (m.state == Connecting || m.state == Working || m.state == Reviewing)) || m.semanticActive.Load()
 
-	mcpListening := !subloopLive && (len(m.waiters) > 0 || (!m.lastMCPListenAt.IsZero() && time.Since(m.lastMCPListenAt) < 15*time.Second))
+	mcpListening := m.hasActiveMCPBrainLeaseLocked()
 	queued := len(m.directUtterances)
 	subloopReady := subloopLive || strings.TrimSpace(cfg.Model) != "" || m.peekCachedMagpieOK() || m.semanticEndpointReady.Load()
 

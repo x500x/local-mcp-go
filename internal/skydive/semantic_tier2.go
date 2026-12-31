@@ -407,6 +407,13 @@ func (m *Manager) ExecuteInPlaceSemanticTask(rawInstruction string) {
 		return
 	}
 
+	m.mu.Lock()
+	if m.hasActiveMCPBrainLeaseLocked() {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
 	// Cancel any prior in-flight Tier-2 semantic task before starting the new instruction.
 	m.CancelActiveSemanticTask()
 
@@ -445,7 +452,15 @@ func (m *Manager) ExecuteInPlaceSemanticTask(rawInstruction string) {
 
 		target, ok := m.resolveFastSemanticTarget(ctx)
 		if !ok {
-			m.SetHUDModelReply("未检测到可用大模型（请在 /admin 登录内置插件或开启本地 Magpie 网关）", true)
+			if ctx.Err() != nil {
+				return
+			}
+			m.mu.Lock()
+			leased := m.hasActiveMCPBrainLeaseLocked()
+			m.mu.Unlock()
+			if !leased {
+				m.SetHUDModelReply("未检测到可用大模型（请在 /admin 登录内置插件或开启本地 Magpie 网关）", false)
+			}
 			return
 		}
 
@@ -465,13 +480,13 @@ func (m *Manager) ExecuteInPlaceSemanticTask(rawInstruction string) {
 	}()
 }
 
-func (m *Manager) ensureEditorFocusedForGhostwrite(ctx context.Context, clean string, ui ReflexUISnapshot) (string, error) {
+func (m *Manager) ensureEditorFocusedForGhostwrite(ctx context.Context, clean string, ui ReflexUISnapshot) (string, ReflexUISnapshot, error) {
 	m.mu.Lock()
 	_ = m.ensureEngineLocked()
 	host := m.host
 	m.mu.Unlock()
 	if host == nil {
-		return "", errors.New("desktop host unavailable")
+		return "", ui, errors.New("desktop host unavailable")
 	}
 
 	// If the user mentioned a specific open editor ("在记事本里...") or just opened an editor ("打开记事本" -> "往里面随便写点小说")
@@ -513,6 +528,7 @@ func (m *Manager) ensureEditorFocusedForGhostwrite(ctx context.Context, clean st
 					_ = host.Button("left", true, float64(c.Bounds.ClickX), float64(c.Bounds.ClickY), 1, 0)
 					_ = host.Button("left", false, float64(c.Bounds.ClickX), float64(c.Bounds.ClickY), 1, 0)
 					time.Sleep(35 * time.Millisecond)
+					ui, _ = m.getPerceptionSnapshot(ctx, false)
 				}
 				break
 			}
@@ -523,7 +539,7 @@ func (m *Manager) ensureEditorFocusedForGhostwrite(ctx context.Context, clean st
 	if ui.ActiveWindow != nil && strings.TrimSpace(ui.ActiveWindow.Title) != "" {
 		winName = ui.ActiveWindow.Title
 	}
-	return winName, nil
+	return winName, ui, nil
 }
 
 func (m *Manager) typeMultilineTextLive(ctx context.Context, text string) error {
@@ -575,7 +591,7 @@ func (m *Manager) typeMultilineTextLive(ctx context.Context, text string) error 
 
 func (m *Manager) runStreamingGhostwriter(ctx context.Context, target semanticTarget, instruction string, ui ReflexUISnapshot) error {
 	started := time.Now()
-	winName, err := m.ensureEditorFocusedForGhostwrite(ctx, instruction, ui)
+	winName, liveUI, err := m.ensureEditorFocusedForGhostwrite(ctx, instruction, ui)
 	if err != nil {
 		return err
 	}
@@ -584,9 +600,59 @@ func (m *Manager) runStreamingGhostwriter(ctx context.Context, target semanticTa
 	prevExcerpt := m.lastGhostwriteText
 	m.semanticMu.Unlock()
 
+	isContinuation := false
+	for _, kw := range []string{"继续", "接着", "续写", "追加", "后面加", "补充"} {
+		if strings.Contains(instruction, kw) {
+			isContinuation = true
+			break
+		}
+	}
+	isReplace := false
+	for _, kw := range []string{"换", "重写", "重新", "改写", "重来", "清空", "删掉", "覆盖", "别的"} {
+		if strings.Contains(instruction, kw) {
+			isReplace = true
+			break
+		}
+	}
+
+	existingLen := 0
+	if liveUI.FocusedControl != nil && liveUI.FocusedControl.TextLength > 0 {
+		existingLen = liveUI.FocusedControl.TextLength
+	} else {
+		for _, c := range liveUI.Controls {
+			cCopy := c
+			if isEditableControl(&cCopy) && c.TextLength > 0 {
+				existingLen = c.TextLength
+				break
+			}
+		}
+	}
+	hasDirtyScratchTab := strings.HasPrefix(strings.TrimSpace(winName), "*")
+
+	if (existingLen > 0 || hasDirtyScratchTab) && m.CheckDirectGuard(OnKeys, true) == nil {
+		m.mu.Lock()
+		host := m.host
+		m.mu.Unlock()
+		if host != nil {
+			if !isContinuation && (isReplace || prevExcerpt != "" || hasDirtyScratchTab) {
+				_ = host.Press(reflexKey("a"), ModControl, "")
+				time.Sleep(20 * time.Millisecond)
+				_ = host.Press(reflexKey("backspace"), 0, "")
+				time.Sleep(20 * time.Millisecond)
+			} else {
+				_ = host.Press(reflexKey("end"), ModControl, "")
+				time.Sleep(15 * time.Millisecond)
+				_ = host.Press(reflexKey("return"), 0, "")
+				if !isContinuation {
+					_ = host.Press(reflexKey("return"), 0, "")
+				}
+			}
+		}
+	}
+
 	sysPrompt := fmt.Sprintf("你是桌面实时代笔助手，正在向用户的「%s」窗口直接打字写入内容。请严格遵守：1) 直接输出要写入的正文或代码本身，严禁输出“好的”、“没问题”、“以下是为您写的”等任何开场白、结尾说明或 Markdown ``` 围栏；2) 段落间用单个换行分隔，语言生动自然；3) 若用户说“随便写点小说”等开放指令，直接创作一段 180~280 字画面感极强的精彩小说片段。", winName)
 	userMsg := instruction
-	if prevExcerpt != "" && (strings.Contains(instruction, "继续") || strings.Contains(instruction, "接着") || strings.Contains(instruction, "续写")) {
+	if prevExcerpt != "" && isContinuation {
 		userMsg = "前文结尾如下：\n" + prevExcerpt + "\n\n请紧接前文自然续写（不要重复前文）：" + instruction
 	}
 
@@ -820,9 +886,13 @@ func formatUISnapshotForPrompt(ui ReflexUISnapshot, ocr []ReflexOCRItem, lastAct
 			ui.ActiveWindow.Bounds.X, ui.ActiveWindow.Bounds.Y, ui.ActiveWindow.Bounds.Width, ui.ActiveWindow.Bounds.Height)
 	}
 	if ui.FocusedControl != nil {
-		fmt.Fprintf(&b, "FocusedControl: role=%s class=%s text=%q center=(%d,%d)\n",
+		fmt.Fprintf(&b, "FocusedControl: role=%s class=%s text=%q textLen=%d center=(%d,%d)",
 			ui.FocusedControl.Role, ui.FocusedControl.ClassName, truncateRunes(ui.FocusedControl.Text, 30),
-			ui.FocusedControl.Bounds.ClickX, ui.FocusedControl.Bounds.ClickY)
+			ui.FocusedControl.TextLength, ui.FocusedControl.Bounds.ClickX, ui.FocusedControl.Bounds.ClickY)
+		if ui.FocusedControl.ValuePreview != "" {
+			fmt.Fprintf(&b, " valuePreview=%q", truncateRunes(ui.FocusedControl.ValuePreview, 120))
+		}
+		b.WriteByte('\n')
 	}
 	if len(ui.TopWindows) > 0 {
 		b.WriteString("OpenWindows:\n")
@@ -1144,7 +1214,7 @@ func (m *Manager) runInPlaceVisionAgent(ctx context.Context, target semanticTarg
 	lastAct := m.lastReflexAction
 	m.mu.Unlock()
 
-	sysMsg := "你是对标 OpenAI Skydive 的桌面静默视觉直执助手。你通过 desktop_act 工具直接在用户 Windows 桌面上完成操作（不发声，仅在顶部胶囊显示简短结果）。规则：1) 坐标严格使用提供的 1:1 屏幕像素坐标 (click=(x,y))；2) 若一步或多步可连贯完成（如先 open 记事本再 type 内容最后 done），可在一次 desktop_act 的 operations 数组中按顺序合并给出；3) 若用户只是询问当前屏幕内容而无需点击，可可选用 ink 圈出重点并直接回复极简中文结论（<=45字）。"
+	sysMsg := "你是对标 OpenAI Skydive 的桌面静默视觉直执助手。你通过 desktop_act 工具直接在用户 Windows 桌面上完成操作（不发声，仅在顶部胶囊显示简短结果）。规则：1) 坐标严格使用提供的 1:1 屏幕像素坐标 (click=(x,y))；2) 若一步或多步可连贯完成（如先 open 记事本再 type 内容最后 done），可在一次 desktop_act 的 operations 数组中按顺序合并给出；3) 若在已有内容的编辑器（textLen>0 或 valuePreview 非空）中重写/换写新内容，必须先发送 key(['ctrl','a']) 与 key(['backspace']) 清空旧内容再 type，切勿直接往旧文字里混写；4) 若用户只是询问当前屏幕内容而无需点击，可选用 ink 圈出重点并直接回复极简中文结论（<=45字）。"
 
 	var historyNotes []string
 	for step := 1; step <= 4; step++ {

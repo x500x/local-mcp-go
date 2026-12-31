@@ -21,3 +21,9 @@ func reflexCloseMatchingWindow(_ []ReflexWindow, _ string) (string, bool) {
 func reflexLaunchKnownTarget(_ string) (string, bool) {
 	return "", false
 }
+
+// LaunchDesktopTargetForeground is a non-Windows stub (callers fall back to OpenInOS).
+func LaunchDesktopTargetForeground(_ string) bool {
+	return false
+}
+

@@ -266,6 +266,51 @@ func targetWindowKeywords(target string) []string {
 	return nil
 }
 
+// LaunchDesktopTargetForeground opens target (an executable path, app name, folder, or URL) on the interactive
+// Windows desktop, delegates single-instance Store apps (Notepad, Calculator, Paint) to explorer.exe on the active
+// Virtual Desktop, and waits up to ~480ms to raise the resulting window into the foreground.
+func LaunchDesktopTargetForeground(target string) bool {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return false
+	}
+	before := snapshotInteractiveWindows()
+	if !shellOpenTarget(trimmed, "") {
+		return false
+	}
+	kws := targetWindowKeywords(trimmed)
+	deadline := time.Now().Add(480 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		time.Sleep(35 * time.Millisecond)
+		cur := snapshotInteractiveWindows()
+		for h, meta := range cur {
+			if _, existed := before[h]; !existed {
+				if len(kws) == 0 {
+					forceForegroundHWND(h)
+					return true
+				}
+				for _, kw := range kws {
+					if strings.Contains(meta, kw) {
+						forceForegroundHWND(h)
+						return true
+					}
+				}
+			}
+		}
+		if time.Now().After(deadline.Add(-260*time.Millisecond)) && len(kws) > 0 {
+			for h, meta := range cur {
+				for _, kw := range kws {
+					if strings.Contains(meta, kw) {
+						forceForegroundHWND(h)
+						return true
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
 func shellOpenTarget(target, args string) bool {
 	runtime.LockOSThread()
 	origDesk, _, _ := pGetThreadDesktop.Call(func() uintptr { tid, _, _ := pGetCurrentThreadId.Call(); return tid }())

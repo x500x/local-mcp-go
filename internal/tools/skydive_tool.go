@@ -335,6 +335,7 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				return core.JSONResult(map[string]any{"ok": true, "muted": snap.Muted, "skydive": snap})
 
 			case "speak":
+				mgr.TouchMCPBrainLease()
 				txt := cmp.Or(strings.TrimSpace(strArg(args, "text")), strings.TrimSpace(strArg(args, "speak_text")), strings.TrimSpace(strArg(args, "prompt")))
 				if txt == "" {
 					return core.ErrorResult(fmt.Errorf("text or prompt is required for action=speak"))
@@ -374,6 +375,7 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				return core.JSONResult(map[string]any{"ok": true, "skydive": mgr.Status(ctx)})
 
 			case "hud":
+				mgr.TouchMCPBrainLease()
 				var upd skydive.HUDUpdate
 				if _, hasTxt := args["text"]; hasTxt {
 					txt := strArg(args, "text")

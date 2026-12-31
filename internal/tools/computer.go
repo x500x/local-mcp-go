@@ -491,13 +491,16 @@ func runDirectVoiceListenToolCall(
 		})
 		fcancel()
 		if ferr == nil && frame.ImageBase64 != "" {
+			rawFrameB64 := frame.ImageBase64
 			meta["frame"] = frame
 			if boolArg(args, "includeImage", true) {
 				extraMedia = append(extraMedia, core.ContentItem{
 					Type:     "image",
 					MimeType: frame.MimeType,
-					Data:     frame.ImageBase64,
+					Data:     rawFrameB64,
 				})
+			} else if ocrItems := extractBridgeScreenTextFromFrameBase64(rawFrameB64, frame.ScaleToDesktopX, frame.ScaleToDesktopY, frame.DesktopRect.X, frame.DesktopRect.Y, args, authCtx); len(ocrItems) > 0 {
+				meta["screenText"] = ocrItems
 			}
 		}
 	}
@@ -1454,6 +1457,12 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				return core.ErrorResult(err)
 			}
 
+			if getSkydive != nil && !isReadOnlyComputerAction(action) {
+				if mgr := getSkydive(); mgr != nil {
+					mgr.TouchMCPBrainLease()
+				}
+			}
+
 			speakText := strings.TrimSpace(strArg(topMerged, "speak_text"))
 			if speakText != "" && action != "speak" {
 				if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
@@ -1665,6 +1674,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				})
 				fcancel()
 				if ferr == nil && frame.ImageBase64 != "" {
+					rawFrameB64 := frame.ImageBase64
 					metaMap["frame"] = frame
 					if includeImage {
 						// Replace any earlier post-action image block if refreshed after listen_next_ms
@@ -1677,8 +1687,10 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 						mediaBlocks = append(filtered, core.ContentItem{
 							Type:     "image",
 							MimeType: frame.MimeType,
-							Data:     frame.ImageBase64,
+							Data:     rawFrameB64,
 						})
+					} else if ocrItems := extractBridgeScreenTextFromFrameBase64(rawFrameB64, frame.ScaleToDesktopX, frame.ScaleToDesktopY, frame.DesktopRect.X, frame.DesktopRect.Y, topMerged, authCtx); len(ocrItems) > 0 {
+						metaMap["screenText"] = ocrItems
 					}
 				}
 			}

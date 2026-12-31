@@ -24,6 +24,7 @@ var (
 	procGetSystemMetrics           = user32.NewProc("GetSystemMetrics")
 	procGetGUIThreadInfo           = user32.NewProc("GetGUIThreadInfo")
 	procInternalGetWindowText      = user32.NewProc("InternalGetWindowText")
+	procSendMessageTimeoutW        = user32.NewProc("SendMessageTimeoutW")
 	procGetClassNameW              = user32.NewProc("GetClassNameW")
 	procGetWindowRect              = user32.NewProc("GetWindowRect")
 	procGetWindowLongPtrW          = user32.NewProc("GetWindowLongPtrW")
@@ -44,6 +45,9 @@ const (
 	dwmwaCloaked                   = 14
 	gwlExStyle                     = -20
 	wsExTransparentClickThrough    = 0x00000020
+	wmGetTextMsg                   = 0x000D
+	wmGetTextLengthMsg             = 0x000E
+	smtoBlockAbortIfHung           = 0x0003
 )
 
 type fastWinRect struct {
@@ -87,12 +91,14 @@ type FastUIWindow struct {
 
 // FastUIControl summarizes an interactive or labeled child/focused/hovered control inside the foreground window.
 type FastUIControl struct {
-	HWND      int64        `json:"hwnd"`
-	Role      string       `json:"role,omitempty"`
-	ClassName string       `json:"className"`
-	Text      string       `json:"text,omitempty"`
-	Enabled   bool         `json:"enabled"`
-	Bounds    FastUIBounds `json:"bounds"`
+	HWND         int64        `json:"hwnd"`
+	Role         string       `json:"role,omitempty"`
+	ClassName    string       `json:"className"`
+	Text         string       `json:"text,omitempty"`
+	TextLength   int          `json:"textLength,omitempty"`
+	ValuePreview string       `json:"valuePreview,omitempty"`
+	Enabled      bool         `json:"enabled"`
+	Bounds       FastUIBounds `json:"bounds"`
 }
 
 // FastUIContext provides a sub-5ms zero-PowerShell snapshot of the active Windows desktop state
@@ -120,6 +126,53 @@ func fastWindowTextSafe(hwnd uintptr) string {
 		return ""
 	}
 	return strings.TrimSpace(string(utf16.Decode(buf[:n])))
+}
+
+// fastTextboxContentPreview reads the live document buffer of Win32/WinUI3 edit & RichEdit controls (e.g. Win11 Notepad RichEditD2DPT)
+// using a bounded 12ms SMTO_ABORTIFHUNG timeout so hung windows can never stall UI context snapshots.
+func fastTextboxContentPreview(hwnd uintptr) (int, string) {
+	if hwnd == 0 || procSendMessageTimeoutW.Find() != nil {
+		return 0, ""
+	}
+	var totalLen uintptr
+	okLen, _, _ := procSendMessageTimeoutW.Call(
+		hwnd,
+		wmGetTextLengthMsg,
+		0,
+		0,
+		smtoBlockAbortIfHung,
+		12,
+		uintptr(unsafe.Pointer(&totalLen)),
+	)
+	if okLen == 0 || int(totalLen) <= 0 {
+		return 0, ""
+	}
+	var buf [384]uint16
+	var copied uintptr
+	okTxt, _, _ := procSendMessageTimeoutW.Call(
+		hwnd,
+		wmGetTextMsg,
+		uintptr(len(buf)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		smtoBlockAbortIfHung,
+		12,
+		uintptr(unsafe.Pointer(&copied)),
+	)
+	if okTxt == 0 || copied == 0 {
+		return int(totalLen), ""
+	}
+	n := min(int(copied), len(buf)-1)
+	for i := 0; i < n; i++ {
+		if buf[i] == 0 {
+			n = i
+			break
+		}
+	}
+	preview := strings.TrimSpace(string(utf16.Decode(buf[:n])))
+	if runes := []rune(preview); len(runes) > 320 {
+		preview = string(runes[:317]) + "..."
+	}
+	return int(totalLen), preview
 }
 
 func fastClassName(hwnd uintptr) string {
@@ -394,6 +447,9 @@ func captureFastDesktopUIContext() *FastUIContext {
 			if r, _, _ := procGetGUIThreadInfo.Call(tid, uintptr(unsafe.Pointer(&gti))); r != 0 {
 				if gti.HwndFocus != 0 {
 					out.FocusedControl = inspectSingleControl(gti.HwndFocus)
+					if out.FocusedControl != nil && out.FocusedControl.Role == "textbox" {
+						out.FocusedControl.TextLength, out.FocusedControl.ValuePreview = fastTextboxContentPreview(gti.HwndFocus)
+					}
 				}
 				if cb, ok := fastBoundsOf(gti.RcCaret); ok {
 					out.Caret = &cb
@@ -409,6 +465,22 @@ func captureFastDesktopUIContext() *FastUIContext {
 			copy(out.Controls, fastChildAcc)
 		}
 		fastEnumMu.Unlock()
+
+		probedTextboxes := 0
+		for i := range out.Controls {
+			if out.Controls[i].Role != "textbox" {
+				continue
+			}
+			if out.FocusedControl != nil && out.Controls[i].HWND == out.FocusedControl.HWND {
+				out.Controls[i].TextLength = out.FocusedControl.TextLength
+				out.Controls[i].ValuePreview = out.FocusedControl.ValuePreview
+				continue
+			}
+			if probedTextboxes < 2 {
+				out.Controls[i].TextLength, out.Controls[i].ValuePreview = fastTextboxContentPreview(uintptr(out.Controls[i].HWND))
+				probedTextboxes++
+			}
+		}
 	}
 
 	fastEnumMu.Lock()
@@ -449,12 +521,14 @@ func BuildSkydiveScreenPerception(cfg *core.RuntimeConfig, mgr *skydive.Manager)
 	}
 	toReflexCtrl := func(c FastUIControl) skydive.ReflexControl {
 		return skydive.ReflexControl{
-			HWND:      c.HWND,
-			Role:      c.Role,
-			ClassName: c.ClassName,
-			Text:      c.Text,
-			Enabled:   c.Enabled,
-			Bounds:    toReflexBounds(c.Bounds),
+			HWND:         c.HWND,
+			Role:         c.Role,
+			ClassName:    c.ClassName,
+			Text:         c.Text,
+			TextLength:   c.TextLength,
+			ValuePreview: c.ValuePreview,
+			Enabled:      c.Enabled,
+			Bounds:       toReflexBounds(c.Bounds),
 		}
 	}
 
