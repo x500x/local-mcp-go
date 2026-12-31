@@ -18,7 +18,7 @@ func IsReadOnlyPluginsCall(args map[string]any) bool {
 		action = "list"
 	}
 	switch action {
-	case "list", "builtin_list", "templates", "logs":
+	case "list", "builtin_list", "templates", "market", "providers", "logs":
 		return true
 	default:
 		return false
@@ -33,7 +33,7 @@ func buildPluginsTool(
 ) ToolDef {
 	return ToolDef{
 		Name:        "plugins",
-		Description: "Manage LocalMCP Go's Magpie-compatible Plugin System: inspect or toggle built-in modular runtime features (preset all/essentials, schema-validated settings), install/enable/disable/remove external JS/ESM/Page/Middleware plugins (local path, github:owner/repo, npm package, or starter templates), configure plugin JSON options, and reload the plugin host.",
+		Description: "Manage LocalMCP Go's standalone Magpie/OpenCode-compatible Plugin System (works 100% standalone without Magpie installed): inspect or toggle built-in modular runtime features, install/enable/disable/remove @magpie-community/* Provider/Middleware/Tools/Page plugins (via npm, magpie-community dist branch, github:owner/repo, local path, or starter templates), inspect or configure Magpie provider plugins, and reload the plugin host.",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -41,14 +41,16 @@ func buildPluginsTool(
 				"action": map[string]any{
 					"type": "string",
 					"enum": []string{
-						"list", "builtin_list", "templates", "logs",
+						"list", "builtin_list", "templates", "market", "providers", "logs",
 						"builtin_preset", "builtin_toggle", "builtin_config",
-						"install", "init_template", "toggle", "hide_tools",
-						"set_options", "reload", "remove",
+						"install", "init_template", "import_local", "toggle", "hide_tools",
+						"set_options", "provider_option", "sign_out", "usage", "checkin", "reload", "remove",
 					},
 				},
-				"id":          map[string]any{"type": "string", "description": "Built-in plugin ID (for builtin_toggle/builtin_config) or starter template ID (starter-tools, starter-guard, starter-dashboard)."},
-				"spec":        map[string]any{"type": "string", "description": "External plugin spec or short name (local folder/.mjs path, github:owner/repo, or npm package)."},
+				"id":          map[string]any{"type": "string", "description": "Built-in plugin ID, starter template ID, or provider option key."},
+				"spec":        map[string]any{"type": "string", "description": "External plugin spec or short name (@magpie-community/*, npm package, github:owner/repo, or local folder/.mjs path)."},
+				"provider":    map[string]any{"type": "string", "description": "Magpie provider ID (e.g. workbuddy, opencode-zen-free, qoder) for provider_option/sign_out/usage/checkin."},
+				"account":     map[string]any{"type": "string", "description": "Optional provider account key (e.g. workbuddy or workbuddy#slot)."},
 				"preset":      map[string]any{"type": "string", "enum": []string{"all", "essentials"}},
 				"enabled":     map[string]any{"type": "boolean"},
 				"hidden":      map[string]any{"type": "boolean"},
@@ -73,19 +75,47 @@ func buildPluginsTool(
 					preset = rt.Preset()
 				}
 				var installed []plugin.PluginView
+				var providers []plugin.ProviderView
 				jsRT, jsErr := "", ""
 				if pm != nil {
 					installed = pm.ListViews()
+					providers = pm.CachedProviders()
 					jsRT, jsErr = pm.RuntimeInfo()
 				}
 				return core.JSONResult(map[string]any{
 					"ok":            true,
+					"standalone":    true,
 					"preset":        preset,
 					"jsRuntime":     jsRT,
 					"jsRuntimeNote": jsErr,
 					"builtins":      builtins,
 					"plugins":       installed,
+					"providers":     providers,
+					"market":        plugin.CommunityMarket(),
 					"templates":     plugin.BuiltinTemplates(),
+				})
+
+			case "market":
+				return core.JSONResult(map[string]any{
+					"ok":     true,
+					"market": plugin.CommunityMarket(),
+				})
+
+			case "providers":
+				if pm == nil {
+					return core.JSONResult(map[string]any{"ok": true, "providers": []any{}})
+				}
+				pctx, pcancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer pcancel()
+				provs, err := pm.Providers(pctx, boolArg(args, "enabled", false))
+				errStr := ""
+				if err != nil {
+					errStr = err.Error()
+				}
+				return core.JSONResult(map[string]any{
+					"ok":        true,
+					"providers": provs,
+					"error":     errStr,
 				})
 
 			case "builtin_list":
@@ -230,6 +260,59 @@ func buildPluginsTool(
 					errStr = err.Error()
 				}
 				return core.JSONResult(map[string]any{"ok": err == nil, "error": errStr, "plugins": pm.ListViews()})
+
+			case "import_local":
+				if pm == nil {
+					return core.ErrorResult(fmt.Errorf("plugin manager not initialized"))
+				}
+				res, err := pm.ImportLocalEcosystem(ctx)
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				return core.JSONResult(map[string]any{"ok": true, "imported": res, "plugins": pm.ListViews(), "providers": pm.CachedProviders()})
+
+			case "provider_option":
+				if pm == nil {
+					return core.ErrorResult(fmt.Errorf("plugin manager not initialized"))
+				}
+				prov := strings.TrimSpace(strArg(args, "provider"))
+				key := strings.TrimSpace(strArg(args, "id"))
+				val := boolArg(args, "enabled", true)
+				if err := pm.SetProviderOption(ctx, prov, key, val); err != nil {
+					return core.ErrorResult(err)
+				}
+				return core.JSONResult(map[string]any{"ok": true, "providers": pm.CachedProviders()})
+
+			case "sign_out":
+				if pm == nil {
+					return core.ErrorResult(fmt.Errorf("plugin manager not initialized"))
+				}
+				prov := strings.TrimSpace(strArg(args, "provider"))
+				acc := strings.TrimSpace(strArg(args, "account"))
+				if err := pm.SignOutProvider(ctx, prov, acc); err != nil {
+					return core.ErrorResult(err)
+				}
+				return core.JSONResult(map[string]any{"ok": true, "providers": pm.CachedProviders()})
+
+			case "usage":
+				if pm == nil {
+					return core.ErrorResult(fmt.Errorf("plugin manager not initialized"))
+				}
+				u, err := pm.ProviderUsage(ctx, strArg(args, "provider"), strArg(args, "account"))
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				return core.JSONResult(map[string]any{"ok": true, "usage": u})
+
+			case "checkin":
+				if pm == nil {
+					return core.ErrorResult(fmt.Errorf("plugin manager not initialized"))
+				}
+				ci, err := pm.ProviderCheckin(ctx, strArg(args, "provider"), strArg(args, "account"))
+				if err != nil {
+					return core.ErrorResult(err)
+				}
+				return core.JSONResult(map[string]any{"ok": true, "checkin": ci})
 
 			case "remove":
 				if pm == nil {

@@ -20,6 +20,7 @@ var PageReads = []string{
 	"tools:list",
 	"engines:list",
 	"usage:summary",
+	"usage:day",
 	"providers:list",
 }
 

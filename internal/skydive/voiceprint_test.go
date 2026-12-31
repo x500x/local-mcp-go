@@ -232,7 +232,7 @@ func TestAudioGuardSystemAudioBleedAndDirectLinkRejection(t *testing.T) {
 	defer cancel()
 
 	heardCh := make(chan string, 4)
-	vt := newVoiceTranscriber(ctx, srv.URL+"/v1", "test", "", "test-asr", "zh", srv.Client(), guard, func(txt string) {
+	vt := newVoiceTranscriber(ctx, srv.URL+"/v1", "test", "", "test-asr", "zh", srv.Client(), nil, guard, func(txt string) {
 		heardCh <- txt
 	})
 	defer vt.Close()

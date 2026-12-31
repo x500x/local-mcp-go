@@ -962,6 +962,7 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
             </div>
           </div>
         </div>
+        <div id="pluginPanelsSlot_overview" style="display:none;margin-top:14px"></div>
       </section>
 
       <!-- 1.5 Public Tunnel -->
@@ -1653,6 +1654,7 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
             </div>
           </div>
         </div>
+        <div id="pluginPanelsSlot_settings" style="display:none;margin-top:14px"></div>
       </section>
 
       <!-- 4.4 Skydive Visual Desktop Computer-Use (Magpie port) -->
@@ -1660,13 +1662,50 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
         <div class="sec-head">
           <div>
             <h2>Skydive 桌面子系统</h2>
-            <p>作为 MCP <span class="mono">computer</span> 工具的底层桌面感知与安全交互底盘：提供多屏几何与缩略条映射、画面静止帧检测、透明屏幕墨迹标注与物理键鼠接管自动礼让（零配置直驱）；本面板专用于硬件权限自检、声纹锁校准、运行态紧急熔断与可选本地 VLM 子回路策略运维。</p>
+            <p>作为 MCP <span class="mono">computer</span> 工具的底层桌面感知与安全交互底盘：提供原版顶部胶囊悬浮条 (<span class="mono">Ctrl+Shift+Space</span>)、纯静默无语音播报执行、多屏几何映射、38ms WinRT OCR 坐标感知、本地声纹锁与物理键鼠礼让；<strong>本机无需安装 Magpie 客户端即可 100% 独立运行</strong>。</p>
           </div>
           <div class="btn-group">
             <span class="tag ok" id="skydiveStateTag">直驱就绪 (idle)</span>
             <span class="tag ok" id="skydiveCircuitTag">未熔断</span>
-            <span class="tag" id="skydiveMagpieTag">可选本地 VLM 未配置</span>
-            <button type="button" class="btn sm" onclick="loadSkydiveState(true)">刷新硬件自检</button>
+            <span class="tag ok" id="skydiveMagpieTag">无 Magpie 独立就绪</span>
+            <button type="button" class="btn sm" onclick="loadSkydiveState(true)">刷新硬件与模型探测</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <div>
+              <h3>独立运行架构与三种驱动模式（无需本机安装 Magpie 客户端）</h3>
+              <span class="sub" id="skydiveStandaloneSummary">即使本机完全未安装或未运行 Magpie，Skydive 也可通过「MCP 零配置直驱」、「内置兼容 Magpie 插件直驱」或「直连云端 API」完整工作</span>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn sm primary" onclick="switchSection('plugins')">前往插件系统管理 Magpie 模型插件</button>
+            </div>
+          </div>
+          <div class="card-b">
+            <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px">
+              <div style="padding:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+                  <strong style="font-size:13px">① 纯 MCP 零配置直驱（默认推荐）</strong>
+                  <span class="tag ok">始终可用</span>
+                </div>
+                <div class="row-desc"><strong>无需安装 Magpie，无需填写任何本地模型 API Key。</strong>由连接 LocalMCP 的上游 MCP 客户端（Claude / Gemini / Codex / Cursor）直接驱动顶部胶囊条、68 维声纹锁、38ms WinRT OCR 屏幕坐标与本机离线语音识别。</div>
+              </div>
+              <div style="padding:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+                  <strong style="font-size:13px">② 内置 Magpie 插件直驱（无 Magpie 独立可用）</strong>
+                  <span class="tag" id="skydiveModePluginTag">检测插件中...</span>
+                </div>
+                <div class="row-desc" id="skydiveModePluginDesc">直接在 LocalMCP「插件系统」一键安装并登录 <span class="mono">@magpie-community/*</span> 模型插件（如免登录 <span class="mono">OpenCode Zen Free</span>、含视觉与高精度语音转写的 <span class="mono">WorkBuddy</span>、<span class="mono">Qoder</span>、<span class="mono">ZCode</span> 等），由 LocalMCP 内置宿主独立提供视觉委派与 <span class="mono">/v1/audio/transcriptions</span> 语音识别，无需安装 Magpie 本体。</div>
+              </div>
+              <div style="padding:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+                  <strong style="font-size:13px">③ 直连云端 API / 外部本地网关</strong>
+                  <span class="tag" id="skydiveModeGatewayTag">按需可选</span>
+                </div>
+                <div class="row-desc" id="skydiveModeGatewayDesc">也可在下方直接配置 OpenAI / Gemini Live / 任意兼容 <span class="mono">/v1</span> 接口地址与密钥；若本机同时运行了 Basalt 或外部 Magpie (<span class="mono">127.0.0.1:3425</span>) 网关，同样支持自动探测复用。</div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -1782,16 +1821,16 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
 
             <div class="row" style="margin-top:6px">
               <div>
-                <div class="row-title">附带本地语音转写文本 (SKYDIVE_VOICE_TRANSCRIBE)</div>
-                <div class="row-desc">默认关闭（音频优先极速模式）：关闭时不执行本地 ASR 转写、不输出 transcript 字段，断句入队延迟 &lt;1ms，强制上游多模态大模型直接听取原生 16 kHz audio/wav 语音；仅在对接无原生音频理解能力的纯文本模型时开启</div>
+                <div class="row-title">附带语音转写文本 (SKYDIVE_VOICE_TRANSCRIBE)</div>
+                <div class="row-desc">纯音频直传通道建议关闭以保持 &lt;1ms 极速断句；云端纯文本 MCP 桥接通道会自动补全转写文本（优先调用 LocalMCP 内置已登录的 Magpie 转写插件如 <span class="mono">workbuddy/workbuddy-transcribe</span> 或已配置网关，未安装插件/无网关时自动回退 Windows 本机离线语音识别）</div>
               </div>
               <input id="skydiveVoiceTranscribeCheck" type="checkbox" onchange="applySkydiveGuardQuick()" style="width:18px;height:18px;cursor:pointer" />
             </div>
 
             <div class="row" style="margin-top:6px">
               <div>
-                <div class="row-title">启用 Skydive 桌面交互悬浮窗 (SKYDIVE_HUD)</div>
-                <div class="row-desc">默认开启：在使用 Skydive 语音或桌面控制时自动在桌面右下角弹出置顶无焦点悬浮窗，实时显示模型回复与麦克风动态电平，并支持直接在桌面上点击开启/关闭录音（对截图自动隐身，且点击或拖动悬浮窗不会触发键鼠礼让中断）</div>
+                <div class="row-title">启用原版 Skydive 顶部胶囊悬浮条 (SKYDIVE_HUD)</div>
+                <div class="row-desc">默认开启：对标 OpenAI ChatGPT Skydive 顶部居中液态玻璃胶囊条（支持 <span class="mono">Ctrl+Shift+Space</span> 全局唤起、直接打字或说话、纯静默无语音播报执行与悬浮轻语气泡，对截图自动隐身且不会触发键鼠礼让中断）</div>
               </div>
               <input id="skydiveHudCheck" type="checkbox" checked onchange="applySkydiveGuardQuick()" style="width:18px;height:18px;cursor:pointer" />
             </div>
@@ -1801,8 +1840,8 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
         <div class="card">
           <div class="card-h">
             <div>
-              <h3>子系统桌面策略与可选本地 VLM 委派后端</h3>
-              <span class="sub">上游 MCP 大模型直驱 <span class="mono">computer</span> 工具时零配置即用；仅在启用 <span class="mono">computer(action=&quot;delegate&quot;)</span> 本地高频闭环加速时才需配置下方视觉网关</span>
+              <h3>子系统桌面策略、内置插件模型与可选外部 VLM 网关</h3>
+              <span class="sub">上游 MCP 直驱 <span class="mono">computer</span> 工具时零配置即用；使用本地自主委派或高精度语音转写时，可直接选用「内置 Magpie 插件模型（无需安装 Magpie）」或填写自定义 API 网关</span>
             </div>
           </div>
           <div class="card-b">
@@ -1822,39 +1861,45 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
                 </select>
               </div>
               <div>
-                <label class="field-label" for="skydiveBaseUrlInput">可选本地 VLM 网关地址 (SKYDIVE_BASE_URL)</label>
-                <input id="skydiveBaseUrlInput" class="input mono" type="text" placeholder="可选，默认探测 http://127.0.0.1:3425 (本机 Magpie / Basalt)" />
-              </div>
-              <div>
-                <label class="field-label" for="skydiveModelSelect">网关已发现的视觉+工具模型（可选）</label>
-                <select id="skydiveModelSelect" class="input mono" onchange="if(this.value)document.getElementById('skydiveModelInput').value=this.value">
-                  <option value="">自动选择网关首个视觉模型</option>
+                <label class="field-label" for="skydiveModelSelect">已发现的视觉+工具模型（含内置 Magpie 插件与可选网关）</label>
+                <select id="skydiveModelSelect" class="input mono" onchange="if(this.value!==undefined)document.getElementById('skydiveModelInput').value=this.value">
+                  <option value="">自动选择首个可用内置插件或网关视觉模型</option>
                 </select>
               </div>
               <div>
                 <label class="field-label" for="skydiveModelInput">可选委派子回路模型 ID (SKYDIVE_MODEL)</label>
-                <input id="skydiveModelInput" class="input mono" type="text" placeholder="留空则仅在上游显式委派且本机网关在线时启用" />
+                <input id="skydiveModelInput" class="input mono" type="text" placeholder="例如 workbuddy/glm-5.3-flash（内置插件模型无需填下方网关 URL）" />
               </div>
               <div>
-                <label class="field-label" for="skydiveApiKeyInput">可选网关密钥 (SKYDIVE_API_KEY) <span class="tag ok" id="skydiveKeySavedTag" style="display:none;margin-left:6px">已配置</span></label>
-                <input id="skydiveApiKeyInput" class="input mono" type="password" placeholder="本机免密网关留空即可" autocomplete="off" />
+                <label class="field-label" for="skydiveTranscribeModelSelect">已发现的语音转写模型（内置插件 ASR / 网关 / 离线回退）</label>
+                <select id="skydiveTranscribeModelSelect" class="input mono" onchange="if(this.value!==undefined)document.getElementById('skydiveTranscribeModelInput').value=this.value">
+                  <option value="">自动优先使用内置插件 ASR，无插件时回退本机离线识别</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="skydiveTranscribeModelInput">可选语音转写模型 ID (SKYDIVE_TRANSCRIBE_MODEL)</label>
+                <input id="skydiveTranscribeModelInput" class="input mono" type="text" placeholder="留空自动选用内置插件 (如 workbuddy/workbuddy-transcribe) 或本机离线识别" />
+              </div>
+              <div>
+                <label class="field-label" for="skydiveBaseUrlInput">可选外部 API / 本地网关地址 (SKYDIVE_BASE_URL · 使用内置插件时无需配置)</label>
+                <input id="skydiveBaseUrlInput" class="input mono" type="text" placeholder="可选：OpenAI/Gemini 兼容 /v1 地址，或外部 Basalt / Magpie (127.0.0.1:3425)" />
+              </div>
+              <div>
+                <label class="field-label" for="skydiveApiKeyInput">可选外部网关密钥 (SKYDIVE_API_KEY) <span class="tag ok" id="skydiveKeySavedTag" style="display:none;margin-left:6px">已配置</span></label>
+                <input id="skydiveApiKeyInput" class="input mono" type="password" placeholder="使用内置 Magpie 插件登录或本机免密网关时留空即可" autocomplete="off" />
               </div>
               <div>
                 <label class="field-label" for="skydiveModeSelect">子回路传输模式 (SKYDIVE_MODE)</label>
                 <select id="skydiveModeSelect" class="input">
-                  <option value="auto">自动 (auto · Live/Realtime 模型走全双工 WS，视觉模型走 Direct，sd-* 走 WebRTC)</option>
+                  <option value="auto">自动 (auto · 内置插件与视觉模型走 Direct，Live/Realtime 走 WS，sd-* 走 WebRTC)</option>
                   <option value="live">全双工实时多模态流 (live · Gemini Live BidiGenerateContent / OpenAI Realtime WS)</option>
-                  <option value="direct">静止帧回合驱动 (direct · OpenAI /v1/chat/completions)</option>
-                  <option value="webrtc">实时音视频流 (webrtc · Magpie /realtime/sd)</option>
+                  <option value="direct">静止帧回合驱动 (direct · 内置 Magpie 插件 / OpenAI /v1/chat/completions)</option>
+                  <option value="webrtc">实时音视频流 (webrtc · /realtime/sd)</option>
                 </select>
               </div>
               <div>
-                <label class="field-label" for="skydiveAccountInput">可选网关账号头 (X-Magpie-Account)</label>
-                <input id="skydiveAccountInput" class="input mono" type="text" placeholder="可选，多账号路由时指定" />
-              </div>
-              <div style="grid-column:1/-1">
-                <label class="field-label" for="skydiveTranscribeModelInput">可选语音转写模型 (SKYDIVE_TRANSCRIBE_MODEL)</label>
-                <input id="skydiveTranscribeModelInput" class="input mono" type="text" placeholder="留空自动发现网关转写模型或回退本机离线识别" />
+                <label class="field-label" for="skydiveAccountInput">可选多账号路由标识 (Provider Account Key)</label>
+                <input id="skydiveAccountInput" class="input mono" type="text" placeholder="可选，同一插件登录多账号时可指定如 workbuddy#slot" />
               </div>
               <div style="grid-column:1/-1">
                 <label class="field-label" for="skydiveInstructionsInput">子回路附加安全约束指令 (SKYDIVE_INSTRUCTIONS，可选)</label>
@@ -1890,18 +1935,70 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
           </div>
         </div>
       </section>
-      <!-- 4.45 Magpie-inspired Plugin System (pluginrt + external JS/ESM/Page plugins) -->
+      <!-- 4.45 Magpie-inspired Plugin System (pluginrt + standalone Magpie/OpenCode Provider/Middleware/Tools/Page plugins) -->
       <section class="section" id="sec-plugins">
         <div class="sec-head">
           <div>
-            <h2>插件系统 (Plugin Runtime &amp; Extensions)</h2>
-            <p>汲取 yetone/magpie 双层插件架构：上层为带依赖拓扑与 JSON Schema 表单的内置模块化运行时 (pluginrt)，下层为兼容 OpenCode / Magpie v1 的外部 JS/ESM 工具、调用拦截中间件与沙箱页面宿主。</p>
+            <h2>插件系统 (Magpie / OpenCode 全生态独立宿主)</h2>
+            <p>内置完整的 OpenCode v1 与 yetone/magpie 兼容插件宿主：<strong>即使本机未安装或未运行 Magpie 客户端，也可直接在 LocalMCP 中独立安装、登录并使用 Magpie 生态插件</strong>（涵盖 Provider 模型与语音转写插件、Gateway 请求/响应中间件、MCP 扩展工具及沙箱页面/内嵌面板）。</p>
           </div>
           <div class="btn-group">
+            <span class="tag ok">无 Magpie 独立运行</span>
             <span class="tag" id="pluginJsRuntimeTag">JS 宿主检测中...</span>
             <button type="button" class="btn sm" onclick="copyPluginMcpEndpoint(this)">复制插件工具 MCP 地址</button>
             <button type="button" class="btn sm" onclick="reloadPluginHost()">重载插件宿主</button>
-            <button type="button" class="btn sm" onclick="loadPluginsState()">刷新</button>
+            <button type="button" class="btn sm" onclick="loadPluginsState(true)">刷新</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-b" style="padding:12px 16px">
+            <div style="font-size:13px;line-height:1.65">
+              <strong>无 Magpie 独立兼容说明：</strong>
+              ① <strong>模型与语音转写插件 (<span class="mono">auth</span> / <span class="mono">provider</span>)</strong>：登录凭证独立保存在 LocalMCP 私有 <span class="mono">.mcp-artifacts/plugin-auth.json</span>（<span class="mono">0600</span> 权限），无需启动 <span class="mono">127.0.0.1:3425</span> 即可直接向 Skydive 提供多模态视觉模型与 <span class="mono">/v1/audio/transcriptions</span> 语音转写；
+              ② <strong>免 npm / 免 Magpie 官方 <span class="mono">dist</span> 直装</strong>：<span class="mono">@magpie-community/*</span> 插件自动支持 npm 与官方 <span class="mono">magpie-community/plugins@dist</span> 仓库（含国内 CDN 镜像与 SHA-512 校验纯 Go 解包）；
+              ③ <strong>全栈钩子兼容</strong>：同时支持 <span class="mono">magpie.middleware</span> / <span class="mono">magpie.hooks</span>（如 <span class="mono">&lt;think&gt;</span> 剥离）、MCP <span class="mono">tool</span> 扩展工具与 <span class="mono">magpie.page</span> / <span class="mono">magpie.panels</span> 沙箱界面。
+            </div>
+          </div>
+        </div>
+
+        <div id="pluginPanelsSlot_plugins" style="display:none;margin-bottom:14px"></div>
+
+        <div class="card">
+          <div class="card-h">
+            <div>
+              <h3>Magpie 模型服务商与账号授权 (Provider Plugins · 无需安装 Magpie 独立可用)</h3>
+              <span class="sub">已安装的 Provider 插件在此独立完成浏览器 OAuth / 设备码 / 桌面免登 / API Key 授权，并可一键设为 Skydive 视觉或语音转写模型</span>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn sm" onclick="refreshPluginProviders()">刷新服务商与模型列表</button>
+            </div>
+          </div>
+          <div class="card-b">
+            <div id="providerAuthFlowBox" style="display:none;margin-bottom:14px;padding:12px 14px;border:1px solid var(--accent,var(--border));border-radius:var(--radius-sm);background:var(--bg)"></div>
+            <div id="pluginProvidersList">尚未安装 Provider 模型插件；可在下方「Magpie 社区精选插件市场」一键安装（例如免登录的 OpenCode Zen Free 或含视觉+语音转写的 WorkBuddy）。</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <div>
+              <h3>Magpie 社区精选插件市场 (@magpie-community/* 一键独立安装)</h3>
+              <span class="sub">内置 npm 与官方 dist 分支双源直装 + SHA-512 完整性校验，无需本机存在 Magpie</span>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn sm" onclick="importLocalMagpieEcosystem()" title="可选：若本机曾安装过 Magpie 或 OpenCode，可将其已下载的插件与登录凭证复制一份独立副本到 LocalMCP，此后卸载 Magpie 也不受影响">从本机已有 Magpie / OpenCode 目录导入独立副本（可选）</button>
+            </div>
+          </div>
+          <div class="card-b">
+            <div class="input-row" style="margin-bottom:14px">
+              <input id="pluginInstallSpecInput" class="input mono" type="text" placeholder="输入 @magpie-community/包名、任意 npm 包名、github:owner/repo 或本地插件目录路径 (如 E:\my-plugin)..." autocomplete="off" />
+              <button type="button" class="btn primary" onclick="installExternalPlugin()">安装 / 挂载插件</button>
+            </div>
+            <div class="field-label" style="margin-bottom:8px">精选 Magpie 模型服务商与网关中间件插件（点击即可独立安装到 LocalMCP）</div>
+            <div class="grid-2" id="pluginMarketGrid" style="gap:10px;margin-bottom:16px"></div>
+            <div class="field-label" style="margin-bottom:8px">离线一键创建本地开发示例插件（写入 .mcp-artifacts/plugins/local/ 并立即激活）</div>
+            <div class="grid-2" id="pluginTemplatesGrid" style="gap:10px"></div>
           </div>
         </div>
 
@@ -1920,22 +2017,7 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
 
         <div class="card">
           <div class="card-h">
-            <h3>安装扩展插件与一键示例模板 (Discover &amp; Starter Templates)</h3>
-            <span class="sub">支持本地目录 / .mjs 脚本、github:owner/repo 或 npm 包名</span>
-          </div>
-          <div class="card-b">
-            <div class="input-row" style="margin-bottom:14px">
-              <input id="pluginInstallSpecInput" class="input mono" type="text" placeholder="输入本地目录路径 (如 E:\my-plugin)、github:owner/repo 或 npm 包名 (@scope/pkg)..." autocomplete="off" />
-              <button type="button" class="btn primary" onclick="installExternalPlugin()">安装 / 挂载插件</button>
-            </div>
-            <div class="field-label" style="margin-bottom:8px">离线一键创建示例插件（写入 .mcp-artifacts/plugins/local/ 并立即激活）</div>
-            <div class="grid-2" id="pluginTemplatesGrid" style="gap:10px"></div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-h">
-            <h3>已安装外部插件 (Installed Plugins)</h3>
+            <h3>已安装外部插件管理 (Installed Plugins)</h3>
             <span class="sub">卸载插件后会自动记忆 Options 与顺序（Magpie Left 机制），重新安装自动恢复</span>
           </div>
           <div class="card-b">
@@ -6322,21 +6404,79 @@ async function loadSkydiveState(loadModels) {
 
 function renderSkydiveModels(mr) {
   var sel = document.getElementById('skydiveModelSelect');
+  var tSel = document.getElementById('skydiveTranscribeModelSelect');
   var tag = document.getElementById('skydiveMagpieTag');
   if (!sel || !mr) return;
+  var vList = mr.models || [];
+  var aList = mr.transcribeModels || [];
+  var pp = mr.pluginProviders || {};
   if (tag) {
-    tag.textContent = mr.reachable ? ('可选本地 VLM 在线 · ' + ((mr.models || []).length) + ' 个模型') : '可选本地 VLM 未启用 (直驱不受影响)';
-    tag.className = 'tag ' + (mr.reachable ? 'ok' : '');
+    if (mr.pluginReady) {
+      tag.textContent = '内置 Magpie 插件就绪 · ' + vList.length + ' 视觉 / ' + aList.length + ' 转写模型 (无需 Magpie)';
+      tag.className = 'tag ok';
+    } else if (mr.gatewayReachable) {
+      tag.textContent = '外部网关在线 · ' + vList.length + ' 个视觉模型';
+      tag.className = 'tag ok';
+    } else {
+      tag.textContent = '纯 MCP 零配置直驱就绪 (无 Magpie 独立运行)';
+      tag.className = 'tag ok';
+    }
   }
+  updateSkydiveStandaloneCards(pp, !!mr.gatewayReachable, mr.baseUrl || '');
+
   var cur = document.getElementById('skydiveModelInput')?.value || '';
-  var html = '<option value="">自动选择网关首个视觉模型</option>';
-  var list = mr.models || [];
-  for (var i = 0; i < list.length; i++) {
-    var m = list[i];
+  var html = '<option value="">自动选择首个可用内置插件或网关视觉模型</option>';
+  for (var i = 0; i < vList.length; i++) {
+    var m = vList[i];
     var selAttr = (m.id === cur) ? ' selected' : '';
-    html += '<option value="' + esc(m.id) + '"' + selAttr + '>' + esc(m.label || m.id) + ' [' + esc(m.mode || 'direct') + ']</option>';
+    var freeNote = m.free ? ' · Free' : '';
+    html += '<option value="' + esc(m.id) + '"' + selAttr + '>' + esc(m.label || m.id) + ' [' + esc(m.mode || 'direct') + freeNote + ']</option>';
   }
   sel.innerHTML = html;
+
+  if (tSel) {
+    var curT = document.getElementById('skydiveTranscribeModelInput')?.value || '';
+    var thtml = '<option value="">自动优先内置插件 ASR，无插件时回退本机离线识别</option>';
+    for (var j = 0; j < aList.length; j++) {
+      var tm = aList[j];
+      var tAttr = (tm.id === curT) ? ' selected' : '';
+      thtml += '<option value="' + esc(tm.id) + '"' + tAttr + '>' + esc(tm.label || tm.id) + ' (' + esc(tm.id) + ')</option>';
+    }
+    tSel.innerHTML = thtml;
+  }
+}
+
+function updateSkydiveStandaloneCards(pp, gwReachable, baseUrl) {
+  pp = pp || {};
+  var pTag = document.getElementById('skydiveModePluginTag');
+  var pDesc = document.getElementById('skydiveModePluginDesc');
+  if (pTag) {
+    if ((pp.signedInProviders || 0) > 0 && ((pp.visionModels || 0) > 0 || (pp.transcribeModels || 0) > 0)) {
+      pTag.textContent = '已就绪 (' + (pp.signedInProviders || 0) + ' 个服务商)';
+      pTag.className = 'tag ok';
+    } else if ((pp.installedProviders || 0) > 0) {
+      pTag.textContent = '已安装 ' + pp.installedProviders + ' 个 · 待登录';
+      pTag.className = 'tag warn';
+    } else {
+      pTag.textContent = '可一键安装';
+      pTag.className = 'tag';
+    }
+  }
+  if (pDesc && (pp.signedInProviders || 0) > 0) {
+    var names = (pp.providerNames || []).join('、') || '内置插件';
+    pDesc.innerHTML = '<strong>当前已独立激活：' + esc(names) + '</strong>（共 <strong>' + (pp.visionModels || 0) + '</strong> 个视觉工具模型、<strong>' + (pp.transcribeModels || 0) + '</strong> 个语音转写模型' + (pp.defaultAsrModel ? ('，默认 ASR：<span class="mono">' + esc(pp.defaultAsrModel) + '</span>') : '') + '）。<strong>即使本机未安装 Magpie 亦可直接运行！</strong>';
+  }
+  var gTag = document.getElementById('skydiveModeGatewayTag');
+  if (gTag) {
+    if (gwReachable) {
+      var isDef = !baseUrl || baseUrl.indexOf('127.0.0.1:3425') >= 0;
+      gTag.textContent = isDef ? '检测到本机 3425 网关' : '自定义网关在线';
+      gTag.className = 'tag ok';
+    } else {
+      gTag.textContent = '未启用 (无需开启)';
+      gTag.className = 'tag';
+    }
+  }
 }
 
 function renderSkydiveSnapshot(snap, fillInputs, topo) {
@@ -6385,9 +6525,19 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
   }
 
   var mgTag = document.getElementById('skydiveMagpieTag');
-  if (mgTag && (mgTag.textContent === '可选本地 VLM 未配置' || mgTag.textContent === '网关检测中...')) {
-    mgTag.textContent = snap.magpieDetected ? '可选本地 VLM 在线' : '可选本地 VLM 未启用 (直驱不受影响)';
-    mgTag.className = 'tag ' + (snap.magpieDetected ? 'ok' : '');
+  var pp = snap.pluginProviders || {};
+  updateSkydiveStandaloneCards(pp, !!snap.magpieDetected, (snap.settings && snap.settings.baseUrl) || '');
+  if (mgTag) {
+    if ((pp.signedInProviders || 0) > 0 && ((pp.visionModels || 0) > 0 || (pp.transcribeModels || 0) > 0)) {
+      mgTag.textContent = '内置 Magpie 插件就绪 (' + (pp.visionModels || 0) + ' 视觉 / ' + (pp.transcribeModels || 0) + ' 转写 · 无需 Magpie)';
+      mgTag.className = 'tag ok';
+    } else if (snap.magpieDetected) {
+      mgTag.textContent = '外部网关在线';
+      mgTag.className = 'tag ok';
+    } else {
+      mgTag.textContent = '纯 MCP 零配置直驱就绪 (无 Magpie 独立运行)';
+      mgTag.className = 'tag ok';
+    }
   }
 
   var hwDisp = document.getElementById('skydiveHwDisplays');
@@ -7039,19 +7189,24 @@ var pluginsUiState = {
   preset: 'all',
   builtins: [],
   plugins: [],
+  providers: [],
+  market: [],
   templates: [],
   activePageToken: '',
   activePageUrl: '',
-  activePageTitle: ''
+  activePageTitle: '',
+  authFlow: null
 };
 
-async function loadPluginsState() {
+async function loadPluginsState(forceRefresh) {
   try {
-    var r = await api('/api/ui/plugins/state');
+    var r = await api('/api/ui/plugins/state' + (forceRefresh ? '?refresh=1' : ''));
     if (!r || !r.ok) return;
     pluginsUiState.preset = r.preset || 'all';
     pluginsUiState.builtins = r.builtins || [];
     pluginsUiState.plugins = r.plugins || [];
+    pluginsUiState.providers = r.providers || [];
+    pluginsUiState.market = r.market || [];
     pluginsUiState.templates = r.templates || [];
     renderPluginsAll(r);
   } catch (e) {
@@ -7097,10 +7252,13 @@ function renderPluginsAll(r) {
     });
   });
 
+  renderPluginProvidersList();
+  renderPluginMarketGrid();
   renderBuiltinPluginsList();
   renderPluginTemplatesGrid();
   renderInstalledPluginsList();
   renderSidebarPluginPages();
+  renderEmbeddedPluginPanels();
 
   var logBox = document.getElementById('pluginHostLogsBox');
   if (logBox) {
@@ -7203,7 +7361,11 @@ function renderInstalledPluginsList() {
     if (p.version) html += '<span class="tag mono">v' + esc(p.version) + '</span>';
     html += '<span class="tag">' + esc(p.kind) + '</span>';
     html += '<span class="tag mono">' + esc(p.sourceKind) + '</span>';
-    if (p.hasMiddleware) html += '<span class="tag ok">Middleware</span>';
+    if (p.hasMiddleware) html += '<span class="tag ok">Tool Middleware</span>';
+    if (p.hasGatewayMiddleware) html += '<span class="tag ok">Gateway Middleware</span>';
+    if (Array.isArray(p.provides) && p.provides.length > 0) {
+      html += '<span class="tag ok">Providers: ' + esc(p.provides.join(', ')) + '</span>';
+    }
     if (p.readsSkills) html += '<span class="tag">skills:read</span>';
     if (p.page) {
       html += '<button type="button" class="btn sm primary" style="padding:2px 8px;font-size:11px" onclick="openSandboxedPluginPage(\'' + esc(p.page.token) + '\')">打开扩展页面</button>';
@@ -7319,22 +7481,38 @@ function sendThemeToPluginFrame(frame) {
 }
 
 window.addEventListener('message', async function(ev) {
-  var frame = document.getElementById('pluginPageFrame');
-  if (!frame || ev.source !== frame.contentWindow) return;
+  var targetFrame = null;
+  var tok = '';
+  var pageFrame = document.getElementById('pluginPageFrame');
+  if (pageFrame && ev.source === pageFrame.contentWindow) {
+    targetFrame = pageFrame;
+    tok = pluginsUiState.activePageToken;
+  } else {
+    var panelFrames = document.querySelectorAll('.plugin-panel-frame');
+    for (var fi = 0; fi < panelFrames.length; fi++) {
+      if (panelFrames[fi].contentWindow === ev.source) {
+        targetFrame = panelFrames[fi];
+        tok = panelFrames[fi].getAttribute('data-token') || '';
+        break;
+      }
+    }
+  }
+  if (!targetFrame || !tok) return;
   var d = ev.data;
   if (!d || typeof d !== 'object' || (!d.localmcpPlugin && !d.magpie)) return;
-  var tok = pluginsUiState.activePageToken;
   var reply = function(result, errMsg) {
-    if (!d.id || !frame.contentWindow) return;
-    if (errMsg) frame.contentWindow.postMessage({ id: d.id, error: { message: String(errMsg) } }, '*');
-    else frame.contentWindow.postMessage({ id: d.id, result: result }, '*');
+    if (!d.id || !targetFrame.contentWindow) return;
+    if (errMsg) targetFrame.contentWindow.postMessage({ id: d.id, error: { message: String(errMsg) } }, '*');
+    else targetFrame.contentWindow.postMessage({ id: d.id, result: result }, '*');
   };
   try {
     switch (d.method) {
       case 'hello':
-        sendThemeToPluginFrame(frame);
-        if (d.params && d.params.height > 200) {
-          frame.style.minHeight = Math.min(2400, Math.max(480, Number(d.params.height) + 24)) + 'px';
+        sendThemeToPluginFrame(targetFrame);
+        if (d.params && d.params.height > 120) {
+          var isPanel = targetFrame.classList.contains('plugin-panel-frame');
+          var minH = isPanel ? 160 : 480;
+          targetFrame.style.minHeight = Math.min(2400, Math.max(minH, Number(d.params.height) + 24)) + 'px';
         }
         break;
       case 'options.get': {
@@ -7507,7 +7685,529 @@ function copyPluginMcpEndpoint(btn) {
   copyText(origin + '/mcp/plugins/tools', '已复制插件工具专用 MCP 端点地址', btn);
 }
 
-setTimeout(function() { loadPluginsState(); }, 350);
+function renderEmbeddedPluginPanels() {
+  var bySlot = { overview: [], plugins: [], settings: [] };
+  var list = pluginsUiState.plugins || [];
+  var langKey = (typeof I18N !== 'undefined' && I18N && I18N.lang) || 'zh';
+  for (var i = 0; i < list.length; i++) {
+    var p = list[i];
+    if (!p.enabled || !Array.isArray(p.panels)) continue;
+    for (var j = 0; j < p.panels.length; j++) {
+      var pn = p.panels[j];
+      if (bySlot[pn.slot]) bySlot[pn.slot].push(pn);
+    }
+  }
+  ['overview', 'plugins', 'settings'].forEach(function(slot) {
+    var wrap = document.getElementById('pluginPanelsSlot_' + slot);
+    if (!wrap) return;
+    var items = bySlot[slot];
+    if (!items.length) {
+      wrap.style.display = 'none';
+      wrap.innerHTML = '';
+      return;
+    }
+    wrap.style.display = '';
+    var sig = items.map(function(x) { return x.token; }).join(',');
+    if (wrap.getAttribute('data-sig') === sig) return;
+    wrap.setAttribute('data-sig', sig);
+    var html = '';
+    for (var k = 0; k < items.length; k++) {
+      var item = items[k];
+      var title = (item.titles && (item.titles[langKey] || item.titles.zh || item.titles.en)) || item.title || 'Plugin Panel';
+      html += '<div class="card" style="margin-bottom:12px;overflow:hidden">';
+      html += '<div class="card-h"><h3>' + esc(title) + '</h3><span class="tag mono">magpie.panels · ' + esc(slot) + '</span></div>';
+      html += '<iframe class="plugin-panel-frame" data-token="' + esc(item.token) + '" src="' + esc(item.url) + '" sandbox="allow-scripts" style="width:100%;min-height:220px;border:0;display:block;background:transparent"></iframe>';
+      html += '</div>';
+    }
+    wrap.innerHTML = html;
+  });
+}
+
+function renderPluginMarketGrid() {
+  var grid = document.getElementById('pluginMarketGrid');
+  if (!grid) return;
+  var market = pluginsUiState.market || [];
+  var installedSpecs = {};
+  var list = pluginsUiState.plugins || [];
+  for (var i = 0; i < list.length; i++) {
+    installedSpecs[list[i].spec] = true;
+    var bare = String(list[i].spec || '').replace(/@[^/]+$/, '');
+    if (bare) installedSpecs[bare] = true;
+    if (list[i].name) installedSpecs[list[i].name] = true;
+  }
+  var html = '';
+  for (var j = 0; j < market.length; j++) {
+    var m = market[j];
+    var isInst = !!installedSpecs[m.package];
+    var sum = (m.summary && (m.summary.zh || m.summary.en)) || '';
+    html += '<div style="padding:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);display:flex;flex-direction:column;justify-content:space-between;gap:10px">';
+    html += '<div>';
+    html += '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">';
+    html += '<strong style="font-size:13px">' + esc(m.name) + '</strong>';
+    html += '<span class="tag">' + (m.kind === 'provider' ? '模型服务商 Provider' : '网关中间件 Middleware') + '</span>';
+    if (m.badge) html += '<span class="tag ok">' + esc(m.badge) + '</span>';
+    html += '</div>';
+    html += '<div class="mono sub" style="font-size:11.5px;margin-top:4px;word-break:break-all">' + esc(m.package) + '</div>';
+    html += '<div class="row-desc" style="margin-top:6px">' + esc(sum) + '</div>';
+    html += '</div>';
+    html += '<div style="display:flex;align-items:center;gap:8px">';
+    if (isInst) {
+      html += '<span class="tag ok">已安装到 LocalMCP</span>';
+      html += '<button type="button" class="btn sm" onclick="installMarketPlugin(\'' + escJsStr(m.package) + '\')">重新安装 / 更新</button>';
+    } else {
+      html += '<button type="button" class="btn sm primary" onclick="installMarketPlugin(\'' + escJsStr(m.package) + '\')">一键独立安装</button>';
+    }
+    html += '</div></div>';
+  }
+  grid.innerHTML = html;
+}
+
+async function installMarketPlugin(pkgSpec) {
+  try {
+    toast('正在从 npm / magpie-community 官方仓库安装 ' + pkgSpec + ' ...');
+    var r = await api('/api/ui/plugins/install', { method: 'POST', body: JSON.stringify({ spec: pkgSpec }) });
+    await loadPluginsState(true);
+    if (skydiveLoadedOnce) loadSkydiveState(true);
+    toast('已独立安装并激活: ' + ((r && r.plugin && r.plugin.name) || pkgSpec));
+  } catch (e) {
+    toast(e.message || '安装失败', true);
+  }
+}
+
+async function importLocalMagpieEcosystem() {
+  try {
+    toast('正在扫描本机 Magpie / OpenCode 插件与登录凭证并复制独立副本...');
+    var r = await api('/api/ui/plugins/import-local', { method: 'POST', body: '{}' });
+    await loadPluginsState(true);
+    if (skydiveLoadedOnce) loadSkydiveState(true);
+    var imp = (r && r.imported) || {};
+    var pCnt = (imp.importedPlugins || []).length;
+    var aCnt = (imp.importedAccounts || []).length;
+    if (pCnt === 0 && aCnt === 0) {
+      toast('未检测到新的本机 Magpie/OpenCode 插件或未导入的新账号（可直接在下方市场一键独立安装）');
+    } else {
+      toast('已导入独立副本：' + pCnt + ' 个插件、' + aCnt + ' 个登录账号（卸载 Magpie 亦不受影响）');
+    }
+  } catch (e) {
+    toast(e.message || '导入失败', true);
+  }
+}
+
+async function refreshPluginProviders() {
+  try {
+    var r = await api('/api/ui/plugins/providers?refresh=1');
+    if (r && r.ok) {
+      pluginsUiState.providers = r.providers || [];
+      renderPluginProvidersList();
+      if (skydiveLoadedOnce) loadSkydiveState(true);
+      toast('已刷新 Magpie 插件服务商与模型目录');
+    }
+  } catch (e) {
+    toast(e.message || '刷新服务商失败', true);
+  }
+}
+
+function renderPluginProvidersList() {
+  var wrap = document.getElementById('pluginProvidersList');
+  if (!wrap) return;
+  var list = pluginsUiState.providers || [];
+  if (!list.length) {
+    wrap.innerHTML = '<div class="empty">当前未安装任何 Magpie Provider 模型插件。可在下方「Magpie 社区精选插件市场」一键安装（如免登录的 <span class="mono">OpenCode Zen Free</span> 或带视觉+高精度语音转写的 <span class="mono">WorkBuddy</span>），无需安装 Magpie 本体即可独立使用。</div>';
+    return;
+  }
+  var html = '';
+  for (var i = 0; i < list.length; i++) {
+    var p = list[i];
+    var models = p.models || [];
+    var visionCnt = 0;
+    var asrCnt = 0;
+    for (var mIdx = 0; mIdx < models.length; mIdx++) {
+      if (models[mIdx].kind === 'transcription') asrCnt++;
+      else if (models[mIdx].image && models[mIdx].toolCall) visionCnt++;
+    }
+    html += '<div style="padding:14px 0;border-bottom:1px solid var(--border)">';
+    html += '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap">';
+    html += '<div style="flex:1;min-width:260px">';
+    html += '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">';
+    if (p.icon) {
+      html += '<img src="' + esc(p.icon) + '" alt="" style="width:20px;height:20px;border-radius:4px;object-fit:contain" />';
+    }
+    html += '<span class="row-title" style="font-size:14px">' + esc(p.name || p.id) + '</span>';
+    html += '<span class="tag mono">' + esc(p.id) + '</span>';
+    if (p.signedIn) {
+      var stText = p.authType === 'public' ? '公开免费凭证就绪' : ('已登录' + (p.accountId ? (' · ' + p.accountId) : ''));
+      html += '<span class="tag ok">' + esc(stText) + '</span>';
+    } else {
+      html += '<span class="tag warn">待登录授权</span>';
+    }
+    if (visionCnt > 0) html += '<span class="tag ok">视觉+工具 ' + visionCnt + '</span>';
+    if (asrCnt > 0) html += '<span class="tag ok">语音转写 ASR ' + asrCnt + '</span>';
+    html += '<span class="tag">共 ' + models.length + ' 个模型</span>';
+    html += '</div>';
+
+    if (p.listError) {
+      html += '<div class="row-desc" style="color:var(--warn,var(--err));margin-top:4px">模型列表提示: ' + esc(p.listError) + '</div>';
+    }
+
+    // Accounts list
+    var accs = p.accounts || [];
+    if (accs.length > 0) {
+      html += '<div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">';
+      html += '<span class="sub" style="font-size:12px">已保存账号:</span>';
+      for (var aIdx = 0; aIdx < accs.length; aIdx++) {
+        var ac = accs[aIdx];
+        var acLabel = ac.accountId || ac.key;
+        if (ac.hint) acLabel += ' (…' + ac.hint + ')';
+        html += '<span class="tag mono" style="display:inline-flex;align-items:center;gap:6px">' + esc(acLabel) + ' [' + esc(ac.type || 'auth') + '] ';
+        html += '<a href="javascript:void(0)" style="color:var(--err);text-decoration:none;font-weight:700" title="退出该账号" onclick="signOutPluginProvider(\'' + escJsStr(p.id) + '\',\'' + escJsStr(ac.key) + '\')">×</a></span>';
+      }
+      html += '</div>';
+    }
+
+    // Auth options switches (auth.options)
+    var sws = p.options || [];
+    if (sws.length > 0) {
+      html += '<div style="margin-top:8px;display:flex;flex-direction:column;gap:4px">';
+      for (var sIdx = 0; sIdx < sws.length; sIdx++) {
+        var sw = sws[sIdx];
+        var swLabel = (sw.labels && (sw.labels.zh || sw.labels.en)) || sw.label || sw.key;
+        var swDesc = (sw.descriptions && (sw.descriptions.zh || sw.descriptions.en)) || sw.description || '';
+        html += '<label style="display:flex;align-items:flex-start;gap:8px;font-size:12.5px;cursor:pointer">';
+        html += '<input type="checkbox" ' + (sw.value ? 'checked ' : '') + 'onchange="togglePluginProviderOption(\'' + escJsStr(p.id) + '\',\'' + escJsStr(sw.key) + '\',this.checked,\'' + escJsStr(sw.confirm || '') + '\',this)" style="margin-top:2px" />';
+        html += '<span><strong>' + esc(swLabel) + '</strong>' + (swDesc ? (' <span class="sub">— ' + esc(swDesc) + '</span>') : '') + '</span>';
+        html += '</label>';
+      }
+      html += '</div>';
+    }
+
+    // Expandable model list with 1-click "Use in Skydive" buttons
+    if (models.length > 0) {
+      html += '<details style="margin-top:8px"><summary class="sub" style="cursor:pointer;font-size:12px">查看该插件提供的 ' + models.length + ' 个模型（支持一键设为 Skydive 视觉或语音转写模型）</summary>';
+      html += '<div style="margin-top:8px;max-height:220px;overflow:auto;border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px;background:var(--bg)">';
+      for (var mk = 0; mk < models.length; mk++) {
+        var mm = models[mk];
+        html += '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 4px;border-bottom:1px dashed var(--border);flex-wrap:wrap">';
+        html += '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">';
+        html += '<span class="mono" style="font-size:12px;font-weight:600">' + esc(mm.fullId) + '</span>';
+        if (mm.name && mm.name !== mm.id) html += '<span class="sub" style="font-size:12px">(' + esc(mm.name) + ')</span>';
+        if (mm.kind === 'transcription') html += '<span class="tag ok">语音转写 ASR</span>';
+        else if (mm.kind === 'tts') html += '<span class="tag">TTS</span>';
+        else if (mm.image && mm.toolCall) html += '<span class="tag ok">视觉+工具</span>';
+        if (mm.free) html += '<span class="tag ok">免费 Free</span>';
+        html += '</div>';
+        html += '<div class="btn-group">';
+        if (mm.kind === 'transcription') {
+          html += '<button type="button" class="btn sm primary" style="padding:2px 8px;font-size:11px" onclick="applyPluginModelToSkydive(\'transcribe\',\'' + escJsStr(mm.fullId) + '\')">设为 Skydive 转写模型</button>';
+        } else if (mm.kind === 'chat') {
+          html += '<button type="button" class="btn sm' + (mm.image ? ' primary' : '') + '" style="padding:2px 8px;font-size:11px" onclick="applyPluginModelToSkydive(\'vision\',\'' + escJsStr(mm.fullId) + '\')">设为 Skydive 模型</button>';
+        }
+        html += '</div></div>';
+      }
+      html += '</div></details>';
+    }
+
+    html += '<div id="provExtraBox_' + esc(p.id) + '" class="sub mono" style="display:none;margin-top:8px;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);font-size:12px;white-space:pre-wrap"></div>';
+    html += '</div>';
+
+    // Action buttons (Sign in methods, Usage, Check-in, Sign out)
+    html += '<div class="btn-group" style="flex-wrap:wrap;justify-content:flex-end">';
+    var methods = p.methods || [];
+    for (var mi = 0; mi < methods.length; mi++) {
+      var mth = methods[mi];
+      html += '<button type="button" class="btn sm primary" onclick="startProviderSignIn(\'' + escJsStr(p.id) + '\',' + mth.index + ',\'' + escJsStr(mth.type) + '\',\'' + escJsStr(mth.label) + '\',\'' + escJsStr(mth.placeholder || '') + '\')">' + esc(mth.label || '登录授权') + '</button>';
+    }
+    if (p.hasStoredAccount && p.usage) {
+      html += '<button type="button" class="btn sm" onclick="checkPluginProviderUsage(\'' + escJsStr(p.id) + '\')">查用量</button>';
+    }
+    if (p.hasStoredAccount && p.checkin) {
+      html += '<button type="button" class="btn sm" onclick="runPluginProviderCheckin(\'' + escJsStr(p.id) + '\')">每日签到</button>';
+    }
+    if (p.hasStoredAccount) {
+      html += '<button type="button" class="btn sm danger" onclick="signOutPluginProvider(\'' + escJsStr(p.id) + '\',\'\')">退出全部</button>';
+    }
+    html += '</div></div></div>';
+  }
+  wrap.innerHTML = html;
+}
+
+async function applyPluginModelToSkydive(targetKind, fullModelId) {
+  try {
+    var payload = targetKind === 'transcribe' ? { transcribeModel: fullModelId } : { model: fullModelId };
+    await api('/api/ui/skydive/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (targetKind === 'transcribe') {
+      var ti = document.getElementById('skydiveTranscribeModelInput');
+      if (ti) ti.value = fullModelId;
+    } else {
+      var vi = document.getElementById('skydiveModelInput');
+      if (vi) vi.value = fullModelId;
+    }
+    await loadSkydiveState(true);
+    toast('已将 ' + fullModelId + ' 设为 Skydive ' + (targetKind === 'transcribe' ? '内置语音转写模型' : '内置视觉模型') + '（无需安装 Magpie）');
+  } catch (e) {
+    toast(e.message || '设置失败', true);
+  }
+}
+
+async function togglePluginProviderOption(provider, key, checked, confirmText, checkboxEl) {
+  if (checked && confirmText) {
+    if (!window.confirm(confirmText)) {
+      if (checkboxEl) checkboxEl.checked = false;
+      return;
+    }
+  }
+  try {
+    var r = await api('/api/ui/plugins/provider/option', {
+      method: 'POST',
+      body: JSON.stringify({ provider: provider, key: key, value: !!checked })
+    });
+    if (r && r.providers) {
+      pluginsUiState.providers = r.providers;
+      renderPluginProvidersList();
+    }
+    if (skydiveLoadedOnce) loadSkydiveState(true);
+    toast('已更新服务商选项');
+  } catch (e) {
+    if (checkboxEl) checkboxEl.checked = !checked;
+    toast(e.message || '更新选项失败', true);
+  }
+}
+
+async function signOutPluginProvider(provider, account) {
+  try {
+    var r = await api('/api/ui/plugins/provider/signout', {
+      method: 'POST',
+      body: JSON.stringify({ provider: provider, account: account || '' })
+    });
+    if (r && r.providers) {
+      pluginsUiState.providers = r.providers;
+      renderPluginProvidersList();
+    }
+    if (skydiveLoadedOnce) loadSkydiveState(true);
+    toast('已退出账号');
+  } catch (e) {
+    toast(e.message || '退出失败', true);
+  }
+}
+
+async function checkPluginProviderUsage(provider) {
+  var box = document.getElementById('provExtraBox_' + provider);
+  if (box) {
+    box.style.display = '';
+    box.textContent = '正在查询账号套餐与额度...';
+  }
+  try {
+    var r = await api('/api/ui/plugins/provider/usage', {
+      method: 'POST',
+      body: JSON.stringify({ provider: provider })
+    });
+    var u = (r && r.usage) || {};
+    var parts = [];
+    if (u.user) parts.push('账号: ' + u.user);
+    if (u.plan) parts.push('套餐: ' + u.plan);
+    if (u.balance) parts.push('余额: ' + u.balance);
+    if (u.until) parts.push('有效期: ' + u.until);
+    if (u.error) parts.push('提示: ' + u.error);
+    var wins = u.windows || [];
+    for (var i = 0; i < wins.length; i++) {
+      var w = wins[i];
+      var wLine = (w.name || '额度窗口') + ': ' + (w.display || (Math.round(w.used || 0) + '% 已用'));
+      if (w.resetsAt) wLine += ' (重置: ' + w.resetsAt + ')';
+      parts.push(wLine);
+    }
+    if (box) box.textContent = parts.length ? parts.join('  |  ') : '查询成功（无额外窗口明细）';
+  } catch (e) {
+    if (box) box.textContent = '查询失败: ' + (e.message || 'unknown error');
+  }
+}
+
+async function runPluginProviderCheckin(provider) {
+  var box = document.getElementById('provExtraBox_' + provider);
+  if (box) {
+    box.style.display = '';
+    box.textContent = '正在执行每日签到...';
+  }
+  try {
+    var r = await api('/api/ui/plugins/provider/checkin', {
+      method: 'POST',
+      body: JSON.stringify({ provider: provider })
+    });
+    var ci = (r && r.checkin) || {};
+    var txt = '签到结果: ' + (ci.outcome || '-') + (ci.credit ? (' · 获得 +' + ci.credit) : '') + (ci.streak ? (' · 连续 ' + ci.streak + ' 天') : '') + (ci.message ? (' · ' + ci.message) : '');
+    if (box) box.textContent = txt;
+    toast(txt);
+  } catch (e) {
+    if (box) box.textContent = '签到失败: ' + (e.message || 'unknown error');
+    toast(e.message || '签到失败', true);
+  }
+}
+
+function closeProviderAuthFlow() {
+  pluginsUiState.authFlow = null;
+  var box = document.getElementById('providerAuthFlowBox');
+  if (box) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+  }
+}
+
+async function startProviderSignIn(provider, methodIdx, methodType, label, placeholder) {
+  pluginsUiState.authFlow = {
+    provider: provider,
+    method: methodIdx,
+    type: methodType,
+    label: label,
+    placeholder: placeholder || '请输入 API Key...',
+    inputs: {}
+  };
+  await stepProviderSignIn();
+}
+
+async function stepProviderSignIn() {
+  var flow = pluginsUiState.authFlow;
+  var box = document.getElementById('providerAuthFlowBox');
+  if (!flow || !box) return;
+  box.style.display = '';
+  box.innerHTML = '<div class="sub">正在准备 <strong>' + esc(flow.provider) + '</strong> (' + esc(flow.label) + ') 授权流程...</div>';
+
+  try {
+    var pr = await api('/api/ui/plugins/provider/prompt', {
+      method: 'POST',
+      body: JSON.stringify({ provider: flow.provider, method: flow.method, inputs: flow.inputs })
+    });
+    if (pr && pr.prompt) {
+      var q = pr.prompt;
+      var html = '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">';
+      html += '<strong>' + esc(flow.provider) + ' · ' + esc(flow.label) + '</strong>';
+      html += '<button type="button" class="btn sm" onclick="closeProviderAuthFlow()">取消</button></div>';
+      html += '<div style="font-size:13px;margin-bottom:8px">' + esc(q.message || q.key) + '</div>';
+      if (q.type === 'select' && Array.isArray(q.options)) {
+        html += '<div style="display:flex;flex-wrap:wrap;gap:8px">';
+        for (var i = 0; i < q.options.length; i++) {
+          var opt = q.options[i];
+          html += '<button type="button" class="btn sm primary" onclick="submitProviderPromptAnswer(\'' + escJsStr(q.key) + '\',\'' + escJsStr(opt.value) + '\')">' + esc(opt.label || opt.value) + (opt.hint ? (' (' + esc(opt.hint) + ')') : '') + '</button>';
+        }
+        html += '</div>';
+      } else {
+        html += '<div class="input-row">';
+        html += '<input id="provPromptInput" class="input mono" type="text" placeholder="' + esc(q.placeholder || '') + '" />';
+        html += '<button type="button" class="btn primary" onclick="submitProviderPromptAnswer(\'' + escJsStr(q.key) + '\',document.getElementById(\'provPromptInput\').value)">下一步</button>';
+        html += '</div>';
+      }
+      box.innerHTML = html;
+      return;
+    }
+
+    if (flow.type === 'api') {
+      var khtml = '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">';
+      khtml += '<strong>' + esc(flow.provider) + ' · ' + esc(flow.label) + '</strong>';
+      khtml += '<button type="button" class="btn sm" onclick="closeProviderAuthFlow()">取消</button></div>';
+      khtml += '<div class="input-row">';
+      khtml += '<input id="provApiKeyInput" class="input mono" type="password" placeholder="' + esc(flow.placeholder) + '" autocomplete="off" />';
+      khtml += '<button type="button" class="btn primary" onclick="submitProviderApiKey()">验证并保存密钥</button>';
+      khtml += '</div>';
+      box.innerHTML = khtml;
+      return;
+    }
+
+    // OAuth / Browser / Device Code / Desktop Reuse
+    var ar = await api('/api/ui/plugins/provider/authorize', {
+      method: 'POST',
+      body: JSON.stringify({ provider: flow.provider, method: flow.method, inputs: flow.inputs })
+    });
+    flow.session = ar.session;
+    flow.oauthMethod = ar.method || 'auto';
+    var ohtml = '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">';
+    ohtml += '<strong>' + esc(flow.provider) + ' · ' + esc(flow.label) + '</strong>';
+    ohtml += '<button type="button" class="btn sm" onclick="closeProviderAuthFlow()">关闭</button></div>';
+    if (ar.instructions) {
+      ohtml += '<div style="font-size:13px;margin-bottom:8px;white-space:pre-wrap">' + esc(ar.instructions) + '</div>';
+    }
+    if (ar.url) {
+      ohtml += '<div style="margin-bottom:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">';
+      ohtml += '<a class="btn sm primary" href="' + esc(ar.url) + '" target="_blank" rel="noopener noreferrer">在新标签页打开官方授权链接</a>';
+      ohtml += '<button type="button" class="btn sm" onclick="copyText(\'' + escJsStr(ar.url) + '\',\'已复制授权链接\')">复制链接</button>';
+      ohtml += '</div>';
+      if (!ar.opened) {
+        try { window.open(ar.url, '_blank', 'noopener,noreferrer'); } catch (e) {}
+      }
+    }
+    if (flow.oauthMethod === 'code') {
+      ohtml += '<div class="input-row">';
+      ohtml += '<input id="provOAuthCodeInput" class="input mono" type="text" placeholder="粘贴浏览器返回的授权码 (Authorization Code)..." />';
+      ohtml += '<button type="button" class="btn primary" onclick="finishProviderOAuth(document.getElementById(\'provOAuthCodeInput\').value)">提交授权码完成登录</button>';
+      ohtml += '</div>';
+      box.innerHTML = ohtml;
+    } else {
+      ohtml += '<div class="sub" id="provOAuthWaitMsg">正在等待授权完成（在浏览器确认或自动读取本机桌面端凭证后将自动保存）...</div>';
+      box.innerHTML = ohtml;
+      void finishProviderOAuth('');
+    }
+  } catch (e) {
+    box.innerHTML = '<div style="color:var(--err);display:flex;align-items:center;justify-content:space-between"><span>授权启动失败: ' + esc(e.message || 'unknown error') + '</span><button type="button" class="btn sm" onclick="closeProviderAuthFlow()">关闭</button></div>';
+  }
+}
+
+async function submitProviderPromptAnswer(key, val) {
+  if (!pluginsUiState.authFlow) return;
+  pluginsUiState.authFlow.inputs[key] = val;
+  await stepProviderSignIn();
+}
+
+async function submitProviderApiKey() {
+  var flow = pluginsUiState.authFlow;
+  if (!flow) return;
+  var keyVal = (document.getElementById('provApiKeyInput')?.value || '').trim();
+  try {
+    var r = await api('/api/ui/plugins/provider/apikey', {
+      method: 'POST',
+      body: JSON.stringify({ provider: flow.provider, method: flow.method, key: keyVal, inputs: flow.inputs })
+    });
+    closeProviderAuthFlow();
+    if (r && r.providers) {
+      pluginsUiState.providers = r.providers;
+      renderPluginProvidersList();
+    } else {
+      await loadPluginsState(true);
+    }
+    if (skydiveLoadedOnce) loadSkydiveState(true);
+    toast('已成功登录 ' + flow.provider + '（凭证已独立保存在 LocalMCP）');
+  } catch (e) {
+    toast(e.message || '密钥验证失败', true);
+  }
+}
+
+async function finishProviderOAuth(codeVal) {
+  var flow = pluginsUiState.authFlow;
+  if (!flow || !flow.session) return;
+  var curSession = flow.session;
+  try {
+    var r = await api('/api/ui/plugins/provider/callback', {
+      method: 'POST',
+      body: JSON.stringify({ session: curSession, code: codeVal || '' })
+    });
+    if (pluginsUiState.authFlow && pluginsUiState.authFlow.session === curSession) {
+      closeProviderAuthFlow();
+    }
+    if (r && r.providers) {
+      pluginsUiState.providers = r.providers;
+      renderPluginProvidersList();
+    } else {
+      await loadPluginsState(true);
+    }
+    if (skydiveLoadedOnce) loadSkydiveState(true);
+    toast('已完成 ' + flow.provider + ' 授权登录（无需安装 Magpie 即可独立使用）');
+  } catch (e) {
+    var msgEl = document.getElementById('provOAuthWaitMsg');
+    if (msgEl) msgEl.textContent = '授权未完成: ' + (e.message || 'timeout or cancelled');
+    toast(e.message || '授权未完成', true);
+  }
+}
+
+setTimeout(function() { loadPluginsState(false); }, 350);
 </script>
 </body>
 </html>`

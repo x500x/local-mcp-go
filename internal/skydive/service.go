@@ -36,9 +36,12 @@ type ModelOption struct {
 	ID       string `json:"id"`
 	Label    string `json:"label"`
 	Provider string `json:"provider,omitempty"`
-	Mode     string `json:"mode"` // "direct" (turn-based stills) or "webrtc" (real-time video)
+	Source   string `json:"source,omitempty"` // "builtin-plugin" | "gateway" | "local-offline"
+	Kind     string `json:"kind,omitempty"`   // "chat" | "transcription"
+	Mode     string `json:"mode"`             // "direct" (turn-based stills), "live", or "webrtc"
 	Vision   bool   `json:"vision"`
 	Tools    bool   `json:"tools"`
+	Free     bool   `json:"free,omitempty"`
 }
 
 // StepLog summarizes one completed turn-based driver step for UI/MCP inspection.
@@ -113,9 +116,11 @@ type Snapshot struct {
 	TapActive          bool                `json:"tapActive"`
 	ReviewMs           float64             `json:"reviewMs,omitempty"`
 	MemoryKept         bool                `json:"memoryKept"`
-	HideWindows        bool                `json:"hideWindows"`
-	MagpieDetected     bool                `json:"magpieDetected"`
-	Settings           Settings            `json:"settings"`
+	HideWindows        bool                 `json:"hideWindows"`
+	MagpieDetected     bool                 `json:"magpieDetected"`
+	StandaloneMode     string               `json:"standaloneMode,omitempty"` // "mcp_zero_config" | "builtin_plugin" | "custom_api" | "external_magpie"
+	PluginProviders    PluginGatewaySummary `json:"pluginProviders"`
+	Settings           Settings             `json:"settings"`
 	Displays           []Display           `json:"displays"`
 	Grants             []string            `json:"grants"`
 	Steps              []StepLog           `json:"steps,omitempty"`
@@ -146,6 +151,7 @@ type StartRequest struct {
 type Manager struct {
 	settingsFn  func() Settings
 	privacy     *PrivacyHook
+	pluginGW    PluginGateway
 	memoryDir   string
 	book        memory.Book
 	record      record.Log
@@ -270,6 +276,35 @@ func NewManager(artifactDir string, settingsFn func() Settings, privacy *Privacy
 		m.InitDesktopHUD()
 	}
 	return m
+}
+
+// SetPluginGateway attaches LocalMCP's built-in standalone Magpie provider plugin gateway so Skydive
+// can use vision & speech-transcription plugins directly even when external Magpie is not installed.
+func (m *Manager) SetPluginGateway(gw PluginGateway) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.pluginGW = gw
+	m.mu.Unlock()
+}
+
+func (m *Manager) pluginGateway() PluginGateway {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	gw := m.pluginGW
+	m.mu.Unlock()
+	return gw
+}
+
+func (m *Manager) hasPluginVisionModels() bool {
+	gw := m.pluginGateway()
+	if gw == nil {
+		return false
+	}
+	return gw.Summary().VisionModels > 0
 }
 
 // IsActive reports whether a Skydive session is currently active (not idle and not ended).
@@ -577,6 +612,116 @@ func (m *Manager) StopWarmScreen() {
 	}
 }
 
+// DiscoverModels returns all available vision+tool models and speech-transcription models across BOTH:
+//  1. LocalMCP's built-in standalone Magpie provider plugin host (works without Magpie installed!), and
+//  2. Any reachable OpenAI-compatible HTTP gateway at baseURL (such as custom API, Basalt, or external Magpie).
+func (m *Manager) DiscoverModels(ctx context.Context, baseURL, apiKey string) (gatewayReachable bool, pluginReady bool, visionModels []ModelOption, transcribeModels []ModelOption, err error) {
+	seenVision := map[string]bool{}
+	seenASR := map[string]bool{}
+
+	if gw := m.pluginGateway(); gw != nil {
+		if pModels, _ := gw.Models(ctx, false); len(pModels) > 0 {
+			for _, pm := range pModels {
+				switch pm.Kind {
+				case "transcription":
+					if !seenASR[pm.ID] {
+						seenASR[pm.ID] = true
+						pluginReady = true
+						transcribeModels = append(transcribeModels, ModelOption{
+							ID:       pm.ID,
+							Label:    fmt.Sprintf("[内置插件 · %s] %s", cmp.Or(pm.ProviderName, pm.Provider), pm.Label),
+							Provider: pm.Provider,
+							Source:   "builtin-plugin",
+							Kind:     "transcription",
+							Mode:     "direct",
+						})
+					}
+				case "chat":
+					vis := pm.Vision || looksLikeVisionModel(pm.ID)
+					if vis && pm.Tools && !seenVision[pm.ID] {
+						seenVision[pm.ID] = true
+						pluginReady = true
+						visionModels = append(visionModels, ModelOption{
+							ID:       pm.ID,
+							Label:    fmt.Sprintf("[内置插件 · %s] %s", cmp.Or(pm.ProviderName, pm.Provider), pm.Label),
+							Provider: pm.Provider,
+							Source:   "builtin-plugin",
+							Kind:     "chat",
+							Mode:     "direct",
+							Vision:   true,
+							Tools:    true,
+							Free:     pm.Free,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	gwOK, gwModels, gwErr := ProbeLocalMagpie(ctx, baseURL, apiKey)
+	gatewayReachable = gwOK
+	for _, gm := range gwModels {
+		if seenVision[gm.ID] {
+			continue
+		}
+		seenVision[gm.ID] = true
+		gm.Source = "gateway"
+		gm.Kind = "chat"
+		visionModels = append(visionModels, gm)
+	}
+	if gwOK {
+		// Also probe `/models?kind=transcription` on HTTP gateway for ASR options
+		v1 := normalizeV1BaseURL(cmp.Or(strings.TrimSpace(baseURL), DefaultMagpieGateway))
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if req, rerr := http.NewRequestWithContext(pctx, http.MethodGet, v1+"/models?kind=transcription", nil); rerr == nil {
+			key := strings.TrimSpace(apiKey)
+			if key == "" && strings.Contains(v1, "127.0.0.1:3425") {
+				key = "magpie"
+			}
+			if key != "" {
+				req.Header.Set("Authorization", "Bearer "+key)
+			}
+			if resp, derr := http.DefaultClient.Do(req); derr == nil {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+				_ = resp.Body.Close()
+				var parsed struct {
+					Data []struct {
+						ID      string `json:"id"`
+						OwnedBy string `json:"owned_by"`
+						Kind    string `json:"kind"`
+					} `json:"data"`
+				}
+				if json.Unmarshal(raw, &parsed) == nil {
+					for _, item := range parsed.Data {
+						id := strings.TrimSpace(item.ID)
+						if id == "" || seenASR[id] {
+							continue
+						}
+						low := strings.ToLower(id)
+						if item.Kind == "transcription" || strings.Contains(low, "transcri") || strings.Contains(low, "whisper") || strings.Contains(low, "asr") {
+							seenASR[id] = true
+							transcribeModels = append(transcribeModels, ModelOption{
+								ID:       id,
+								Label:    "[HTTP 网关] " + id,
+								Provider: item.OwnedBy,
+								Source:   "gateway",
+								Kind:     "transcription",
+								Mode:     "direct",
+							})
+						}
+					}
+				}
+			}
+		}
+		cancel()
+	}
+
+	if !pluginReady && !gatewayReachable {
+		err = gwErr
+	}
+	return gatewayReachable, pluginReady, visionModels, transcribeModels, err
+}
+
 // ProbeLocalMagpie checks whether a Magpie or OpenAI-compatible gateway is reachable at baseURL.
 func ProbeLocalMagpie(ctx context.Context, baseURL, apiKey string) (reachable bool, models []ModelOption, err error) {
 	v1 := normalizeV1BaseURL(cmp.Or(strings.TrimSpace(baseURL), DefaultMagpieGateway))
@@ -799,6 +944,7 @@ func (m *Manager) newSessionLink(on LinkEvents) (Link, error) {
 		Memory:          past,
 		Keeps:           func() bool { return m.currentSettings().Remember },
 		Privacy:         m.privacy,
+		PluginGateway:   m.pluginGateway(),
 		AudioGuard:      m.audioGuard,
 		OnStep:          m.onDriverStep,
 		OnHeard:         m.onHeardTranscript,
@@ -1024,18 +1170,23 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 	}
 	transModel := cmp.Or(strings.TrimSpace(req.TranscribeModel), strings.TrimSpace(cfg.TranscribeModel))
 
-	// Auto-select default model for live / webrtc / direct when model is unspecified.
+	// Auto-select default model for live / webrtc / direct when model is unspecified:
+	// prefers LocalMCP's built-in standalone Magpie provider plugins first (when external gateway isn't explicitly customized),
+	// then any reachable HTTP gateway.
 	lowReqMode := strings.ToLower(reqMode)
 	isReqLive := lowReqMode == "live" || lowReqMode == "realtime" || lowReqMode == "gemini-live" || lowReqMode == "openai-realtime"
 	if model == "" && !isReqLive && lowReqMode != "webrtc" {
-		if ok, models, _ := ProbeLocalMagpie(ctx, baseURL, apiKey); ok {
-			bestPrio := 0
-			for _, mo := range models {
-				if mo.Mode == "direct" || mo.Mode == "live" {
-					if p := visionModelPriority(mo.ID); p > bestPrio {
-						bestPrio = p
-						model = mo.ID
-					}
+		_, _, discovered, _, _ := m.DiscoverModels(ctx, baseURL, apiKey)
+		bestPrio := 0
+		for _, mo := range discovered {
+			if mo.Mode == "direct" || mo.Mode == "live" {
+				p := visionModelPriority(mo.ID)
+				if mo.Source == "builtin-plugin" {
+					p += 1 // Prefer standalone in-process plugin models when user hasn't picked an explicit model
+				}
+				if p > bestPrio {
+					bestPrio = p
+					model = mo.ID
 				}
 			}
 		}
@@ -1050,7 +1201,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (Snapshot, error)
 		} else if lowReqMode == "webrtc" && WebRTCSupported {
 			model = ModelDefault
 		} else {
-			return m.Status(ctx), errors.New("no vision model configured or discovered; set SKYDIVE_MODEL (or pass model) or start local Magpie gateway at http://127.0.0.1:3425")
+			return m.Status(ctx), errors.New("no local vision model configured or discovered for autonomous sub-loop (MCP direct desktop/voice works zero-config without this; to use local sub-loop delegation without Magpie, install & sign in to a Magpie provider plugin in /admin -> Plugins, or configure SKYDIVE_BASE_URL + SKYDIVE_MODEL)")
 		}
 	}
 
@@ -1243,6 +1394,20 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 	memKept := m.book.Kept()
 	typedHist := memory.TypedIn(m.memoryDir, time.Now())
 	magpieOK := m.cachedMagpieDetected(ctx, cfg.BaseURL, cfg.APIKey)
+	var plugSummary PluginGatewaySummary
+	if pgw := m.pluginGateway(); pgw != nil {
+		plugSummary = pgw.Summary()
+	}
+	isDefaultMagpieURL := strings.TrimSpace(cfg.BaseURL) == "" || strings.Contains(cfg.BaseURL, "127.0.0.1:3425")
+	standaloneMode := "mcp_zero_config"
+	switch {
+	case plugSummary.SignedInProviders > 0 && (plugSummary.VisionModels > 0 || plugSummary.TranscribeModels > 0):
+		standaloneMode = "builtin_plugin"
+	case !isDefaultMagpieURL && (magpieOK || cfg.HasAPIKey):
+		standaloneMode = "custom_api"
+	case magpieOK && isDefaultMagpieURL:
+		standaloneMode = "external_magpie"
+	}
 
 	m.mu.Lock()
 	eng := m.ensureEngineLocked()
@@ -1294,6 +1459,8 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 		MemoryKept:         memKept,
 		HideWindows:        hideWin,
 		MagpieDetected:     magpieOK,
+		StandaloneMode:     standaloneMode,
+		PluginProviders:    plugSummary,
 		Settings:           cfg,
 		Steps:              slices.Clone(m.steps),
 		TypedHistory:       typedHist,

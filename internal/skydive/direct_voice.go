@@ -294,6 +294,7 @@ func (m *Manager) getOrCreateDirectTranscriber(cfg Settings) *voiceTranscriber {
 		account:         cfg.Account,
 		configuredModel: strings.TrimSpace(cfg.TranscribeModel),
 		client:          &http.Client{Timeout: 8 * time.Second},
+		pluginGW:        m.pluginGateway(),
 	}
 	m.cachedVT = vt
 	m.cachedVTKey = key
@@ -305,20 +306,45 @@ func (m *Manager) transcribeDirectWAV(ctx context.Context, wav []byte) (transcri
 		return "", "", 0
 	}
 	cfg := m.currentSettings()
-	tryGateway := strings.TrimSpace(cfg.TranscribeModel) != "" ||
-		(strings.TrimSpace(cfg.BaseURL) != "" && strings.TrimSpace(cfg.APIKey) != "") ||
-		m.cachedMagpieDetected(ctx, cfg.BaseURL, cfg.APIKey)
-	if tryGateway {
-		vt := m.getOrCreateDirectTranscriber(cfg)
-		tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		if txt, err := vt.transcribeViaGateway(tctx, wav); err == nil {
-			transcript = cleanTranscribedText(txt)
-			if transcript != "" {
-				transEngine = cmp.Or(strings.TrimSpace(cfg.TranscribeModel), vt.resolveTranscriptionModel(tctx))
-				transConf = 0.98
+	// 1. Standalone LocalMCP Magpie Provider Plugin ASR (works without Magpie installed!)
+	if pgw := m.pluginGateway(); pgw != nil {
+		plugModel := ""
+		if cfgModel := strings.TrimSpace(cfg.TranscribeModel); cfgModel != "" && pgw.ServesModel(cfgModel) {
+			plugModel = cfgModel
+		} else if strings.TrimSpace(cfg.TranscribeModel) == "" {
+			plugModel = pgw.Summary().DefaultASRModel
+		}
+		if plugModel != "" {
+			tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			txt, err := pgw.AudioTranscriptions(tctx, plugModel, "", cfg.Account, wav)
+			cancel()
+			if err == nil {
+				transcript = cleanTranscribedText(txt)
+				if transcript != "" {
+					transEngine = "plugin:" + plugModel
+					transConf = 0.98
+				}
 			}
 		}
-		cancel()
+	}
+
+	// 2. External OpenAI-compatible HTTP gateway (custom SKYDIVE_BASE_URL or external Magpie if running)
+	if transcript == "" {
+		tryGateway := (strings.TrimSpace(cfg.TranscribeModel) != "" && (m.pluginGateway() == nil || !m.pluginGateway().ServesModel(cfg.TranscribeModel))) ||
+			(strings.TrimSpace(cfg.BaseURL) != "" && strings.TrimSpace(cfg.APIKey) != "") ||
+			m.cachedMagpieDetected(ctx, cfg.BaseURL, cfg.APIKey)
+		if tryGateway {
+			vt := m.getOrCreateDirectTranscriber(cfg)
+			tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			if txt, err := vt.transcribeViaGateway(tctx, wav); err == nil {
+				transcript = cleanTranscribedText(txt)
+				if transcript != "" {
+					transEngine = cmp.Or(strings.TrimSpace(cfg.TranscribeModel), vt.resolveTranscriptionModel(tctx))
+					transConf = 0.98
+				}
+			}
+			cancel()
+		}
 	}
 	if transcript == "" {
 		tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -356,7 +382,7 @@ func (m *Manager) SubmitHUDText(raw string) {
 	}
 
 	cfg := m.currentSettings()
-	subloopReady := strings.TrimSpace(cfg.Model) != "" || m.peekCachedMagpieOK()
+	subloopReady := strings.TrimSpace(cfg.Model) != "" || m.peekCachedMagpieOK() || m.hasPluginVisionModels()
 
 	m.mu.Lock()
 	mcpActive := len(m.waiters) > 0 || m.directVoice || (!m.lastMCPListenAt.IsZero() && time.Since(m.lastMCPListenAt) < 30*time.Second)

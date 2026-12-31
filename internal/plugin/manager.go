@@ -45,23 +45,27 @@ type PanelView struct {
 
 // PluginView represents the complete UI/CLI/MCP state of one installed external plugin.
 type PluginView struct {
-	Spec          string         `json:"spec"`
-	ShortName     string         `json:"shortName"`
-	Name          string         `json:"name"`
-	Version       string         `json:"version,omitempty"`
-	Description   string         `json:"description,omitempty"`
-	SourceKind    string         `json:"sourceKind"`
-	Kind          string         `json:"kind"` // "tools" | "middleware" | "page"
-	Enabled       bool           `json:"enabled"`
-	ToolsHidden   bool           `json:"toolsHidden"`
-	HasMiddleware bool           `json:"hasMiddleware"`
-	ReadsSkills   bool           `json:"readsSkills"`
-	MCPTools      []string       `json:"mcpTools,omitempty"`
-	Options       map[string]any `json:"options,omitempty"`
-	Page          *PageView      `json:"page,omitempty"`
-	Panels        []PanelView    `json:"panels,omitempty"`
-	Error         string         `json:"error,omitempty"`
-	AddedAt       string         `json:"addedAt,omitempty"`
+	Spec                 string            `json:"spec"`
+	ShortName            string            `json:"shortName"`
+	Name                 string            `json:"name"`
+	Version              string            `json:"version,omitempty"`
+	Description          string            `json:"description,omitempty"`
+	Icon                 string            `json:"icon,omitempty"`
+	SourceKind           string            `json:"sourceKind"`
+	Kind                 string            `json:"kind"` // "provider" | "tools" | "middleware" | "page"
+	Enabled              bool              `json:"enabled"`
+	ToolsHidden          bool              `json:"toolsHidden"`
+	HasMiddleware        bool              `json:"hasMiddleware"`
+	HasGatewayMiddleware bool              `json:"hasGatewayMiddleware"`
+	ReadsSkills          bool              `json:"readsSkills"`
+	Provides             []string          `json:"provides,omitempty"`
+	ServedBy             map[string]string `json:"servedBy,omitempty"`
+	MCPTools             []string          `json:"mcpTools,omitempty"`
+	Options              map[string]any    `json:"options,omitempty"`
+	Page                 *PageView         `json:"page,omitempty"`
+	Panels               []PanelView       `json:"panels,omitempty"`
+	Error                string            `json:"error,omitempty"`
+	AddedAt              string            `json:"addedAt,omitempty"`
 }
 
 type boundTool struct {
@@ -81,31 +85,37 @@ type boundAssetRoot struct {
 }
 
 // Manager coordinates external/community plugins (`plugins.json`), the Node/Bun Host,
-// MCP tool bindings, tool-call middleware hooks, and sandboxed `/_plugin/<token>/` pages.
+// Magpie/OpenCode provider plugins (`plugin-auth.json`), MCP tool bindings, tool-call middleware hooks,
+// and sandboxed `/_plugin/<token>/` pages.
 type Manager struct {
-	artifactDir    string
-	pluginsRoot    string
-	listPath       string
-	host           *Host
-	hideWindows    func() bool
-	onToolsChanged func()
-	skillsProvider func() []ToolSkill
-	pageReader     func(scope string, params map[string]any) (any, error)
-	featureGate    func() bool // checks if built-in `plugin-tools` runtime feature is active
+	artifactDir        string
+	pluginsRoot        string
+	listPath           string
+	authPath           string
+	providersCachePath string
+	host               *Host
+	hideWindows        func() bool
+	onToolsChanged     func()
+	skillsProvider     func() []ToolSkill
+	pageReader         func(scope string, params map[string]any) (any, error)
+	featureGate        func() bool // checks if built-in `plugin-tools` runtime feature is active
 
 	tokenSecret []byte
 
-	mu            sync.RWMutex
-	list          List
-	loadedBySpec  map[string]LoadedPlugin
-	windowBySpec  map[string]*WindowSpec
-	toolsOrdered  []boundTool
-	toolsByMCP    map[string]boundTool
-	assetsByToken map[string]boundAssetRoot
-	hasMiddleware atomic.Bool
-	jsRuntimeName string
-	jsRuntimeErr  string
-	logs          []string
+	mu              sync.RWMutex
+	list            List
+	loadedBySpec    map[string]LoadedPlugin
+	windowBySpec    map[string]*WindowSpec
+	toolsOrdered    []boundTool
+	toolsByMCP      map[string]boundTool
+	assetsByToken   map[string]boundAssetRoot
+	providersCache  []ProviderView
+	providersLoaded bool
+	hasMiddleware   atomic.Bool
+	hasProviders    atomic.Bool
+	jsRuntimeName   string
+	jsRuntimeErr    string
+	logs            []string
 
 	auditCh   chan core.AuditEvent
 	closeOnce sync.Once
@@ -122,37 +132,53 @@ func NewManager(
 	sec := make([]byte, 32)
 	_, _ = rand.Read(sec)
 
-	var pRoot, lPath, rtDir string
+	var pRoot, lPath, aPath, provPath, rtDir string
 	if strings.TrimSpace(artifactDir) != "" {
 		pRoot = filepath.Join(artifactDir, "plugins")
 		lPath = filepath.Join(artifactDir, "plugins.json")
+		aPath = filepath.Join(artifactDir, "plugin-auth.json")
+		provPath = filepath.Join(artifactDir, "plugin-providers.json")
 		rtDir = filepath.Join(artifactDir, "plugin-host")
 	} else {
 		rtDir = filepath.Join(os.TempDir(), "localmcp-plugin-host")
 		pRoot = filepath.Join(os.TempDir(), "localmcp-plugins")
+		aPath = filepath.Join(pRoot, "plugin-auth.json")
 	}
 
 	m := &Manager{
-		artifactDir:    artifactDir,
-		pluginsRoot:    pRoot,
-		listPath:       lPath,
-		hideWindows:    hideWindows,
-		onToolsChanged: onToolsChanged,
-		tokenSecret:    sec,
-		loadedBySpec:   map[string]LoadedPlugin{},
-		windowBySpec:   map[string]*WindowSpec{},
-		toolsByMCP:     map[string]boundTool{},
-		assetsByToken:  map[string]boundAssetRoot{},
-		auditCh:        make(chan core.AuditEvent, 64),
-		closedCh:       make(chan struct{}),
+		artifactDir:        artifactDir,
+		pluginsRoot:        pRoot,
+		listPath:           lPath,
+		authPath:           aPath,
+		providersCachePath: provPath,
+		hideWindows:        hideWindows,
+		onToolsChanged:     onToolsChanged,
+		tokenSecret:        sec,
+		loadedBySpec:       map[string]LoadedPlugin{},
+		windowBySpec:       map[string]*WindowSpec{},
+		toolsByMCP:         map[string]boundTool{},
+		assetsByToken:      map[string]boundAssetRoot{},
+		auditCh:            make(chan core.AuditEvent, 64),
+		closedCh:           make(chan struct{}),
 	}
 	m.host = NewHost(rtDir, workDir, hideWindows, m.appendHostLog)
+	m.host.onAuthChanged = func(_, _ string) {
+		select {
+		case <-m.closedCh:
+			return
+		default:
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, _ = m.Providers(ctx, true)
+	}
 	if rtName, _, err := DetectJSRuntime(); err == nil {
 		m.jsRuntimeName = rtName
 	} else {
 		m.jsRuntimeErr = err.Error()
 	}
 
+	m.loadProvidersCacheFromDisk()
 	m.loadListFromDisk()
 	if len(m.list.Plugins) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -206,7 +232,7 @@ func (m *Manager) Close() {
 	m.closeOnce.Do(func() {
 		close(m.closedCh)
 		if m.host != nil {
-			m.host.Stop()
+			m.host.Close()
 		}
 	})
 }
@@ -259,7 +285,9 @@ func (m *Manager) Reload(ctx context.Context) error {
 		m.toolsOrdered = nil
 		m.toolsByMCP = map[string]boundTool{}
 		m.assetsByToken = map[string]boundAssetRoot{}
+		m.providersLoaded = false
 		m.hasMiddleware.Store(false)
+		m.hasProviders.Store(false)
 		m.mu.Unlock()
 		m.fireToolsChanged()
 		return nil
@@ -268,6 +296,11 @@ func (m *Manager) Reload(ctx context.Context) error {
 	m.mu.RLock()
 	entries := slices.Clone(m.list.Plugins)
 	globalCfg := maps.Clone(m.list.Config)
+	preferCfg := maps.Clone(m.list.Prefer)
+	provOptsCfg := make(map[string]map[string]bool, len(m.list.ProviderOptions))
+	for pid, kv := range m.list.ProviderOptions {
+		provOptsCfg[pid] = maps.Clone(kv)
+	}
 	m.mu.RUnlock()
 
 	var loadItems []hostLoadItem
@@ -318,17 +351,26 @@ func (m *Manager) Reload(ctx context.Context) error {
 	var loaded []LoadedPlugin
 	var loadErr error
 	if len(loadItems) > 0 {
-		loaded, loadErr = m.host.Load(ctx, loadItems, globalCfg)
+		loaded, loadErr = m.host.Load(ctx, loadItems, HostLoadConfig{
+			AuthPath:        m.authPath,
+			GlobalConfig:    globalCfg,
+			Prefer:          preferCfg,
+			ProviderOptions: provOptsCfg,
+		})
 	} else {
 		m.host.Stop()
 	}
 
 	loadedMap := make(map[string]LoadedPlugin, len(loaded))
 	anyMW := false
+	anyProv := false
 	for _, lp := range loaded {
 		loadedMap[lp.Spec] = lp
 		if lp.Error == "" && lp.HasMiddleware {
 			anyMW = true
+		}
+		if lp.Error == "" && len(lp.Provides) > 0 {
+			anyProv = true
 		}
 	}
 	if loadErr != nil {
@@ -387,8 +429,20 @@ func (m *Manager) Reload(ctx context.Context) error {
 	m.toolsOrdered = ordered
 	m.toolsByMCP = byMCP
 	m.assetsByToken = assetMap
+	m.providersLoaded = false
+	if !anyProv {
+		m.providersCache = nil
+	}
 	m.hasMiddleware.Store(anyMW)
+	m.hasProviders.Store(anyProv)
 	m.mu.Unlock()
+
+	if anyProv {
+		// Refresh provider catalog synchronously when fast, or in background if vendor takes longer.
+		pctx, pcancel := context.WithTimeout(ctx, 8*time.Second)
+		_, _ = m.Providers(pctx, true)
+		pcancel()
+	}
 
 	m.fireToolsChanged()
 	return loadErr
@@ -411,6 +465,9 @@ func (m *Manager) Install(ctx context.Context, rawSpec string, initialOpts map[s
 	resolvedDir, entryFile, sourceKind, err := ResolveOrInstall(ctx, m.pluginsRoot, spec, hide)
 	if err != nil {
 		return PluginView{}, err
+	}
+	if len(validOpts) == 0 {
+		validOpts = readManifestDefaultOptions(resolvedDir)
 	}
 	return m.upsertEntry(ctx, spec, resolvedDir, entryFile, sourceKind, validOpts)
 }
@@ -542,8 +599,9 @@ func (m *Manager) Remove(ctx context.Context, spec string) error {
 	if saveErr != nil {
 		return saveErr
 	}
-	// Clean up managed npm/github clone directories (never delete user's own external local folders!)
-	if (removed.SourceKind == "github" || removed.SourceKind == "npm") && strings.HasPrefix(filepath.Clean(removed.ResolvedDir), filepath.Clean(m.pluginsRoot)) {
+	// Clean up managed npm/github/dist/imported directories (never delete user's own external local folders!)
+	if (removed.SourceKind == "github" || removed.SourceKind == "npm" || removed.SourceKind == "magpie-dist" || removed.SourceKind == "imported") &&
+		strings.HasPrefix(filepath.Clean(removed.ResolvedDir), filepath.Clean(m.pluginsRoot)) {
 		_ = os.RemoveAll(removed.ResolvedDir)
 	}
 	return m.Reload(ctx)
@@ -602,10 +660,12 @@ func (m *Manager) ListViews() []PluginView {
 		}
 
 		kind := "tools"
-		if win != nil && win.Page != nil && len(lp.Tools) == 0 && !lp.HasMiddleware {
-			kind = "page"
-		} else if lp.HasMiddleware && len(lp.Tools) == 0 {
+		if len(lp.Provides) > 0 {
+			kind = "provider"
+		} else if (lp.HasMiddleware || lp.HasGatewayMiddleware) && len(lp.Tools) == 0 {
 			kind = "middleware"
+		} else if win != nil && (win.Page != nil || len(win.Panels) > 0) && len(lp.Tools) == 0 && !lp.HasMiddleware {
+			kind = "page"
 		}
 
 		var pv *PageView
@@ -644,23 +704,27 @@ func (m *Manager) ListViews() []PluginView {
 			srcKind = "local"
 		}
 		out = append(out, PluginView{
-			Spec:          e.Spec,
-			ShortName:     short,
-			Name:          name,
-			Version:       ver,
-			Description:   desc,
-			SourceKind:    srcKind,
-			Kind:          kind,
-			Enabled:       !e.Off,
-			ToolsHidden:   e.ToolsHidden,
-			HasMiddleware: lp.HasMiddleware,
-			ReadsSkills:   lp.ReadsSkills,
-			MCPTools:      toolsBySpec[e.Spec],
-			Options:       maps.Clone(e.Options),
-			Page:          pv,
-			Panels:        panels,
-			Error:         lp.Error,
-			AddedAt:       addedStr,
+			Spec:                 e.Spec,
+			ShortName:            short,
+			Name:                 name,
+			Version:              ver,
+			Description:          desc,
+			Icon:                 lp.Icon,
+			SourceKind:           srcKind,
+			Kind:                 kind,
+			Enabled:              !e.Off,
+			ToolsHidden:          e.ToolsHidden,
+			HasMiddleware:        lp.HasMiddleware,
+			HasGatewayMiddleware: lp.HasGatewayMiddleware,
+			ReadsSkills:          lp.ReadsSkills,
+			Provides:             lp.Provides,
+			ServedBy:             lp.ServedBy,
+			MCPTools:             toolsBySpec[e.Spec],
+			Options:              maps.Clone(e.Options),
+			Page:                 pv,
+			Panels:               panels,
+			Error:                lp.Error,
+			AddedAt:              addedStr,
 		})
 	}
 	return out

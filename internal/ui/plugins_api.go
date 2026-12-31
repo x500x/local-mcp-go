@@ -32,10 +32,15 @@ func (u *Router) handlePluginsAPI(w http.ResponseWriter, r *http.Request) bool {
 			preset = u.pluginRT.Preset()
 		}
 		var installed []plugin.PluginView
+		var providers []plugin.ProviderView
 		var logs []string
 		jsRT, jsNote := "", ""
 		if u.plugins != nil {
 			installed = u.plugins.ListViews()
+			wantRefresh := r.URL.Query().Get("refresh") == "1"
+			pctx, pcancel := context.WithTimeout(r.Context(), 12*time.Second)
+			providers, _ = u.plugins.Providers(pctx, wantRefresh)
+			pcancel()
 			logs = u.plugins.Logs()
 			jsRT, jsNote = u.plugins.RuntimeInfo()
 		}
@@ -45,18 +50,46 @@ func (u *Router) handlePluginsAPI(w http.ResponseWriter, r *http.Request) bool {
 		if installed == nil {
 			installed = []plugin.PluginView{}
 		}
+		if providers == nil {
+			providers = []plugin.ProviderView{}
+		}
 		if logs == nil {
 			logs = []string{}
 		}
 		core.SendJSON(w, http.StatusOK, map[string]any{
 			"ok":            true,
+			"standalone":    true,
 			"preset":        preset,
 			"jsRuntime":     jsRT,
 			"jsRuntimeNote": jsNote,
 			"builtins":      builtins,
 			"plugins":       installed,
+			"providers":     providers,
+			"market":        plugin.CommunityMarket(),
 			"templates":     plugin.BuiltinTemplates(),
 			"logs":          logs,
+		}, nil)
+		return true
+
+	case r.Method == http.MethodGet && p == "/api/ui/plugins/providers":
+		if u.plugins == nil {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "plugin manager unavailable"}, nil)
+			return true
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		provs, err := u.plugins.Providers(ctx, r.URL.Query().Get("refresh") != "0")
+		errStr := ""
+		if err != nil {
+			errStr = err.Error()
+		}
+		if provs == nil {
+			provs = []plugin.ProviderView{}
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"providers": provs,
+			"error":     errStr,
 		}, nil)
 		return true
 
@@ -116,7 +149,7 @@ func (u *Router) handlePluginsAPI(w http.ResponseWriter, r *http.Request) bool {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
 			return true
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 		defer cancel()
 		var (
 			view plugin.PluginView
@@ -132,10 +165,257 @@ func (u *Router) handlePluginsAPI(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		core.SendJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"plugin":  view,
-			"plugins": u.plugins.ListViews(),
+			"ok":        true,
+			"plugin":    view,
+			"plugins":   u.plugins.ListViews(),
+			"providers": u.plugins.CachedProviders(),
 		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/plugins/import-local":
+		if u.plugins == nil {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "plugin manager unavailable"}, nil)
+			return true
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		defer cancel()
+		res, err := u.plugins.ImportLocalEcosystem(ctx)
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"imported":  res,
+			"plugins":   u.plugins.ListViews(),
+			"providers": u.plugins.CachedProviders(),
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/plugins/provider/prompt":
+		if u.plugins == nil {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "plugin manager unavailable"}, nil)
+			return true
+		}
+		var body struct {
+			Provider string         `json:"provider"`
+			Method   int            `json:"method"`
+			Inputs   map[string]any `json:"inputs"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		prompt, err := u.plugins.NextAuthPrompt(r.Context(), body.Provider, body.Method, body.Inputs)
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "prompt": prompt}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/plugins/provider/authorize":
+		if u.plugins == nil {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "plugin manager unavailable"}, nil)
+			return true
+		}
+		var body struct {
+			Provider string         `json:"provider"`
+			Method   int            `json:"method"`
+			Inputs   map[string]any `json:"inputs"`
+			Account  string         `json:"account"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		res, err := u.plugins.AuthorizeOAuth(r.Context(), body.Provider, body.Method, body.Inputs, body.Account)
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"session":      res.Session,
+			"url":          res.URL,
+			"instructions": res.Instructions,
+			"method":       res.Method,
+			"opened":       res.Opened,
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/plugins/provider/callback":
+		if u.plugins == nil {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "plugin manager unavailable"}, nil)
+			return true
+		}
+		var body struct {
+			Session string `json:"session"`
+			Code    string `json:"code"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		res, err := u.plugins.CompleteOAuth(r.Context(), body.Session, body.Code)
+		if err != nil || !res.OK {
+			msg := res.Error
+			if msg == "" && err != nil {
+				msg = err.Error()
+			}
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": msg, "result": res}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"result":    res,
+			"providers": u.plugins.CachedProviders(),
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/plugins/provider/apikey":
+		if u.plugins == nil {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "plugin manager unavailable"}, nil)
+			return true
+		}
+		var body struct {
+			Provider string         `json:"provider"`
+			Method   int            `json:"method"`
+			Key      string         `json:"key"`
+			Inputs   map[string]any `json:"inputs"`
+			Account  string         `json:"account"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		res, err := u.plugins.SignInAPIKey(r.Context(), body.Provider, body.Method, body.Key, body.Inputs, body.Account)
+		if err != nil || !res.OK {
+			msg := res.Error
+			if msg == "" && err != nil {
+				msg = err.Error()
+			}
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": msg, "result": res}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"result":    res,
+			"providers": u.plugins.CachedProviders(),
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/plugins/provider/signout":
+		if u.plugins == nil {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "plugin manager unavailable"}, nil)
+			return true
+		}
+		var body struct {
+			Provider string `json:"provider"`
+			Account  string `json:"account"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		if err := u.plugins.SignOutProvider(r.Context(), body.Provider, body.Account); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"providers": u.plugins.CachedProviders(),
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/plugins/provider/option":
+		if u.plugins == nil {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "plugin manager unavailable"}, nil)
+			return true
+		}
+		var body struct {
+			Provider string `json:"provider"`
+			Key      string `json:"key"`
+			Value    bool   `json:"value"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		if err := u.plugins.SetProviderOption(r.Context(), body.Provider, body.Key, body.Value); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"providers": u.plugins.CachedProviders(),
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/plugins/provider/prefer":
+		if u.plugins == nil {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "plugin manager unavailable"}, nil)
+			return true
+		}
+		var body struct {
+			Provider string `json:"provider"`
+			Spec     string `json:"spec"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		if err := u.plugins.SetPreferredPlugin(r.Context(), body.Provider, body.Spec); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"plugins":   u.plugins.ListViews(),
+			"providers": u.plugins.CachedProviders(),
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/plugins/provider/usage":
+		if u.plugins == nil {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "plugin manager unavailable"}, nil)
+			return true
+		}
+		var body struct {
+			Provider string `json:"provider"`
+			Account  string `json:"account"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		usage, err := u.plugins.ProviderUsage(r.Context(), body.Provider, body.Account)
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "usage": usage}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/plugins/provider/checkin":
+		if u.plugins == nil {
+			core.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "plugin manager unavailable"}, nil)
+			return true
+		}
+		var body struct {
+			Provider string `json:"provider"`
+			Account  string `json:"account"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		ci, err := u.plugins.ProviderCheckin(r.Context(), body.Provider, body.Account)
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "checkin": ci}, nil)
 		return true
 
 	case r.Method == http.MethodPost && p == "/api/ui/plugins/update":
@@ -179,9 +459,10 @@ func (u *Router) handlePluginsAPI(w http.ResponseWriter, r *http.Request) bool {
 		}
 		v, _ := u.plugins.ViewOf(body.Spec)
 		core.SendJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"plugin":  v,
-			"plugins": u.plugins.ListViews(),
+			"ok":        true,
+			"plugin":    v,
+			"plugins":   u.plugins.ListViews(),
+			"providers": u.plugins.CachedProviders(),
 		}, nil)
 		return true
 
@@ -204,8 +485,9 @@ func (u *Router) handlePluginsAPI(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		core.SendJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"plugins": u.plugins.ListViews(),
+			"ok":        true,
+			"plugins":   u.plugins.ListViews(),
+			"providers": u.plugins.CachedProviders(),
 		}, nil)
 		return true
 
@@ -222,10 +504,11 @@ func (u *Router) handlePluginsAPI(w http.ResponseWriter, r *http.Request) bool {
 			errStr = err.Error()
 		}
 		core.SendJSON(w, http.StatusOK, map[string]any{
-			"ok":      err == nil,
-			"error":   errStr,
-			"plugins": u.plugins.ListViews(),
-			"logs":    u.plugins.Logs(),
+			"ok":        err == nil,
+			"error":     errStr,
+			"plugins":   u.plugins.ListViews(),
+			"providers": u.plugins.CachedProviders(),
+			"logs":      u.plugins.Logs(),
 		}, nil)
 		return true
 

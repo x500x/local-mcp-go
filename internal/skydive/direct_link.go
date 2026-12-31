@@ -38,6 +38,7 @@ type DirectLinkOptions struct {
 	Memory          *memory.Tasks
 	Keeps           func() bool
 	Privacy         *PrivacyHook
+	PluginGateway   PluginGateway
 	AudioGuard      *AudioGuard
 	OnStep          func(driver.Step)
 	OnHeard         func(text string)
@@ -204,6 +205,7 @@ func (l *directLink) Audio(pcm16k []byte, _ time.Time) {
 			l.opts.TranscribeModel,
 			l.opts.Language,
 			l.opts.Client,
+			l.opts.PluginGateway,
 			l.opts.AudioGuard,
 			l.handleSpokenTranscript,
 		)
@@ -387,6 +389,11 @@ func (l *directLink) askVisionModel(ctx context.Context, ask driver.Ask) (driver
 }
 
 func (l *directLink) postChatCompletions(ctx context.Context, endpoint string, payload map[string]any) ([]byte, int, error) {
+	// Route directly through LocalMCP's standalone built-in Magpie provider plugin host when the model is served by a plugin!
+	if pgw := l.opts.PluginGateway; pgw != nil && pgw.ServesModel(l.opts.Model) {
+		return pgw.ChatCompletions(ctx, payload, l.opts.Account)
+	}
+
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

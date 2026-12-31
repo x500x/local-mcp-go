@@ -169,6 +169,7 @@ func New(cfg *core.RuntimeConfig) *Server {
 	})
 	s.Plugins.SetSkillsProvider(s.discoverPluginSkills)
 	s.Plugins.SetPageReader(s.readPluginPageScope)
+	s.Skydive.SetPluginGateway(&skydivePluginGateway{pm: s.Plugins})
 	s.PluginRT = pluginrt.NewController(cfg.State().ArtifactDir, s.buildBuiltinManifests(), func() {
 		s.BroadcastToolsListChanged()
 	})

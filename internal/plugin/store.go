@@ -59,9 +59,11 @@ type Left struct {
 
 // List is the persisted plugins.json structure.
 type List struct {
-	Plugins []Entry        `json:"plugins"`
-	Config  map[string]any `json:"config,omitempty"`
-	Left    []Left         `json:"left,omitempty"`
+	Plugins         []Entry                    `json:"plugins"`
+	Config          map[string]any             `json:"config,omitempty"`
+	Prefer          map[string]string          `json:"prefer,omitempty"`          // providerId -> preferred plugin spec
+	ProviderOptions map[string]map[string]bool `json:"providerOptions,omitempty"` // providerId -> optionKey -> bool (input.magpie.option)
+	Left            []Left                     `json:"left,omitempty"`
 }
 
 // PackageName canonicalizes a plugin spec to its logical package key (stripping version tags or trailing slashes).
@@ -295,38 +297,59 @@ func ResolveOrInstall(ctx context.Context, pluginsRoot, rawSpec string, hideWind
 		return dest, entry, "github", nil
 	}
 
-	// 3. npm package (`@scope/pkg` or `pkg[@version]`)
+	// 3. npm or @magpie-community/* dist package (`@scope/pkg` or `pkg[@version]`)
 	if !npmPkgRe.MatchString(spec) {
-		return "", "", "", fmt.Errorf("unsupported plugin spec %q (use a local path, github:owner/repo, or npm package name)", spec)
+		return "", "", "", fmt.Errorf("unsupported plugin spec %q (use a local path, github:owner/repo, or npm/@magpie-community package name)", spec)
 	}
 	dest := filepath.Join(pluginsRoot, "npm", ShortName(spec)+"-"+slugHash(PackageName(spec)))
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return "", "", "", err
 	}
+	// 3a. For @magpie-community/* packages, prefer the official `magpie-community/plugins@dist` branch first:
+	// pure-Go SHA-512 verified tarball unpacker, fast (<200ms), works without npm/bun/Magpie installed,
+	// and avoids redundant 404 roundtrips to registry.npmjs.org for dist-published packages.
+	var distInstallErr error
+	if _, _, isMagpieDist := parseMagpieDistSpec(spec); isMagpieDist {
+		if pkgDir, entry, derr := installFromMagpieDist(ctx, dest, spec, hideWindows); derr == nil {
+			return pkgDir, entry, "magpie-dist", nil
+		} else {
+			distInstallErr = derr
+		}
+	}
+
 	initPkg := `{"name":"localmcp-plugin-slot","private":true,"type":"module"}` + "\n"
 	_ = os.WriteFile(filepath.Join(dest, "package.json"), []byte(initPkg), 0o644)
 
+	var npmInstallErr error
 	var cmd *exec.Cmd
 	if bunBin := lookupToolBinary("bun"); bunBin != "" {
 		cmd = exec.CommandContext(ctx, bunBin, "add", "--ignore-scripts", spec)
 	} else if npmBin := lookupToolBinary("npm"); npmBin != "" {
 		cmd = exec.CommandContext(ctx, npmBin, "install", "--no-audit", "--no-fund", "--ignore-scripts", spec)
+	}
+	if cmd != nil {
+		cmd.Dir = dest
+		if hideWindows {
+			core.HideWindow(cmd)
+		}
+		if out, ierr := cmd.CombinedOutput(); ierr != nil {
+			npmInstallErr = fmt.Errorf("installing npm plugin %s failed: %v (%s)", spec, ierr, strings.TrimSpace(string(out)))
+		} else {
+			pkgDir := filepath.Join(dest, "node_modules", filepath.FromSlash(PackageName(spec)))
+			if st, serr := os.Stat(pkgDir); serr == nil && st.IsDir() {
+				entry, _ := detectPluginEntryFile(pkgDir)
+				return pkgDir, entry, "npm", nil
+			}
+			npmInstallErr = fmt.Errorf("installed package folder not found under %s", pkgDir)
+		}
 	} else {
-		return "", "", "", errors.New("npm or bun is required to install npm package plugins")
+		npmInstallErr = errors.New("npm or bun is required to install npm package plugins")
 	}
-	cmd.Dir = dest
-	if hideWindows {
-		core.HideWindow(cmd)
+
+	if distInstallErr != nil {
+		return "", "", "", fmt.Errorf("magpie-community dist install failed (%v); npm fallback also failed: %w", distInstallErr, npmInstallErr)
 	}
-	if out, ierr := cmd.CombinedOutput(); ierr != nil {
-		return "", "", "", fmt.Errorf("installing npm plugin %s failed: %v (%s)", spec, ierr, strings.TrimSpace(string(out)))
-	}
-	pkgDir := filepath.Join(dest, "node_modules", filepath.FromSlash(PackageName(spec)))
-	if st, serr := os.Stat(pkgDir); serr == nil && st.IsDir() {
-		entry, _ := detectPluginEntryFile(pkgDir)
-		return pkgDir, entry, "npm", nil
-	}
-	return "", "", "", fmt.Errorf("installed package folder not found under %s", pkgDir)
+	return "", "", "", npmInstallErr
 }
 
 func installNodeDepsIfNeeded(ctx context.Context, dir string, hideWindows bool) {
@@ -362,32 +385,53 @@ func detectPluginEntryFile(dir string) (string, error) {
 			Module   string          `json:"module"`
 			Exports  json.RawMessage `json:"exports"`
 			LocalMCP struct {
-				Entry string `json:"entry"`
-				Hooks string `json:"hooks"`
+				Entry      string `json:"entry"`
+				Hooks      string `json:"hooks"`
+				Middleware string `json:"middleware"`
 			} `json:"localmcp"`
 			Magpie struct {
-				Hooks string `json:"hooks"`
+				Hooks      string `json:"hooks"`
+				Middleware string `json:"middleware"`
 			} `json:"magpie"`
 		}
 		if json.Unmarshal(raw, &pkg) == nil {
-			var expStr string
+			var expServer, expDot string
+			pickExport := func(v any) string {
+				if s, ok := v.(string); ok {
+					return s
+				}
+				if m, ok := v.(map[string]any); ok {
+					if imp, ok := m["import"].(string); ok {
+						return imp
+					}
+					if def, ok := m["default"].(string); ok {
+						return def
+					}
+				}
+				return ""
+			}
 			if len(pkg.Exports) > 0 {
-				if json.Unmarshal(pkg.Exports, &expStr) != nil {
+				if json.Unmarshal(pkg.Exports, &expDot) != nil {
 					var expMap map[string]any
 					if json.Unmarshal(pkg.Exports, &expMap) == nil {
-						if dot, ok := expMap["."].(string); ok {
-							expStr = dot
-						} else if dotMap, ok := expMap["."].(map[string]any); ok {
-							if imp, ok := dotMap["import"].(string); ok {
-								expStr = imp
-							} else if def, ok := dotMap["default"].(string); ok {
-								expStr = def
-							}
-						}
+						expServer = pickExport(expMap["./server"])
+						expDot = pickExport(expMap["."])
 					}
 				}
 			}
-			for _, cand := range []string{pkg.LocalMCP.Entry, expStr, pkg.Module, pkg.Main, pkg.LocalMCP.Hooks, pkg.Magpie.Hooks} {
+			// Match OpenCode v1 & Magpie host.js priority: `./server` and `main` (e.g. `./opencode.mjs`)
+			// MUST be checked BEFORE `exports["."]` (which in dual-mode packages points to OpenCode 2.x `./opencode2.mjs`).
+			for _, cand := range []string{
+				pkg.LocalMCP.Entry,
+				expServer,
+				pkg.Main,
+				pkg.Module,
+				expDot,
+				pkg.LocalMCP.Hooks,
+				pkg.Magpie.Hooks,
+				pkg.LocalMCP.Middleware,
+				pkg.Magpie.Middleware,
+			} {
 				cand = strings.TrimSpace(cand)
 				if cand == "" {
 					continue
@@ -400,13 +444,39 @@ func detectPluginEntryFile(dir string) (string, error) {
 			}
 		}
 	}
-	for _, fallback := range []string{"index.mjs", "index.js", "plugin.mjs", "plugin.js"} {
+	for _, fallback := range []string{"opencode.mjs", "index.mjs", "index.js", "index.cjs", "plugin.mjs", "plugin.js"} {
 		p := filepath.Join(dir, fallback)
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p, nil
 		}
 	}
 	return "", errors.New("no entry script found")
+}
+
+// readManifestDefaultOptions reads default options declared in `package.json` under `localmcp.options` or `magpie.options`.
+func readManifestDefaultOptions(dir string) map[string]any {
+	raw, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return nil
+	}
+	var pkg struct {
+		LocalMCP struct {
+			Options map[string]any `json:"options"`
+		} `json:"localmcp"`
+		Magpie struct {
+			Options map[string]any `json:"options"`
+		} `json:"magpie"`
+	}
+	if json.Unmarshal(raw, &pkg) != nil {
+		return nil
+	}
+	if len(pkg.LocalMCP.Options) > 0 {
+		return maps.Clone(pkg.LocalMCP.Options)
+	}
+	if len(pkg.Magpie.Options) > 0 {
+		return maps.Clone(pkg.Magpie.Options)
+	}
+	return nil
 }
 
 func hasManifestWindowOrMeta(dir string) bool {

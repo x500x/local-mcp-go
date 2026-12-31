@@ -185,6 +185,7 @@ type voiceTranscriber struct {
 	configuredModel string
 	language        string
 	client          *http.Client
+	pluginGW        PluginGateway
 	guard           *AudioGuard
 	onTranscribed   func(text string)
 
@@ -200,6 +201,7 @@ func newVoiceTranscriber(
 	ctx context.Context,
 	baseURL, apiKey, account, configuredModel, language string,
 	client *http.Client,
+	pluginGW PluginGateway,
 	guard *AudioGuard,
 	onTranscribed func(text string),
 ) *voiceTranscriber {
@@ -214,6 +216,7 @@ func newVoiceTranscriber(
 		configuredModel: strings.TrimSpace(configuredModel),
 		language:        strings.TrimSpace(language),
 		client:          client,
+		pluginGW:        pluginGW,
 		guard:           guard,
 		onTranscribed:   onTranscribed,
 		vad:             newUtteranceVAD(),
@@ -367,7 +370,25 @@ func (vt *voiceTranscriber) resolveTranscriptionModel(ctx context.Context) strin
 	return discovered
 }
 
+func (vt *voiceTranscriber) transcribePluginModelName() string {
+	if vt == nil || vt.pluginGW == nil {
+		return ""
+	}
+	if vt.configuredModel != "" && vt.pluginGW.ServesModel(vt.configuredModel) {
+		return vt.configuredModel
+	}
+	if vt.configuredModel == "" {
+		return vt.pluginGW.Summary().DefaultASRModel
+	}
+	return ""
+}
+
 func (vt *voiceTranscriber) transcribeWAV(ctx context.Context, wav []byte) (string, error) {
+	if plugModel := vt.transcribePluginModelName(); plugModel != "" {
+		if text, perr := vt.pluginGW.AudioTranscriptions(ctx, plugModel, vt.language, vt.account, wav); perr == nil && strings.TrimSpace(text) != "" {
+			return text, nil
+		}
+	}
 	text, err := vt.transcribeViaGateway(ctx, wav)
 	if err == nil && strings.TrimSpace(text) != "" {
 		return text, nil

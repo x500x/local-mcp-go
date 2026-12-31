@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/x500x/local-mcp-go/internal/core"
 	"github.com/x500x/local-mcp-go/internal/plugin"
 	"github.com/x500x/local-mcp-go/internal/pluginrt"
+	"github.com/x500x/local-mcp-go/internal/skydive"
 )
 
 type pluginHostSettings struct {
@@ -181,7 +183,7 @@ func (s *Server) readPluginPageScope(scope string, _ map[string]any) (any, error
 			"connectionMode": st.ConnectionMode,
 			"port":           st.Port,
 		}, nil
-	case "audit:summary", "usage:summary":
+	case "audit:summary", "usage:summary", "usage:day":
 		stats := s.Audit.Stats()
 		return map[string]any{
 			"totalCalls":  stats.TotalCalls,
@@ -199,10 +201,106 @@ func (s *Server) readPluginPageScope(scope string, _ map[string]any) (any, error
 			})
 		}
 		return map[string]any{"tools": names}, nil
-	case "engines:list", "providers:list":
+	case "engines:list":
 		avail := agents.DetectEngines(nil)
 		return map[string]any{"engines": avail}, nil
+	case "providers:list":
+		avail := agents.DetectEngines(nil)
+		var provs []plugin.ProviderView
+		if s.Plugins != nil {
+			provs = s.Plugins.CachedProviders()
+		}
+		return map[string]any{"engines": avail, "providers": provs}, nil
 	default:
 		return map[string]any{}, nil
 	}
+}
+
+// skydivePluginGateway bridges LocalMCP's standalone Magpie provider plugin host (`internal/plugin`)
+// directly into Skydive (`internal/skydive.PluginGateway`) so vision & speech-transcription plugins
+// run in-process without requiring Magpie desktop to be installed or running.
+type skydivePluginGateway struct {
+	pm *plugin.Manager
+}
+
+func (g *skydivePluginGateway) Summary() skydive.PluginGatewaySummary {
+	var sum skydive.PluginGatewaySummary
+	if g == nil || g.pm == nil {
+		return sum
+	}
+	provs := g.pm.CachedProviders()
+	sum.InstalledProviders = len(provs)
+	for _, p := range provs {
+		if !p.SignedIn {
+			continue
+		}
+		sum.SignedInProviders++
+		sum.ProviderNames = append(sum.ProviderNames, cmpStr(p.Name, p.ID))
+		for _, m := range p.Models {
+			switch m.Kind {
+			case "transcription":
+				sum.TranscribeModels++
+				if sum.DefaultASRModel == "" {
+					sum.DefaultASRModel = m.FullID
+				}
+			case "chat":
+				if m.Image && m.ToolCall {
+					sum.VisionModels++
+					if sum.DefaultVisionModel == "" {
+						sum.DefaultVisionModel = m.FullID
+					}
+				}
+			}
+		}
+	}
+	return sum
+}
+
+func (g *skydivePluginGateway) Models(ctx context.Context, refresh bool) ([]skydive.PluginModelInfo, error) {
+	if g == nil || g.pm == nil {
+		return nil, nil
+	}
+	provs, err := g.pm.Providers(ctx, refresh)
+	out := make([]skydive.PluginModelInfo, 0)
+	for _, p := range provs {
+		if !p.SignedIn {
+			continue
+		}
+		for _, m := range p.Models {
+			out = append(out, skydive.PluginModelInfo{
+				ID:           m.FullID,
+				Provider:     p.ID,
+				ProviderName: cmpStr(p.Name, p.ID),
+				ModelID:      m.ID,
+				Label:        cmpStr(m.Name, m.ID),
+				Kind:         m.Kind,
+				Vision:       m.Image,
+				Tools:        m.ToolCall,
+				Free:         m.Free,
+			})
+		}
+	}
+	return out, err
+}
+
+func (g *skydivePluginGateway) ServesModel(model string) bool {
+	if g == nil || g.pm == nil {
+		return false
+	}
+	return g.pm.ServesModel(model)
+}
+
+func (g *skydivePluginGateway) ChatCompletions(ctx context.Context, payload map[string]any, account string) ([]byte, int, error) {
+	return g.pm.ChatCompletions(ctx, payload, account)
+}
+
+func (g *skydivePluginGateway) AudioTranscriptions(ctx context.Context, model, language, account string, wav []byte) (string, error) {
+	return g.pm.AudioTranscriptions(ctx, model, language, account, wav)
+}
+
+func cmpStr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
 }

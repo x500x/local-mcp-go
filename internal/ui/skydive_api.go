@@ -43,22 +43,31 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 
 	case r.Method == http.MethodGet && p == "/api/ui/skydive/models":
 		baseURL := cmp.Or(strings.TrimSpace(r.URL.Query().Get("baseUrl")), st.SkydiveBaseURL, skydive.DefaultMagpieGateway)
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()
-		ok, models, err := skydive.ProbeLocalMagpie(ctx, baseURL, st.SkydiveAPIKey)
+		gwOK, plugOK, visionModels, transModels, err := u.skydive.DiscoverModels(ctx, baseURL, st.SkydiveAPIKey)
 		errStr := ""
 		if err != nil {
 			errStr = err.Error()
 		}
-		if models == nil {
-			models = []skydive.ModelOption{}
+		if visionModels == nil {
+			visionModels = []skydive.ModelOption{}
 		}
+		if transModels == nil {
+			transModels = []skydive.ModelOption{}
+		}
+		snap := u.skydive.Status(ctx)
 		core.SendJSON(w, http.StatusOK, map[string]any{
-			"ok":        true,
-			"baseUrl":   baseURL,
-			"reachable": ok,
-			"models":    models,
-			"error":     errStr,
+			"ok":               true,
+			"baseUrl":          baseURL,
+			"reachable":        gwOK || plugOK,
+			"gatewayReachable": gwOK,
+			"pluginReady":      plugOK,
+			"pluginProviders":  snap.PluginProviders,
+			"standaloneMode":   snap.StandaloneMode,
+			"models":           visionModels,
+			"transcribeModels": transModels,
+			"error":            errStr,
 		}, nil)
 		return true
 

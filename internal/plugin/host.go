@@ -33,14 +33,18 @@ type ToolMeta struct {
 
 // LoadedPlugin summarizes one plugin loaded by the JS host subprocess.
 type LoadedPlugin struct {
-	Spec          string     `json:"spec"`
-	Name          string     `json:"name,omitempty"`
-	Version       string     `json:"version,omitempty"`
-	Description   string     `json:"description,omitempty"`
-	ReadsSkills   bool       `json:"readsSkills,omitempty"`
-	HasMiddleware bool       `json:"hasMiddleware,omitempty"`
-	Tools         []ToolMeta `json:"tools,omitempty"`
-	Error         string     `json:"error,omitempty"`
+	Spec                 string            `json:"spec"`
+	Name                 string            `json:"name,omitempty"`
+	Version              string            `json:"version,omitempty"`
+	Description          string            `json:"description,omitempty"`
+	Icon                 string            `json:"icon,omitempty"`
+	ReadsSkills          bool              `json:"readsSkills,omitempty"`
+	HasMiddleware        bool              `json:"hasMiddleware,omitempty"`
+	HasGatewayMiddleware bool              `json:"hasGatewayMiddleware,omitempty"`
+	Provides             []string          `json:"provides,omitempty"`
+	ServedBy             map[string]string `json:"servedBy,omitempty"`
+	Tools                []ToolMeta        `json:"tools,omitempty"`
+	Error                string            `json:"error,omitempty"`
 }
 
 // ToolSkill represents a host SKILL.md entry passed to a plugin that declared `"skills:read"`.
@@ -70,12 +74,14 @@ type rpcError struct {
 }
 
 type rpcEnvelope struct {
-	ID      *int64          `json:"id,omitempty"`
-	Event   string          `json:"event,omitempty"`
-	Level   string          `json:"level,omitempty"`
-	Message string          `json:"message,omitempty"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *rpcError       `json:"error,omitempty"`
+	ID       *int64          `json:"id,omitempty"`
+	Event    string          `json:"event,omitempty"`
+	Level    string          `json:"level,omitempty"`
+	Message  string          `json:"message,omitempty"`
+	Provider string          `json:"provider,omitempty"`
+	Account  string          `json:"account,omitempty"`
+	Result   json.RawMessage `json:"result,omitempty"`
+	Error    *rpcError       `json:"error,omitempty"`
 }
 
 type pendingCall struct {
@@ -83,15 +89,27 @@ type pendingCall struct {
 	err error
 }
 
+// HostLoadConfig bundles configuration passed to the JS host `load` RPC.
+type HostLoadConfig struct {
+	AuthPath        string
+	GlobalConfig    map[string]any
+	Prefer          map[string]string
+	ProviderOptions map[string]map[string]bool
+}
+
 // Host manages the single out-of-process Node.js/Bun plugin runner over stdin/stdout JSON-RPC.
 type Host struct {
-	runtimeDir  string
-	workDir     string
-	hideWindows func() bool
-	onLog       func(level, msg string)
+	runtimeDir    string
+	workDir       string
+	hideWindows   func() bool
+	onLog         func(level, msg string)
+	onAuthChanged func(provider, account string)
 
 	mu         sync.Mutex
+	closed     atomic.Bool
 	cmd        *exec.Cmd
+	procTree   *core.ProcTree
+	doneCh     chan struct{}
 	stdin      io.WriteCloser
 	runtimeBin string
 	nextID     atomic.Int64
@@ -147,6 +165,9 @@ func lookupToolBinary(base string) string {
 }
 
 func (h *Host) ensureStartedLocked() error {
+	if h.closed.Load() {
+		return errors.New("plugin host is closed")
+	}
 	if h.cmd != nil && h.stdin != nil {
 		return nil
 	}
@@ -178,6 +199,7 @@ func (h *Host) ensureStartedLocked() error {
 	if hide {
 		core.HideWindow(cmd)
 	}
+	core.PrepareProcTree(cmd)
 
 	inPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -195,11 +217,15 @@ func (h *Host) ensureStartedLocked() error {
 		return err
 	}
 
+	pt := core.AttachProcTree(cmd)
+	doneCh := make(chan struct{})
 	h.cmd = cmd
+	h.procTree = pt
+	h.doneCh = doneCh
 	h.stdin = inPipe
 	h.runtimeBin = rtName
 
-	go h.readStdout(cmd, outPipe)
+	go h.readStdout(cmd, pt, doneCh, outPipe)
 	go h.drainStderr(errPipe)
 	return nil
 }
@@ -215,7 +241,8 @@ func (h *Host) drainStderr(r io.Reader) {
 	}
 }
 
-func (h *Host) readStdout(cmd *exec.Cmd, r io.Reader) {
+func (h *Host) readStdout(cmd *exec.Cmd, pt *core.ProcTree, doneCh chan struct{}, r io.Reader) {
+	defer close(doneCh)
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), maxWireLineBytes+1024)
 	for sc.Scan() {
@@ -230,6 +257,8 @@ func (h *Host) readStdout(cmd *exec.Cmd, r io.Reader) {
 		if env.ID == nil {
 			if env.Event == "log" && h.onLog != nil && env.Message != "" {
 				h.onLog(env.Level, env.Message)
+			} else if env.Event == "auth" && h.onAuthChanged != nil && !h.closed.Load() {
+				go h.onAuthChanged(env.Provider, env.Account)
 			}
 			continue
 		}
@@ -249,10 +278,15 @@ func (h *Host) readStdout(cmd *exec.Cmd, r io.Reader) {
 		}
 	}
 	_ = cmd.Wait()
+	if pt != nil {
+		pt.Close()
+	}
 
 	h.mu.Lock()
 	if h.cmd == cmd {
 		h.cmd = nil
+		h.procTree = nil
+		h.doneCh = nil
 		h.stdin = nil
 	}
 	h.mu.Unlock()
@@ -265,21 +299,40 @@ func (h *Host) readStdout(cmd *exec.Cmd, r io.Reader) {
 	h.pendingMu.Unlock()
 }
 
-// Stop terminates the running JS plugin host subprocess if active.
+// Stop terminates the running JS plugin host subprocess tree if active and waits for exit.
 func (h *Host) Stop() {
 	h.mu.Lock()
 	cmd := h.cmd
+	pt := h.procTree
+	doneCh := h.doneCh
 	in := h.stdin
 	h.cmd = nil
+	h.procTree = nil
+	h.doneCh = nil
 	h.stdin = nil
 	h.mu.Unlock()
 
 	if in != nil {
 		_ = in.Close()
 	}
+	if pt != nil {
+		pt.Kill()
+	}
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
+	if doneCh != nil {
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// Close permanently shuts down the plugin Host and prevents subsequent respawns.
+func (h *Host) Close() {
+	h.closed.Store(true)
+	h.Stop()
 }
 
 // Call executes a JSON-RPC call on the JS plugin host, starting it on demand and sending `abort` if ctx cancels.
@@ -347,8 +400,19 @@ func (h *Host) Call(ctx context.Context, method string, params any, dst any) err
 	}
 }
 
-// Load instructs the JS host to load the given active plugin entries and returns their discovered tools & hooks.
-func (h *Host) Load(ctx context.Context, items []hostLoadItem, globalCfg map[string]any) ([]LoadedPlugin, error) {
+// Running reports whether the JS plugin host subprocess is currently running.
+func (h *Host) Running() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	ok := h.cmd != nil && h.stdin != nil
+	h.mu.Unlock()
+	return ok
+}
+
+// Load instructs the JS host to load the given active plugin entries and returns their discovered tools, providers & hooks.
+func (h *Host) Load(ctx context.Context, items []hostLoadItem, cfg HostLoadConfig) ([]LoadedPlugin, error) {
 	if len(items) == 0 {
 		h.Stop()
 		return nil, nil
@@ -359,10 +423,13 @@ func (h *Host) Load(ctx context.Context, items []hostLoadItem, globalCfg map[str
 		Loaded []LoadedPlugin `json:"loaded"`
 	}
 	err := h.Call(cctx, "load", map[string]any{
-		"lineMax":   maxWireLineBytes,
-		"directory": h.workDir,
-		"config":    globalCfg,
-		"plugins":   items,
+		"lineMax":         maxWireLineBytes,
+		"directory":       h.workDir,
+		"authPath":        cfg.AuthPath,
+		"config":          cfg.GlobalConfig,
+		"prefer":          cfg.Prefer,
+		"providerOptions": cfg.ProviderOptions,
+		"plugins":         items,
 	}, &resp)
 	if err != nil {
 		return nil, err
