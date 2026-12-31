@@ -1287,9 +1287,16 @@ func (h *winHost) playWAVWithRMS(ctx context.Context, gen uint64, wav []byte) bo
 	return ctx.Err() == nil
 }
 
-// localOfflineTranscribeWAV transcribes a 16 kHz PCM WAV using Windows built-in System.Speech.Recognition
-// when the configured LLM gateway does not expose /v1/audio/transcriptions.
+// localOfflineTranscribeWAV transcribes a 16 kHz PCM WAV using built-in Sherpa-ONNX neural models first
+// (or legacy Windows System.Speech.Recognition only as a last-resort fallback).
 func localOfflineTranscribeWAV(ctx context.Context, wav []byte, language string) (string, error) {
+	if IsLocalNeuralASRReady() {
+		if pcm, sr, ch, bps, err := parseWAVPCM16(wav); err == nil && sr > 0 && ch == 1 && bps == 16 {
+			if txt, _, _ := sherpaRecognizePCM16K(pcm, sr); txt != "" {
+				return txt, nil
+			}
+		}
+	}
 	ps, err := exec.LookPath("powershell.exe")
 	if err != nil {
 		return "", err

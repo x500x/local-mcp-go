@@ -42,6 +42,7 @@ type HUDState struct {
 	StatusLabel      string  `json:"statusLabel"`
 	ActionLabel      string  `json:"actionLabel,omitempty"`
 	ModelReply       string  `json:"modelReply,omitempty"`
+	LivePartial      string  `json:"livePartial,omitempty"`
 	LastHeardSummary string  `json:"lastHeard,omitempty"`
 	VoiceLockActive  bool    `json:"voiceLockActive"`
 	VoiceSimilarity  float64 `json:"voiceSimilarity,omitempty"`
@@ -154,6 +155,7 @@ func (m *Manager) computeHUDStateLocked(cfg Settings) HUDState {
 		StatusLabel:      status,
 		ActionLabel:      actionLbl,
 		ModelReply:       m.hudReply,
+		LivePartial:      m.livePartial,
 		LastHeardSummary: m.lastHeard,
 		VoiceLockActive:  lockActive,
 		VoiceSimilarity:  voiceSim,
@@ -194,6 +196,9 @@ func (m *Manager) syncHUD(levelOnly bool) {
 	}
 	m.mu.Unlock()
 
+	if !levelOnly && st.Visible {
+		PrewarmLocalNeuralASR()
+	}
 	hostUpdateHUD(st, m.HandleHUDAction, m.SubmitHUDText)
 }
 

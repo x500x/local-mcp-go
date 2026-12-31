@@ -342,7 +342,13 @@ export async function StandaloneBuddyPlugin(input) {
 	if len(skydiveModelsResp.Models) != 1 || skydiveModelsResp.Models[0].ID != "sbuddy/sb-vision-flash" || skydiveModelsResp.Models[0].Source != "builtin-plugin" {
 		t.Fatalf("expected sbuddy/sb-vision-flash from builtin-plugin, got %+v", skydiveModelsResp.Models)
 	}
-	if len(skydiveModelsResp.TranscribeModels) != 1 || skydiveModelsResp.TranscribeModels[0].ID != "sbuddy/sb-transcribe" || skydiveModelsResp.TranscribeModels[0].Source != "builtin-plugin" {
+	foundPluginASR := false
+	for _, tm := range skydiveModelsResp.TranscribeModels {
+		if tm.ID == "sbuddy/sb-transcribe" && tm.Source == "builtin-plugin" {
+			foundPluginASR = true
+		}
+	}
+	if !foundPluginASR {
 		t.Fatalf("expected sbuddy/sb-transcribe from builtin-plugin, got %+v", skydiveModelsResp.TranscribeModels)
 	}
 

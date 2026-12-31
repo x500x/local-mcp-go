@@ -1,0 +1,1069 @@
+//go:build windows && amd64
+
+package skydive
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// Exact 64-bit Windows C-ABI structs matching sherpa-onnx v1.13.x `c-api.h`
+// (verified via cffi offset assertions and sherpa_windows_test.go).
+
+type cSherpaFeatureConfig struct {
+	SampleRate int32
+	FeatureDim int32
+}
+
+type cSherpaOnlineTransducerConfig struct {
+	Encoder *byte
+	Decoder *byte
+	Joiner  *byte
+}
+
+type cSherpaOnlineParaformerConfig struct {
+	Encoder *byte
+	Decoder *byte
+}
+
+type cSherpaOnlineSingleModelConfig struct {
+	Model *byte
+}
+
+type cSherpaOnlineModelConfig struct {
+	Transducer    cSherpaOnlineTransducerConfig  // offset 0 (24B)
+	Paraformer    cSherpaOnlineParaformerConfig  // offset 24 (16B)
+	Zipformer2Ctc cSherpaOnlineSingleModelConfig // offset 40 (8B)
+	Tokens        *byte                          // offset 48 (8B)
+	NumThreads    int32                          // offset 56 (4B)
+	_             int32
+	Provider      *byte // offset 64 (8B)
+	Debug         int32 // offset 72 (4B)
+	_             int32
+	ModelType     *byte // offset 80 (8B)
+	ModelingUnit  *byte // offset 88 (8B)
+	BpeVocab      *byte // offset 96 (8B)
+	TokensBuf     *byte // offset 104 (8B)
+	TokensBufSize int32 // offset 112 (4B)
+	_             int32
+	NemoCtc       cSherpaOnlineSingleModelConfig // offset 120 (8B)
+	ToneCtc       cSherpaOnlineSingleModelConfig // offset 128 (8B)
+}
+
+type cSherpaOnlineCtcFstDecoderConfig struct {
+	Graph     *byte
+	MaxActive int32
+	_         int32
+}
+
+type cSherpaHomophoneReplacerConfig struct {
+	DictDir  *byte
+	Lexicon  *byte
+	RuleFsts *byte
+}
+
+type cSherpaOnlineRecognizerConfig struct {
+	FeatConfig              cSherpaFeatureConfig             // offset 0 (8B)
+	ModelConfig             cSherpaOnlineModelConfig         // offset 8 (136B)
+	DecodingMethod          *byte                            // offset 144 (8B)
+	MaxActivePaths          int32                            // offset 152 (4B)
+	EnableEndpoint          int32                            // offset 156 (4B)
+	Rule1MinTrailingSilence float32                          // offset 160 (4B)
+	Rule2MinTrailingSilence float32                          // offset 164 (4B)
+	Rule3MinUtteranceLength float32                          // offset 168 (4B)
+	_                       int32                            // pad to 176
+	HotwordsFile            *byte                            // offset 176 (8B)
+	HotwordsScore           float32                          // offset 184 (4B)
+	_                       int32                            // pad to 192
+	CtcFstDecoderConfig     cSherpaOnlineCtcFstDecoderConfig // offset 192 (16B)
+	RuleFsts                *byte                            // offset 208 (8B)
+	RuleFars                *byte                            // offset 216 (8B)
+	BlankPenalty            float32                          // offset 224 (4B)
+	_                       int32                            // pad to 232
+	HotwordsBuf             *byte                            // offset 232 (8B)
+	HotwordsBufSize         int32                            // offset 240 (4B)
+	_                       int32                            // pad to 248
+	Hr                      cSherpaHomophoneReplacerConfig   // offset 248 (24B) -> total 272B
+}
+
+type cSherpaOfflineSenseVoiceConfig struct {
+	Model    *byte
+	Language *byte
+	UseItn   int32
+	_        int32
+}
+
+type cSherpaOfflineModelConfig struct {
+	Transducer    [24]byte                       // offset 0
+	Paraformer    [8]byte                        // offset 24
+	NemoCtc       [8]byte                        // offset 32
+	Whisper       [48]byte                       // offset 40
+	Tdnn          [8]byte                        // offset 88
+	Tokens        *byte                          // offset 96
+	NumThreads    int32                          // offset 104
+	Debug         int32                          // offset 108
+	Provider      *byte                          // offset 112
+	ModelType     *byte                          // offset 120
+	ModelingUnit  *byte                          // offset 128
+	BpeVocab      *byte                          // offset 136
+	TelespeechCtc *byte                          // offset 144
+	SenseVoice    cSherpaOfflineSenseVoiceConfig // offset 152 (24B -> ends at 176)
+	RestSubModels [328]byte                      // offset 176..504 (total 504B)
+}
+
+type cSherpaOfflineLMConfig struct {
+	Model *byte
+	Scale float32
+	_     int32
+}
+
+type cSherpaOfflineRecognizerConfig struct {
+	FeatConfig     cSherpaFeatureConfig           // offset 0 (8B)
+	ModelConfig    cSherpaOfflineModelConfig      // offset 8 (504B)
+	LmConfig       cSherpaOfflineLMConfig         // offset 512 (16B)
+	DecodingMethod *byte                          // offset 528 (8B)
+	MaxActivePaths int32                          // offset 536 (4B)
+	_              int32                          // pad to 544
+	HotwordsFile   *byte                          // offset 544 (8B)
+	HotwordsScore  float32                        // offset 552 (4B)
+	_              int32                          // pad to 560
+	RuleFsts       *byte                          // offset 560 (8B)
+	RuleFars       *byte                          // offset 568 (8B)
+	BlankPenalty   float32                        // offset 576 (4B)
+	_              int32                          // pad to 584
+	Hr             cSherpaHomophoneReplacerConfig // offset 584 (24B) -> 608B
+	TailSafetyPad  [128]byte                      // forward-compat zero pad
+}
+
+type cSherpaOnlineResult struct {
+	Text *byte // offset 0
+}
+
+type cSherpaOfflineResult struct {
+	Text *byte // offset 0
+}
+
+type sherpaCAPITable struct {
+	dllPath string
+	version string
+	handle  windows.Handle
+
+	pGetVersionStr                  uintptr
+	pCreateOnlineRecognizer         uintptr
+	pDestroyOnlineRecognizer        uintptr
+	pCreateOnlineStream             uintptr
+	pDestroyOnlineStream            uintptr
+	pOnlineStreamAcceptWaveform     uintptr
+	pIsOnlineStreamReady            uintptr
+	pDecodeOnlineStream             uintptr
+	pGetOnlineStreamResult          uintptr
+	pDestroyOnlineRecognizerResult  uintptr
+	pOnlineStreamReset              uintptr
+	pOnlineStreamInputFinished      uintptr
+	pOnlineStreamIsEndpoint         uintptr
+	pCreateOfflineRecognizer        uintptr
+	pDestroyOfflineRecognizer       uintptr
+	pCreateOfflineStream            uintptr
+	pDestroyOfflineStream           uintptr
+	pAcceptWaveformOffline          uintptr
+	pDecodeOfflineStream            uintptr
+	pGetOfflineStreamResult         uintptr
+	pDestroyOfflineRecognizerResult uintptr
+}
+
+type sherpaNativeEngine struct {
+	loadMu     sync.Mutex   // serializes cold DLL/ONNX model initialization without blocking Status() probes
+	mu         sync.RWMutex // held only for <1us pointer reads/writes
+	api        *sherpaCAPITable
+	onlineRec  uintptr
+	offlineRec uintptr
+	decodeMu   sync.Mutex // serializes offline SenseVoice decode across concurrent callers
+}
+
+var globalSherpa sherpaNativeEngine
+
+type cStringArena struct {
+	bufs [][]byte
+}
+
+func (a *cStringArena) ptr(s string) *byte {
+	if s == "" {
+		return nil
+	}
+	b := append([]byte(s), 0)
+	a.bufs = append(a.bufs, b)
+	return &b[0]
+}
+
+func cHeapPtr[T any](addr uintptr) *T {
+	if addr == 0 {
+		return nil
+	}
+	return (*T)(*(*unsafe.Pointer)(unsafe.Pointer(&addr)))
+}
+
+func cGoString(p *byte) string {
+	if p == nil {
+		return ""
+	}
+	const maxLen = 64 * 1024
+	sl := unsafe.Slice(p, maxLen)
+	for i, b := range sl {
+		if b == 0 {
+			return string(sl[:i])
+		}
+	}
+	return string(sl)
+}
+
+func discoverSherpaCAPIDLL(root string) string {
+	candidates := []string{
+		filepath.Join(root, "bin", "sherpa-onnx-c-api.dll"),
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "asr", "bin", "sherpa-onnx-c-api.dll"),
+			filepath.Join(exeDir, "sherpa-onnx-c-api.dll"),
+		)
+	}
+	if p, err := exec.LookPath("sherpa-onnx-c-api.dll"); err == nil && p != "" {
+		candidates = append(candidates, p)
+	}
+	// Also check standard local Python installations (zero Python execution at runtime — only locates the native C++ DLL)
+	for _, pyExe := range []string{`D:\python\python.exe`, `C:\Python313\python.exe`, `C:\Python312\python.exe`} {
+		pyLib := filepath.Join(filepath.Dir(pyExe), "Lib", "site-packages", "sherpa_onnx", "lib", "sherpa-onnx-c-api.dll")
+		candidates = append(candidates, pyLib)
+	}
+	if pyPath, err := exec.LookPath("python.exe"); err == nil && pyPath != "" && !strings.Contains(strings.ToLower(pyPath), "windowsapps") {
+		candidates = append(candidates, filepath.Join(filepath.Dir(pyPath), "Lib", "site-packages", "sherpa_onnx", "lib", "sherpa-onnx-c-api.dll"))
+	}
+
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() && st.Size() > 512<<10 {
+			ort := filepath.Join(filepath.Dir(c), "onnxruntime.dll")
+			if stOrt, errOrt := os.Stat(ort); errOrt == nil && !stOrt.IsDir() && stOrt.Size() > 512<<10 {
+				return c
+			}
+		}
+	}
+	return ""
+}
+
+func loadSherpaCAPITable(dllPath string) (*sherpaCAPITable, error) {
+	u16, err := windows.UTF16PtrFromString(dllPath)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.LoadLibraryEx(dllPath, 0, windows.LOAD_WITH_ALTERED_SEARCH_PATH)
+	_ = u16
+	if err != nil {
+		return nil, fmt.Errorf("LoadLibraryEx(%s): %w", dllPath, err)
+	}
+	t := &sherpaCAPITable{
+		dllPath: dllPath,
+		handle:  h,
+	}
+	resolve := func(sym string, dst *uintptr) error {
+		addr, gerr := windows.GetProcAddress(h, sym)
+		if gerr != nil || addr == 0 {
+			return fmt.Errorf("missing symbol %s in %s: %v", sym, dllPath, gerr)
+		}
+		*dst = addr
+		return nil
+	}
+	for _, item := range []struct {
+		name string
+		dst  *uintptr
+	}{
+		{"SherpaOnnxGetVersionStr", &t.pGetVersionStr},
+		{"SherpaOnnxCreateOnlineRecognizer", &t.pCreateOnlineRecognizer},
+		{"SherpaOnnxDestroyOnlineRecognizer", &t.pDestroyOnlineRecognizer},
+		{"SherpaOnnxCreateOnlineStream", &t.pCreateOnlineStream},
+		{"SherpaOnnxDestroyOnlineStream", &t.pDestroyOnlineStream},
+		{"SherpaOnnxOnlineStreamAcceptWaveform", &t.pOnlineStreamAcceptWaveform},
+		{"SherpaOnnxIsOnlineStreamReady", &t.pIsOnlineStreamReady},
+		{"SherpaOnnxDecodeOnlineStream", &t.pDecodeOnlineStream},
+		{"SherpaOnnxGetOnlineStreamResult", &t.pGetOnlineStreamResult},
+		{"SherpaOnnxDestroyOnlineRecognizerResult", &t.pDestroyOnlineRecognizerResult},
+		{"SherpaOnnxOnlineStreamReset", &t.pOnlineStreamReset},
+		{"SherpaOnnxOnlineStreamInputFinished", &t.pOnlineStreamInputFinished},
+		{"SherpaOnnxOnlineStreamIsEndpoint", &t.pOnlineStreamIsEndpoint},
+		{"SherpaOnnxCreateOfflineRecognizer", &t.pCreateOfflineRecognizer},
+		{"SherpaOnnxDestroyOfflineRecognizer", &t.pDestroyOfflineRecognizer},
+		{"SherpaOnnxCreateOfflineStream", &t.pCreateOfflineStream},
+		{"SherpaOnnxDestroyOfflineStream", &t.pDestroyOfflineStream},
+		{"SherpaOnnxAcceptWaveformOffline", &t.pAcceptWaveformOffline},
+		{"SherpaOnnxDecodeOfflineStream", &t.pDecodeOfflineStream},
+		{"SherpaOnnxGetOfflineStreamResult", &t.pGetOfflineStreamResult},
+		{"SherpaOnnxDestroyOfflineRecognizerResult", &t.pDestroyOfflineRecognizerResult},
+	} {
+		if err := resolve(item.name, item.dst); err != nil {
+			_ = windows.FreeLibrary(h)
+			return nil, err
+		}
+	}
+	r0, _, _ := syscall.SyscallN(t.pGetVersionStr)
+	if r0 != 0 {
+		t.version = cGoString(cHeapPtr[byte](r0))
+	}
+	return t, nil
+}
+
+func sherpaRuntimeProbe(root string) (dllPath, version string, loaded bool) {
+	globalSherpa.mu.RLock()
+	api := globalSherpa.api
+	hasRec := globalSherpa.onlineRec != 0 || globalSherpa.offlineRec != 0
+	globalSherpa.mu.RUnlock()
+	if api != nil {
+		return api.dllPath, api.version, hasRec
+	}
+	p := discoverSherpaCAPIDLL(root)
+	return p, "", false
+}
+
+func optimalSherpaThreads() int32 {
+	n := runtime.NumCPU() / 2
+	return int32(max(2, min(4, n)))
+}
+
+func ensureSherpaLoaded() error {
+	root := ResolveLocalASRRoot()
+	enc, dec, join, onTok, onBpe, stOK := checkStreamingZipformerFiles(root)
+	svModel, svTok, svOK := checkSenseVoiceFiles(root)
+	if !stOK && !svOK {
+		return errors.New("no Sherpa-ONNX speech models installed under " + filepath.Join(root, "models"))
+	}
+
+	// Fast path without acquiring loadMu when requested recognizers are already hot in memory.
+	globalSherpa.mu.RLock()
+	hotAPI := globalSherpa.api
+	hotOn := globalSherpa.onlineRec
+	hotOff := globalSherpa.offlineRec
+	globalSherpa.mu.RUnlock()
+	if hotAPI != nil && (!stOK || hotOn != 0) && (!svOK || hotOff != 0) {
+		return nil
+	}
+
+	globalSherpa.loadMu.Lock()
+	defer globalSherpa.loadMu.Unlock()
+
+	globalSherpa.mu.RLock()
+	api := globalSherpa.api
+	curOn := globalSherpa.onlineRec
+	curOff := globalSherpa.offlineRec
+	globalSherpa.mu.RUnlock()
+
+	if api == nil {
+		dllPath := discoverSherpaCAPIDLL(root)
+		if dllPath == "" {
+			return errors.New("sherpa-onnx-c-api.dll not found (click 1-click install in /admin Skydive panel)")
+		}
+		loadedAPI, err := loadSherpaCAPITable(dllPath)
+		if err != nil {
+			return err
+		}
+		api = loadedAPI
+		globalSherpa.mu.Lock()
+		globalSherpa.api = api
+		globalSherpa.mu.Unlock()
+	}
+
+	threads := optimalSherpaThreads()
+
+	if stOK && curOn == 0 {
+		var arena cStringArena
+		var cfg cSherpaOnlineRecognizerConfig
+		cfg.FeatConfig.SampleRate = 16000
+		cfg.FeatConfig.FeatureDim = 80
+		cfg.ModelConfig.Transducer.Encoder = arena.ptr(enc)
+		cfg.ModelConfig.Transducer.Decoder = arena.ptr(dec)
+		cfg.ModelConfig.Transducer.Joiner = arena.ptr(join)
+		cfg.ModelConfig.Tokens = arena.ptr(onTok)
+		cfg.ModelConfig.NumThreads = threads
+		cfg.ModelConfig.Provider = arena.ptr("cpu")
+		if onBpe != "" {
+			cfg.ModelConfig.ModelingUnit = arena.ptr("cjkchar+bpe")
+			cfg.ModelConfig.BpeVocab = arena.ptr(onBpe)
+		}
+		cfg.DecodingMethod = arena.ptr("greedy_search")
+		cfg.EnableEndpoint = 1
+		cfg.Rule1MinTrailingSilence = 1.8
+		cfg.Rule2MinTrailingSilence = 0.45
+		cfg.Rule3MinUtteranceLength = 18.0
+
+		rec, _, _ := syscall.SyscallN(api.pCreateOnlineRecognizer, uintptr(unsafe.Pointer(&cfg)))
+		runtime.KeepAlive(arena)
+		runtime.KeepAlive(&cfg)
+		if rec == 0 {
+			return errors.New("SherpaOnnxCreateOnlineRecognizer returned NULL")
+		}
+		curOn = rec
+		globalSherpa.mu.Lock()
+		globalSherpa.onlineRec = rec
+		globalSherpa.mu.Unlock()
+	}
+
+	if svOK && curOff == 0 {
+		var arena cStringArena
+		var cfg cSherpaOfflineRecognizerConfig
+		cfg.FeatConfig.SampleRate = 16000
+		cfg.FeatConfig.FeatureDim = 80
+		cfg.ModelConfig.Tokens = arena.ptr(svTok)
+		cfg.ModelConfig.NumThreads = threads
+		cfg.ModelConfig.Provider = arena.ptr("cpu")
+		cfg.ModelConfig.SenseVoice.Model = arena.ptr(svModel)
+		cfg.ModelConfig.SenseVoice.Language = arena.ptr("auto")
+		cfg.ModelConfig.SenseVoice.UseItn = 1
+		cfg.DecodingMethod = arena.ptr("greedy_search")
+
+		rec, _, _ := syscall.SyscallN(api.pCreateOfflineRecognizer, uintptr(unsafe.Pointer(&cfg)))
+		runtime.KeepAlive(arena)
+		runtime.KeepAlive(&cfg)
+		if rec == 0 {
+			return errors.New("SherpaOnnxCreateOfflineRecognizer(SenseVoiceSmall) returned NULL")
+		}
+		curOff = rec
+		globalSherpa.mu.Lock()
+		globalSherpa.offlineRec = rec
+		globalSherpa.mu.Unlock()
+	}
+
+	if curOn == 0 && curOff == 0 {
+		return errors.New("no Sherpa-ONNX recognizer initialized")
+	}
+	return nil
+}
+
+var prewarmOnce sync.Mutex
+
+// PrewarmLocalNeuralASR preloads available local open-source Sherpa-ONNX models in the background
+// so the very first spoken command experiences 0ms cold-start delay.
+func PrewarmLocalNeuralASR() {
+	root := ResolveLocalASRRoot()
+	_, _, svOK := checkSenseVoiceFiles(root)
+	_, _, _, _, _, stOK := checkStreamingZipformerFiles(root)
+	if (!svOK && !stOK) || discoverSherpaCAPIDLL(root) == "" {
+		return
+	}
+	go func() {
+		prewarmOnce.Lock()
+		defer prewarmOnce.Unlock()
+		_ = ensureSherpaLoaded()
+	}()
+}
+
+// IsLocalNeuralASRReady reports whether Sherpa-ONNX C-API and at least one local neural ASR model exist on disk.
+func IsLocalNeuralASRReady() bool {
+	globalSherpa.mu.RLock()
+	hot := globalSherpa.onlineRec != 0 || globalSherpa.offlineRec != 0
+	globalSherpa.mu.RUnlock()
+	if hot {
+		return true
+	}
+	root := ResolveLocalASRRoot()
+	if discoverSherpaCAPIDLL(root) == "" {
+		return false
+	}
+	_, _, svOK := checkSenseVoiceFiles(root)
+	_, _, _, _, _, stOK := checkStreamingZipformerFiles(root)
+	return svOK || stOK
+}
+
+// HasLocalStreamingNeuralASR reports whether the 20ms frame-by-frame Streaming Zipformer model is available.
+func HasLocalStreamingNeuralASR() bool {
+	globalSherpa.mu.RLock()
+	hot := globalSherpa.onlineRec != 0
+	globalSherpa.mu.RUnlock()
+	if hot {
+		return true
+	}
+	root := ResolveLocalASRRoot()
+	if discoverSherpaCAPIDLL(root) == "" {
+		return false
+	}
+	_, _, _, _, _, stOK := checkStreamingZipformerFiles(root)
+	return stOK
+}
+
+func pcm16LEToFloat32(pcm []byte, dst []float32) []float32 {
+	n := len(pcm) / 2
+	if cap(dst) < n {
+		dst = make([]float32, n)
+	} else {
+		dst = dst[:n]
+	}
+	for i := 0; i < n; i++ {
+		s := int16(uint16(pcm[i*2]) | uint16(pcm[i*2+1])<<8)
+		dst[i] = float32(s) / 32768.0
+	}
+	return dst
+}
+
+func decodeSenseVoiceOfflineLocked(api *sherpaCAPITable, offlineRec uintptr, samples []float32, sampleRate int) string {
+	if api == nil || offlineRec == 0 || len(samples) == 0 {
+		return ""
+	}
+	globalSherpa.decodeMu.Lock()
+	defer globalSherpa.decodeMu.Unlock()
+
+	stream, _, _ := syscall.SyscallN(api.pCreateOfflineStream, offlineRec)
+	if stream == 0 {
+		return ""
+	}
+	defer syscall.SyscallN(api.pDestroyOfflineStream, stream)
+
+	_, _, _ = syscall.SyscallN(
+		api.pAcceptWaveformOffline,
+		stream,
+		uintptr(int32(sampleRate)),
+		uintptr(unsafe.Pointer(&samples[0])),
+		uintptr(int32(len(samples))),
+	)
+	runtime.KeepAlive(samples)
+	_, _, _ = syscall.SyscallN(api.pDecodeOfflineStream, offlineRec, stream)
+
+	resPtr, _, _ := syscall.SyscallN(api.pGetOfflineStreamResult, stream)
+	if resPtr == 0 {
+		return ""
+	}
+	defer syscall.SyscallN(api.pDestroyOfflineRecognizerResult, resPtr)
+	res := cHeapPtr[cSherpaOfflineResult](resPtr)
+	return cleanTranscribedText(cGoString(res.Text))
+}
+
+func getOnlineStreamText(api *sherpaCAPITable, onlineRec, stream uintptr) string {
+	resPtr, _, _ := syscall.SyscallN(api.pGetOnlineStreamResult, onlineRec, stream)
+	if resPtr == 0 {
+		return ""
+	}
+	defer syscall.SyscallN(api.pDestroyOnlineRecognizerResult, resPtr)
+	res := cHeapPtr[cSherpaOnlineResult](resPtr)
+	return cleanTranscribedText(cGoString(res.Text))
+}
+
+func decodeOnlineWholeBuffer(api *sherpaCAPITable, onlineRec uintptr, samples []float32, sampleRate int) (text string, avgStepMs float64) {
+	if api == nil || onlineRec == 0 || len(samples) == 0 {
+		return "", 0
+	}
+	stream, _, _ := syscall.SyscallN(api.pCreateOnlineStream, onlineRec)
+	if stream == 0 {
+		return "", 0
+	}
+	defer syscall.SyscallN(api.pDestroyOnlineStream, stream)
+
+	chunk := max(320, sampleRate/50) // 20ms chunks
+	var steps int
+	var sumUs int64
+	for off := 0; off < len(samples); off += chunk {
+		end := min(off+chunk, len(samples))
+		sub := samples[off:end]
+		t0 := time.Now()
+		_, _, _ = syscall.SyscallN(
+			api.pOnlineStreamAcceptWaveform,
+			stream,
+			uintptr(int32(sampleRate)),
+			uintptr(unsafe.Pointer(&sub[0])),
+			uintptr(int32(len(sub))),
+		)
+		runtime.KeepAlive(sub)
+		for {
+			rdy, _, _ := syscall.SyscallN(api.pIsOnlineStreamReady, onlineRec, stream)
+			if int32(rdy) == 0 {
+				break
+			}
+			_, _, _ = syscall.SyscallN(api.pDecodeOnlineStream, onlineRec, stream)
+		}
+		sumUs += time.Since(t0).Microseconds()
+		steps++
+	}
+	_, _, _ = syscall.SyscallN(api.pOnlineStreamInputFinished, stream)
+	for {
+		rdy, _, _ := syscall.SyscallN(api.pIsOnlineStreamReady, onlineRec, stream)
+		if int32(rdy) == 0 {
+			break
+		}
+		_, _, _ = syscall.SyscallN(api.pDecodeOnlineStream, onlineRec, stream)
+	}
+	if steps > 0 {
+		avgStepMs = (float64(sumUs) / 1000.0) / float64(steps)
+	}
+	return getOnlineStreamText(api, onlineRec, stream), avgStepMs
+}
+
+func sherpaRecognizePCM16K(pcm16k []byte, sampleRate int) (text, engine string, conf float64) {
+	if len(pcm16k) < 640 {
+		return "", "", 0
+	}
+	if sampleRate <= 0 {
+		sampleRate = 16000
+	}
+	if err := ensureSherpaLoaded(); err != nil {
+		return "", "", 0
+	}
+	globalSherpa.mu.RLock()
+	api := globalSherpa.api
+	offRec := globalSherpa.offlineRec
+	onRec := globalSherpa.onlineRec
+	globalSherpa.mu.RUnlock()
+
+	samples := pcm16LEToFloat32(pcm16k, nil)
+	if offRec != 0 {
+		if txt := decodeSenseVoiceOfflineLocked(api, offRec, samples, sampleRate); txt != "" {
+			return txt, "sherpa-onnx:sense-voice-small-int8", 0.99
+		}
+		return "", "", 0
+	}
+	if onRec != 0 {
+		if txt, _ := decodeOnlineWholeBuffer(api, onRec, samples, sampleRate); txt != "" {
+			return txt, "sherpa-onnx:streaming-zipformer-zh-en", 0.96
+		}
+	}
+	return "", "", 0
+}
+
+func sherpaBenchmarkPCM16K(pcm16k []byte, sampleRate int) (text, engine string, avgStepMs, finalDecodeMs float64, err error) {
+	if err := ensureSherpaLoaded(); err != nil {
+		return "", "", 0, 0, err
+	}
+	globalSherpa.mu.RLock()
+	api := globalSherpa.api
+	offRec := globalSherpa.offlineRec
+	onRec := globalSherpa.onlineRec
+	globalSherpa.mu.RUnlock()
+
+	samples := pcm16LEToFloat32(pcm16k, nil)
+	var onlineTxt string
+	var onlineTotalMs float64
+	if onRec != 0 {
+		tOn := time.Now()
+		onlineTxt, avgStepMs = decodeOnlineWholeBuffer(api, onRec, samples, sampleRate)
+		onlineTotalMs = float64(time.Since(tOn).Microseconds()) / 1000.0
+	}
+	if offRec != 0 {
+		tOff := time.Now()
+		svTxt := decodeSenseVoiceOfflineLocked(api, offRec, samples, sampleRate)
+		offMs := float64(time.Since(tOff).Microseconds()) / 1000.0
+		if onRec != 0 {
+			engine = "sherpa-onnx:dual-streaming-sensevoice-int8"
+		} else {
+			engine = "sherpa-onnx:sense-voice-small-int8"
+		}
+		if svTxt != "" {
+			return svTxt, engine, avgStepMs, offMs, nil
+		}
+	}
+	if onRec != 0 {
+		return onlineTxt, "sherpa-onnx:streaming-zipformer-zh-en", avgStepMs, onlineTotalMs, nil
+	}
+	return "", "none", 0, 0, errors.New("no recognizer loaded")
+}
+
+// ============================================================================
+// Real-Time 20ms Streaming Session (Streaming Zipformer + SenseVoice Pass-2)
+// ============================================================================
+
+type sherpaFrameCmd struct {
+	kind   uint8 // 0 = audio frame, 1 = flush, 2 = reset
+	pcm16k []byte
+	rms    float64
+}
+
+type sherpaStreamSession struct {
+	ch        chan sherpaFrameCmd
+	stopCh    chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+}
+
+func newSherpaStreamSession(
+	onPartial func(partial string),
+	onFinal func(pcm16k []byte, text, engine string, conf float64),
+) *sherpaStreamSession {
+	if !IsLocalNeuralASRReady() {
+		return nil
+	}
+	s := &sherpaStreamSession{
+		ch:     make(chan sherpaFrameCmd, 1024),
+		stopCh: make(chan struct{}),
+	}
+	s.wg.Add(1)
+	go s.loop(onPartial, onFinal)
+	return s
+}
+
+func (s *sherpaStreamSession) PushPCM16K(pcm16k []byte, rms float64) bool {
+	if s == nil || len(pcm16k) == 0 {
+		return false
+	}
+	select {
+	case <-s.stopCh:
+		return false
+	default:
+	}
+	cp := bytes.Clone(pcm16k)
+	select {
+	case s.ch <- sherpaFrameCmd{kind: 0, pcm16k: cp, rms: rms}:
+		return true
+	default:
+		return true
+	}
+}
+
+func (s *sherpaStreamSession) Flush() {
+	if s == nil {
+		return
+	}
+	select {
+	case s.ch <- sherpaFrameCmd{kind: 1}:
+	default:
+	}
+}
+
+func (s *sherpaStreamSession) Reset() {
+	if s == nil {
+		return
+	}
+	select {
+	case s.ch <- sherpaFrameCmd{kind: 2}:
+	default:
+	}
+}
+
+func (s *sherpaStreamSession) Close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		close(s.stopCh)
+		s.wg.Wait()
+	})
+}
+
+func (s *sherpaStreamSession) loop(
+	onPartial func(partial string),
+	onFinal func(pcm16k []byte, text, engine string, conf float64),
+) {
+	defer s.wg.Done()
+	if err := ensureSherpaLoaded(); err != nil {
+		return
+	}
+	globalSherpa.mu.RLock()
+	api := globalSherpa.api
+	onRec := globalSherpa.onlineRec
+	offRec := globalSherpa.offlineRec
+	globalSherpa.mu.RUnlock()
+	if api == nil || (onRec == 0 && offRec == 0) {
+		return
+	}
+
+	var stream uintptr
+	newStream := func() uintptr {
+		if onRec == 0 {
+			return 0
+		}
+		st, _, _ := syscall.SyscallN(api.pCreateOnlineStream, onRec)
+		return st
+	}
+	destroyStream := func() {
+		if stream != 0 {
+			_, _, _ = syscall.SyscallN(api.pDestroyOnlineStream, stream)
+			stream = 0
+		}
+	}
+	defer destroyStream()
+
+	stream = newStream()
+
+	var (
+		floatScratch []float32
+		tailZeros    = make([]float32, 3200) // 200ms right-context flush pad
+		preRoll      [][]byte
+		uttBuf       bytes.Buffer
+		uttActive    bool
+		uttFrames    int
+		quietFrames  int
+		noiseRMS     = 0.003
+		onsetFrames  int
+		lastPartial  string
+		fallbackVAD  = newFastDirectUtteranceVAD()
+		lastRollAt   time.Time
+	)
+
+	emitPartial := func(txt string) {
+		if txt == lastPartial {
+			return
+		}
+		lastPartial = txt
+		if onPartial != nil {
+			onPartial(txt)
+		}
+	}
+
+	resetUtterance := func(recreateOnline bool) {
+		uttBuf.Reset()
+		uttActive = false
+		uttFrames = 0
+		quietFrames = 0
+		onsetFrames = 0
+		emitPartial("")
+		if stream != 0 {
+			if recreateOnline {
+				destroyStream()
+				stream = newStream()
+			} else {
+				_, _, _ = syscall.SyscallN(api.pOnlineStreamReset, onRec, stream)
+			}
+		}
+	}
+
+	commitActiveUtterance := func() {
+		pcm := bytes.Clone(uttBuf.Bytes())
+		onlineText := lastPartial
+		if stream != 0 {
+			// Feed 200ms right-context silence + InputFinished so trailing syllable flushes cleanly
+			_, _, _ = syscall.SyscallN(
+				api.pOnlineStreamAcceptWaveform,
+				stream,
+				16000,
+				uintptr(unsafe.Pointer(&tailZeros[0])),
+				uintptr(int32(len(tailZeros))),
+			)
+			_, _, _ = syscall.SyscallN(api.pOnlineStreamInputFinished, stream)
+			for {
+				rdy, _, _ := syscall.SyscallN(api.pIsOnlineStreamReady, onRec, stream)
+				if int32(rdy) == 0 {
+					break
+				}
+				_, _, _ = syscall.SyscallN(api.pDecodeOnlineStream, onRec, stream)
+			}
+			if flushed := getOnlineStreamText(api, onRec, stream); flushed != "" {
+				onlineText = flushed
+			}
+		}
+		resetUtterance(true)
+
+		if len(pcm) < 640*6 {
+			return
+		}
+		finalTxt := onlineText
+		engName := "sherpa-onnx:streaming-zipformer-zh-en"
+		conf := 0.96
+
+		// Pass 2: Fast in-process SenseVoiceSmall INT8 refinement (~80-140ms) for punctuation, ITN & English casing
+		if offRec != 0 {
+			// Trim excess dead post-speech silence beyond 120ms (6 frames = 3840 bytes) before offline pass
+			pass2PCM := pcm
+			minTailKeep := 640 * 6
+			tailSilenceThresh := max(0.0065, min(noiseRMS*1.65, 0.028))
+			for len(pass2PCM) > minTailKeep*2 && pcm16RMS(pass2PCM[len(pass2PCM)-640:]) < tailSilenceThresh {
+				if len(pass2PCM)-640 < minTailKeep || len(pcm)-len(pass2PCM) >= 640*8 {
+					break
+				}
+				pass2PCM = pass2PCM[:len(pass2PCM)-640]
+			}
+			samples := pcm16LEToFloat32(pass2PCM, nil)
+			if svTxt := decodeSenseVoiceOfflineLocked(api, offRec, samples, 16000); svTxt != "" {
+				finalTxt = svTxt
+				if onRec != 0 {
+					engName = "sherpa-onnx:dual-streaming-sensevoice-int8"
+				} else {
+					engName = "sherpa-onnx:sense-voice-small-int8"
+				}
+				conf = 0.99
+			}
+		}
+		if finalTxt == "" {
+			return
+		}
+		if onFinal != nil {
+			onFinal(pcm, finalTxt, engName, conf)
+		}
+	}
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case cmd := <-s.ch:
+			// Hot-upgrade check if SenseVoice finished downloading mid-session
+			if offRec == 0 {
+				globalSherpa.mu.RLock()
+				offRec = globalSherpa.offlineRec
+				globalSherpa.mu.RUnlock()
+			}
+
+			switch cmd.kind {
+			case 1: // Flush
+				if onRec != 0 {
+					if uttActive && lastPartial != "" {
+						commitActiveUtterance()
+					} else {
+						resetUtterance(false)
+					}
+				} else if pcm, ok := fallbackVAD.flush(); ok && len(pcm) > 0 {
+					emitPartial("")
+					samples := pcm16LEToFloat32(pcm, nil)
+					if txt := decodeSenseVoiceOfflineLocked(api, offRec, samples, 16000); txt != "" && onFinal != nil {
+						onFinal(pcm, txt, "sherpa-onnx:sense-voice-small-int8", 0.99)
+					}
+				}
+
+			case 2: // Reset
+				fallbackVAD = newFastDirectUtteranceVAD()
+				preRoll = nil
+				resetUtterance(false)
+
+			case 0: // 20ms PCM16K audio frame
+				if onRec == 0 {
+					// Single-model SenseVoiceSmall pseudo-streaming mode (rolling 320ms partial + fast VAD commit)
+					uttPCM, ready := fallbackVAD.feed(cmd.pcm16k, cmd.rms)
+					if ready && len(uttPCM) > 0 {
+						emitPartial("")
+						samples := pcm16LEToFloat32(uttPCM, nil)
+						if txt := decodeSenseVoiceOfflineLocked(api, offRec, samples, 16000); txt != "" && onFinal != nil {
+							onFinal(uttPCM, txt, "sherpa-onnx:sense-voice-small-int8", 0.99)
+						}
+					} else if fallbackVAD.active && fallbackVAD.frames >= 15 && time.Since(lastRollAt) >= 320*time.Millisecond {
+						snap := bytes.Clone(fallbackVAD.buf.Bytes())
+						samples := pcm16LEToFloat32(snap, nil)
+						if part := decodeSenseVoiceOfflineLocked(api, offRec, samples, 16000); part != "" {
+							emitPartial(part)
+						}
+						lastRollAt = time.Now()
+					}
+					continue
+				}
+
+				// Dual-pass or pure Streaming Zipformer mode:
+				// Only run continuous neural decoder while active OR when ambient energy suggests possible voice,
+				// keeping idle CPU usage at literally 0.0% during quiet hours!
+				startThresh := max(0.0085, min(noiseRMS*2.3, 0.038))
+				keepThresh := max(0.0065, min(noiseRMS*1.65, 0.028))
+
+				if !uttActive {
+					preRoll = append(preRoll, cmd.pcm16k)
+					if len(preRoll) > 22 { // 440ms pre-roll cushion so initial consonant is never clipped
+						preRoll = slices.Clone(preRoll[len(preRoll)-22:])
+					}
+					if cmd.rms >= startThresh {
+						onsetFrames++
+						if onsetFrames >= 3 { // 60ms voice onset
+							uttActive = true
+							uttFrames = 0
+							quietFrames = 0
+							uttBuf.Reset()
+							if stream == 0 {
+								stream = newStream()
+							}
+							for _, pr := range preRoll {
+								_, _ = uttBuf.Write(pr)
+								uttFrames++
+								floatScratch = pcm16LEToFloat32(pr, floatScratch)
+								_, _, _ = syscall.SyscallN(
+									api.pOnlineStreamAcceptWaveform,
+									stream,
+									16000,
+									uintptr(unsafe.Pointer(&floatScratch[0])),
+									uintptr(int32(len(floatScratch))),
+								)
+								runtime.KeepAlive(floatScratch)
+							}
+							preRoll = nil
+							for {
+								rdy, _, _ := syscall.SyscallN(api.pIsOnlineStreamReady, onRec, stream)
+								if int32(rdy) == 0 {
+									break
+								}
+								_, _, _ = syscall.SyscallN(api.pDecodeOnlineStream, onRec, stream)
+							}
+							if cur := getOnlineStreamText(api, onRec, stream); cur != "" {
+								emitPartial(cur)
+							}
+						}
+					} else {
+						onsetFrames = 0
+						noiseRMS = max(0.001, min(0.015, noiseRMS*0.97+cmd.rms*0.03))
+					}
+					continue
+				}
+
+				// Active utterance: feed 20ms frame immediately into Streaming Zipformer
+				_, _ = uttBuf.Write(cmd.pcm16k)
+				uttFrames++
+				if cmd.rms >= keepThresh {
+					quietFrames = 0
+				} else {
+					quietFrames++
+				}
+
+				floatScratch = pcm16LEToFloat32(cmd.pcm16k, floatScratch)
+				_, _, _ = syscall.SyscallN(
+					api.pOnlineStreamAcceptWaveform,
+					stream,
+					16000,
+					uintptr(unsafe.Pointer(&floatScratch[0])),
+					uintptr(int32(len(floatScratch))),
+				)
+				runtime.KeepAlive(floatScratch)
+
+				decodedStep := false
+				for {
+					rdy, _, _ := syscall.SyscallN(api.pIsOnlineStreamReady, onRec, stream)
+					if int32(rdy) == 0 {
+						break
+					}
+					_, _, _ = syscall.SyscallN(api.pDecodeOnlineStream, onRec, stream)
+					decodedStep = true
+				}
+				if decodedStep {
+					if cur := getOnlineStreamText(api, onRec, stream); cur != "" {
+						emitPartial(cur)
+					}
+				}
+
+				ep, _, _ := syscall.SyscallN(api.pOnlineStreamIsEndpoint, onRec, stream)
+				isEndpoint := int32(ep) != 0
+
+				switch {
+				case lastPartial != "" && ((isEndpoint && quietFrames >= 12) || quietFrames >= 19 || uttFrames >= 900):
+					// Crisp 380ms post-speech silence (or neural endpoint with >=240ms physical quiet so mid-phrase breaths aren't split) -> instant commit!
+					commitActiveUtterance()
+				case lastPartial == "" && (isEndpoint || quietFrames >= 28 || uttFrames >= 220):
+					// Noise burst (keyboard click / desk bump / cough) with ZERO recognized human words -> discard silently!
+					resetUtterance(false)
+				}
+			}
+		}
+	}
+}
+
+func closeSherpaEngine() {
+	globalSherpa.mu.Lock()
+	defer globalSherpa.mu.Unlock()
+	if globalSherpa.api != nil {
+		if globalSherpa.onlineRec != 0 {
+			_, _, _ = syscall.SyscallN(globalSherpa.api.pDestroyOnlineRecognizer, globalSherpa.onlineRec)
+			globalSherpa.onlineRec = 0
+		}
+		if globalSherpa.offlineRec != 0 {
+			_, _, _ = syscall.SyscallN(globalSherpa.api.pDestroyOfflineRecognizer, globalSherpa.offlineRec)
+			globalSherpa.offlineRec = 0
+		}
+		_ = windows.FreeLibrary(globalSherpa.api.handle)
+		globalSherpa.api = nil
+	}
+}

@@ -1409,6 +1409,12 @@ func renderHUDSurfaceInternalBGRA(
 		liveText := "Listening"
 		textCol := color.NRGBA{R: 228, G: 228, B: 231, A: 245}
 		switch {
+		case strings.TrimSpace(st.LivePartial) != "":
+			liveText = strings.TrimSpace(st.LivePartial)
+			if runes := []rune(liveText); len(runes) > 20 {
+				liveText = "…" + string(runes[len(runes)-19:])
+			}
+			textCol = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
 		case st.Working && strings.TrimSpace(st.ActionLabel) != "":
 			liveText = strings.TrimSpace(st.ActionLabel)
 			textCol = color.NRGBA{R: 250, G: 250, B: 250, A: 255}

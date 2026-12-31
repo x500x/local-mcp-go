@@ -28,6 +28,13 @@ func SetOfflineTranscribeHookForTest(fn func(ctx context.Context, wav []byte) (s
 	offlineTranscribeHookMu.Unlock()
 }
 
+func hasOfflineTranscribeHookForTest() bool {
+	offlineTranscribeHookMu.RLock()
+	has := offlineTranscribeHook != nil
+	offlineTranscribeHookMu.RUnlock()
+	return has
+}
+
 type winASRDaemon struct {
 	mu          sync.Mutex
 	cmd         *exec.Cmd
@@ -242,6 +249,13 @@ func transcribeOfflineLocalWAV(ctx context.Context, wav []byte) (string, string,
 	offlineTranscribeHookMu.RUnlock()
 	if hook != nil {
 		return hook(ctx, wav)
+	}
+	if IsLocalNeuralASRReady() {
+		if pcm, sr, ch, bps, err := parseWAVPCM16(wav); err == nil && sr > 0 && ch == 1 && bps == 16 {
+			if txt, eng, conf := sherpaRecognizePCM16K(pcm, sr); txt != "" {
+				return txt, eng, conf
+			}
+		}
 	}
 	txt, eng, conf, _ := sharedWinASR.recognize(ctx, wav)
 	return txt, eng, conf

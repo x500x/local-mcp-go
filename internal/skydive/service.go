@@ -82,50 +82,51 @@ type Settings struct {
 
 // Snapshot represents the full observable state of the Skydive manager.
 type Snapshot struct {
-	Available          bool                `json:"available"`
-	WebRTCSupported    bool                `json:"webrtcSupported"`
-	Platform           string              `json:"platform"`
-	Seq                int64               `json:"seq"`
-	SessionID          string              `json:"sessionId,omitempty"`
-	State              string              `json:"state"`
-	Reason             string              `json:"reason,omitempty"`
-	Error              string              `json:"error,omitempty"`
-	Label              string              `json:"label,omitempty"`
-	Prompt             string              `json:"prompt,omitempty"`
-	LastHeard          string              `json:"lastHeard,omitempty"`
-	Voice              bool                `json:"voice"`
-	Muted              bool                `json:"muted"`
-	MicLevel           float64             `json:"micLevel"`
-	McpDirectReady     bool                `json:"mcpDirectReady"`
-	McpVoiceReady      bool                `json:"mcpVoiceReady"`
-	DirectVoice        bool                `json:"directVoice"`
-	QueuedUtterances   int                 `json:"queuedUtterances,omitempty"`
-	LatestUtteranceSeq int64               `json:"latestUtteranceSeq,omitempty"`
-	ModeHint           string              `json:"modeHint,omitempty"`
-	HUD                HUDState            `json:"hud"`
-	Voiceprint         VoiceprintStatus    `json:"voiceprint"`
-	AudioGuard         AudioGuardTelemetry `json:"audioGuard"`
-	MicHealth          MicHardwareHealth   `json:"micHealth"`
-	ActiveModel        string              `json:"activeModel,omitempty"`
-	ActiveMode         string              `json:"activeMode,omitempty"`
-	ActiveGateway      string              `json:"activeGateway,omitempty"`
-	ShowsDrawings      bool                `json:"showsDrawings"`
-	CircuitBreaker     bool                `json:"circuitBreaker"`
-	CircuitReason      string              `json:"circuitReason,omitempty"`
-	HumanYielding      bool                `json:"humanYielding"`
-	TapActive          bool                `json:"tapActive"`
-	ReviewMs           float64             `json:"reviewMs,omitempty"`
-	MemoryKept         bool                `json:"memoryKept"`
+	Available          bool                 `json:"available"`
+	WebRTCSupported    bool                 `json:"webrtcSupported"`
+	Platform           string               `json:"platform"`
+	Seq                int64                `json:"seq"`
+	SessionID          string               `json:"sessionId,omitempty"`
+	State              string               `json:"state"`
+	Reason             string               `json:"reason,omitempty"`
+	Error              string               `json:"error,omitempty"`
+	Label              string               `json:"label,omitempty"`
+	Prompt             string               `json:"prompt,omitempty"`
+	LastHeard          string               `json:"lastHeard,omitempty"`
+	Voice              bool                 `json:"voice"`
+	Muted              bool                 `json:"muted"`
+	MicLevel           float64              `json:"micLevel"`
+	McpDirectReady     bool                 `json:"mcpDirectReady"`
+	McpVoiceReady      bool                 `json:"mcpVoiceReady"`
+	DirectVoice        bool                 `json:"directVoice"`
+	QueuedUtterances   int                  `json:"queuedUtterances,omitempty"`
+	LatestUtteranceSeq int64                `json:"latestUtteranceSeq,omitempty"`
+	ModeHint           string               `json:"modeHint,omitempty"`
+	HUD                HUDState             `json:"hud"`
+	Voiceprint         VoiceprintStatus     `json:"voiceprint"`
+	AudioGuard         AudioGuardTelemetry  `json:"audioGuard"`
+	MicHealth          MicHardwareHealth    `json:"micHealth"`
+	ActiveModel        string               `json:"activeModel,omitempty"`
+	ActiveMode         string               `json:"activeMode,omitempty"`
+	ActiveGateway      string               `json:"activeGateway,omitempty"`
+	ShowsDrawings      bool                 `json:"showsDrawings"`
+	CircuitBreaker     bool                 `json:"circuitBreaker"`
+	CircuitReason      string               `json:"circuitReason,omitempty"`
+	HumanYielding      bool                 `json:"humanYielding"`
+	TapActive          bool                 `json:"tapActive"`
+	ReviewMs           float64              `json:"reviewMs,omitempty"`
+	MemoryKept         bool                 `json:"memoryKept"`
 	HideWindows        bool                 `json:"hideWindows"`
 	MagpieDetected     bool                 `json:"magpieDetected"`
 	StandaloneMode     string               `json:"standaloneMode,omitempty"` // "mcp_zero_config" | "builtin_plugin" | "custom_api" | "external_magpie"
 	PluginProviders    PluginGatewaySummary `json:"pluginProviders"`
+	LocalNeuralASR     LocalNeuralASRStatus `json:"localNeuralAsr"`
 	Settings           Settings             `json:"settings"`
-	Displays           []Display           `json:"displays"`
-	Grants             []string            `json:"grants"`
-	Steps              []StepLog           `json:"steps,omitempty"`
-	TypedHistory       []string            `json:"typedHistory,omitempty"`
-	UpdatedAt          string              `json:"updatedAt"`
+	Displays           []Display            `json:"displays"`
+	Grants             []string             `json:"grants"`
+	Steps              []StepLog            `json:"steps,omitempty"`
+	TypedHistory       []string             `json:"typedHistory,omitempty"`
+	UpdatedAt          string               `json:"updatedAt"`
 }
 
 // StartRequest specifies parameters for starting or continuing a Skydive task.
@@ -206,6 +207,8 @@ type Manager struct {
 	directMuted           bool
 	directVoiceTimer      *time.Timer
 	directVAD             *utteranceVAD
+	directSherpa          *sherpaStreamSession
+	livePartial           string
 	directUtteranceSeq    int64
 	directUtterances      []DirectUtterance
 
@@ -619,6 +622,29 @@ func (m *Manager) DiscoverModels(ctx context.Context, baseURL, apiKey string) (g
 	seenVision := map[string]bool{}
 	seenASR := map[string]bool{}
 
+	if asrSt := GetLocalNeuralASRStatus(); asrSt.RuntimeReady && (asrSt.StreamingInstalled || asrSt.SenseVoiceInstalled) {
+		id := "sherpa-onnx/dual-streaming-sensevoice"
+		lbl := "[内置开源极速流式 · 毫秒级] Sherpa-ONNX (Zipformer 实时字幕 + SenseVoiceSmall INT8)"
+		switch asrSt.ActiveMode {
+		case "streaming_zipformer":
+			id = "sherpa-onnx/streaming-zipformer-zh-en"
+			lbl = "[内置开源极速流式 · 20ms] Sherpa-ONNX Streaming Zipformer Zh-En"
+		case "sensevoice_int8":
+			id = "sherpa-onnx/sense-voice-small-int8"
+			lbl = "[内置开源极速引擎] Sherpa-ONNX SenseVoiceSmall INT8 (中英粤日韩+标点/ITN)"
+		}
+		seenASR[id] = true
+		transcribeModels = append(transcribeModels, ModelOption{
+			ID:       id,
+			Label:    lbl,
+			Provider: "sherpa-onnx",
+			Source:   "builtin-sherpa",
+			Kind:     "transcription",
+			Mode:     "direct",
+			Free:     true,
+		})
+	}
+
 	if gw := m.pluginGateway(); gw != nil {
 		if pModels, _ := gw.Models(ctx, false); len(pModels) > 0 {
 			for _, pm := range pModels {
@@ -947,6 +973,7 @@ func (m *Manager) newSessionLink(on LinkEvents) (Link, error) {
 		PluginGateway:   m.pluginGateway(),
 		AudioGuard:      m.audioGuard,
 		OnStep:          m.onDriverStep,
+		OnPartialHeard:  m.onDirectLivePartial,
 		OnHeard:         m.onHeardTranscript,
 	}, on)
 	m.mu.Lock()
@@ -985,6 +1012,7 @@ func (m *Manager) onHeardTranscript(text string) {
 	}
 	m.record.Add("voice transcript received (%d bytes)", len(text))
 	m.mu.Lock()
+	m.livePartial = ""
 	m.lastHeard = text
 	m.prompt = text
 	m.errText = ""
@@ -1461,6 +1489,7 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 		MagpieDetected:     magpieOK,
 		StandaloneMode:     standaloneMode,
 		PluginProviders:    plugSummary,
+		LocalNeuralASR:     GetLocalNeuralASRStatus(),
 		Settings:           cfg,
 		Steps:              slices.Clone(m.steps),
 		TypedHistory:       typedHist,

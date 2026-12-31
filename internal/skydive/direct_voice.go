@@ -108,6 +108,9 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 	subloopLive := m.state != "" && m.state != Idle && m.state != Ended
 	if !on {
 		wasOn := m.directVoice
+		sh := m.directSherpa
+		m.directSherpa = nil
+		m.livePartial = ""
 		m.directVoice = false
 		m.directVoicePersistent = false
 		m.directMuted = false
@@ -121,6 +124,9 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 		m.hudCustomStatus = ""
 		m.notifyLocked()
 		m.mu.Unlock()
+		if sh != nil {
+			sh.Close()
+		}
 		if wasOn && !subloopLive {
 			_ = eng.SetDirectMic(nil)
 			m.record.Add("MCP direct voice stopped")
@@ -141,8 +147,12 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 	if m.directVAD == nil {
 		m.directVAD = newFastDirectUtteranceVAD()
 	}
+	if m.directSherpa == nil && !hasOfflineTranscribeHookForTest() && IsLocalNeuralASRReady() {
+		m.directSherpa = newSherpaStreamSession(m.onDirectLivePartial, m.onDirectSherpaFinalUtterance)
+	}
 	m.mu.Unlock()
 
+	PrewarmLocalNeuralASR()
 	if err := eng.SetDirectMic(m.onDirectMicPCM16K); err != nil {
 		m.record.Add("MCP direct voice start failed: %v", err)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -183,9 +193,12 @@ func (m *Manager) SetDirectMute(muted bool) (Snapshot, error) {
 		return m.Order(ctx, Order{Do: "mute", On: muted}), nil
 	}
 	m.mu.Lock()
+	var sh *sherpaStreamSession
 	m.directMuted = muted
 	if muted {
 		m.micLevel = 0
+		m.livePartial = ""
+		sh = m.directSherpa
 		if m.directVAD != nil {
 			m.directVAD = newFastDirectUtteranceVAD()
 		}
@@ -193,6 +206,9 @@ func (m *Manager) SetDirectMute(muted bool) (Snapshot, error) {
 	m.touchDirectVoiceIdleLocked()
 	m.notifyLocked()
 	m.mu.Unlock()
+	if sh != nil {
+		sh.Reset()
+	}
 	m.syncHUD(false)
 	m.record.Add("MCP direct voice muted=%v", muted)
 
@@ -208,6 +224,9 @@ func (m *Manager) stopDirectVoiceAndHush() {
 	m.mu.Lock()
 	eng := m.eng
 	wasDirect := m.directVoice
+	sh := m.directSherpa
+	m.directSherpa = nil
+	m.livePartial = ""
 	m.directVoice = false
 	m.directVoicePersistent = false
 	m.directMuted = false
@@ -219,6 +238,9 @@ func (m *Manager) stopDirectVoiceAndHush() {
 	m.hudSpeaking = false
 	m.notifyLocked()
 	m.mu.Unlock()
+	if sh != nil {
+		sh.Close()
+	}
 	m.syncHUD(false)
 
 	if eng != nil {
@@ -227,6 +249,24 @@ func (m *Manager) stopDirectVoiceAndHush() {
 			_ = eng.SetDirectMic(nil)
 		}
 	}
+}
+
+func (m *Manager) onDirectLivePartial(partial string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.livePartial == partial {
+		m.mu.Unlock()
+		return
+	}
+	m.livePartial = partial
+	m.mu.Unlock()
+	m.syncHUD(false)
+}
+
+func (m *Manager) onDirectSherpaFinalUtterance(pcm16k []byte, text, engine string, conf float64) {
+	m.commitDirectUtteranceInternal(pcm16k, text, engine, conf)
 }
 
 func (m *Manager) onDirectMicPCM16K(pcm16k []byte, _ time.Time) {
@@ -239,6 +279,16 @@ func (m *Manager) onDirectMicPCM16K(pcm16k []byte, _ time.Time) {
 	if m.directMuted || m.circuitBreaker {
 		m.mu.Unlock()
 		return
+	}
+	if !hasOfflineTranscribeHookForTest() {
+		if m.directSherpa == nil && IsLocalNeuralASRReady() {
+			m.directSherpa = newSherpaStreamSession(m.onDirectLivePartial, m.onDirectSherpaFinalUtterance)
+		}
+		if sh := m.directSherpa; sh != nil {
+			m.mu.Unlock()
+			sh.PushPCM16K(pcm16k, rms)
+			return
+		}
 	}
 	if m.directVAD == nil {
 		m.directVAD = newFastDirectUtteranceVAD()
@@ -255,6 +305,30 @@ func (m *Manager) onDirectMicPCM16K(pcm16k []byte, _ time.Time) {
 // into the Direct Voice VAD -> Voiceprint Guard -> Utterance Queue pipeline for deterministic unit testing.
 func (m *Manager) InjectDirectMicPCM16KForTest(pcm16k []byte) {
 	const frameBytes = vadSampleRate / 50 * 2 // 640 bytes = 20ms @ 16 kHz s16le
+	for off := 0; off < len(pcm16k); off += frameBytes {
+		end := min(off+frameBytes, len(pcm16k))
+		frame := pcm16k[off:end]
+		rms := pcm16RMS(frame)
+		m.mu.Lock()
+		if m.directMuted || m.circuitBreaker {
+			m.mu.Unlock()
+			continue
+		}
+		if m.directVAD == nil {
+			m.directVAD = newFastDirectUtteranceVAD()
+		}
+		uttPCM, ready := m.directVAD.feed(frame, rms)
+		m.mu.Unlock()
+		if ready && len(uttPCM) > 0 {
+			m.commitDirectUtterancePCM16K(uttPCM)
+		}
+	}
+}
+
+// InjectRealSpeechPCM16KForTest streams real 16 kHz spoken PCM frames through the full live microphone
+// pipeline (including 20ms Sherpa-ONNX Streaming Zipformer partial captions + SenseVoiceSmall INT8 commit).
+func (m *Manager) InjectRealSpeechPCM16KForTest(pcm16k []byte) {
+	const frameBytes = vadSampleRate / 50 * 2
 	now := time.Now()
 	for off := 0; off < len(pcm16k); off += frameBytes {
 		end := min(off+frameBytes, len(pcm16k))
@@ -265,12 +339,21 @@ func (m *Manager) InjectDirectMicPCM16KForTest(pcm16k []byte) {
 
 func (m *Manager) flushPendingDirectVAD() {
 	m.mu.Lock()
+	var sh *sherpaStreamSession
 	var uttPCM []byte
 	var ok bool
-	if m.directVAD != nil && !m.directMuted && !m.circuitBreaker {
-		uttPCM, ok = m.directVAD.flush()
+	if !m.directMuted && !m.circuitBreaker {
+		if !hasOfflineTranscribeHookForTest() && m.directSherpa != nil {
+			sh = m.directSherpa
+		} else if m.directVAD != nil {
+			uttPCM, ok = m.directVAD.flush()
+		}
 	}
 	m.mu.Unlock()
+	if sh != nil {
+		sh.Flush()
+		return
+	}
 	if ok && len(uttPCM) > 0 {
 		m.commitDirectUtterancePCM16K(uttPCM)
 	}
@@ -301,28 +384,59 @@ func (m *Manager) getOrCreateDirectTranscriber(cfg Settings) *voiceTranscriber {
 	return vt
 }
 
+func isLocalSherpaModelPref(model string) bool {
+	clean := strings.ToLower(strings.TrimSpace(model))
+	return clean == "" || clean == "auto" || clean == "local" || strings.HasPrefix(clean, "sherpa-onnx")
+}
+
 func (m *Manager) transcribeDirectWAV(ctx context.Context, wav []byte) (transcript, transEngine string, transConf float64) {
 	if m == nil || len(wav) <= 44 {
 		return "", "", 0
 	}
 	cfg := m.currentSettings()
-	// 1. Standalone LocalMCP Magpie Provider Plugin ASR (works without Magpie installed!)
+	cfgModel := strings.TrimSpace(cfg.TranscribeModel)
+
+	// 0. Fast Path: Built-in in-process Sherpa-ONNX (Streaming Zipformer / SenseVoiceSmall INT8)
+	//    Zero network latency, zero external gateway timeout, ~80-180ms native AVX-512 C++ inference.
+	explicitSherpa := strings.HasPrefix(strings.ToLower(cfgModel), "sherpa-onnx")
+	customExternalGateway := strings.TrimSpace(cfg.BaseURL) != "" &&
+		!strings.EqualFold(strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"), strings.TrimRight(DefaultMagpieGateway, "/"))
+	hasSignedInPluginASR := false
 	if pgw := m.pluginGateway(); pgw != nil {
-		plugModel := ""
-		if cfgModel := strings.TrimSpace(cfg.TranscribeModel); cfgModel != "" && pgw.ServesModel(cfgModel) {
-			plugModel = cfgModel
-		} else if strings.TrimSpace(cfg.TranscribeModel) == "" {
-			plugModel = pgw.Summary().DefaultASRModel
+		if (cfgModel != "" && pgw.ServesModel(cfgModel)) || (cfgModel == "" && pgw.Summary().DefaultASRModel != "") {
+			hasSignedInPluginASR = true
 		}
-		if plugModel != "" {
-			tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			txt, err := pgw.AudioTranscriptions(tctx, plugModel, "", cfg.Account, wav)
-			cancel()
-			if err == nil {
-				transcript = cleanTranscribedText(txt)
-				if transcript != "" {
-					transEngine = "plugin:" + plugModel
-					transConf = 0.98
+	}
+	if (explicitSherpa || (cfgModel == "" && !customExternalGateway && !hasSignedInPluginASR)) && !hasOfflineTranscribeHookForTest() && IsLocalNeuralASRReady() {
+		tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		txt, engName, conf := transcribeOfflineLocalWAV(tctx, wav)
+		cancel()
+		if txt != "" {
+			transcript = txt
+			transEngine = engName
+			transConf = math.Round(conf*1000) / 1000
+		}
+	}
+
+	// 1. Standalone LocalMCP Magpie Provider Plugin ASR (works without Magpie installed!)
+	if transcript == "" {
+		if pgw := m.pluginGateway(); pgw != nil {
+			plugModel := ""
+			if cfgModel != "" && pgw.ServesModel(cfgModel) {
+				plugModel = cfgModel
+			} else if cfgModel == "" {
+				plugModel = pgw.Summary().DefaultASRModel
+			}
+			if plugModel != "" {
+				tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				txt, err := pgw.AudioTranscriptions(tctx, plugModel, "", cfg.Account, wav)
+				cancel()
+				if err == nil {
+					transcript = cleanTranscribedText(txt)
+					if transcript != "" {
+						transEngine = "plugin:" + plugModel
+						transConf = 0.98
+					}
 				}
 			}
 		}
@@ -330,7 +444,7 @@ func (m *Manager) transcribeDirectWAV(ctx context.Context, wav []byte) (transcri
 
 	// 2. External OpenAI-compatible HTTP gateway (custom SKYDIVE_BASE_URL or external Magpie if running)
 	if transcript == "" {
-		tryGateway := (strings.TrimSpace(cfg.TranscribeModel) != "" && (m.pluginGateway() == nil || !m.pluginGateway().ServesModel(cfg.TranscribeModel))) ||
+		tryGateway := (cfgModel != "" && !strings.HasPrefix(strings.ToLower(cfgModel), "sherpa-onnx") && (m.pluginGateway() == nil || !m.pluginGateway().ServesModel(cfgModel))) ||
 			(strings.TrimSpace(cfg.BaseURL) != "" && strings.TrimSpace(cfg.APIKey) != "") ||
 			m.cachedMagpieDetected(ctx, cfg.BaseURL, cfg.APIKey)
 		if tryGateway {
@@ -339,7 +453,7 @@ func (m *Manager) transcribeDirectWAV(ctx context.Context, wav []byte) (transcri
 			if txt, err := vt.transcribeViaGateway(tctx, wav); err == nil {
 				transcript = cleanTranscribedText(txt)
 				if transcript != "" {
-					transEngine = cmp.Or(strings.TrimSpace(cfg.TranscribeModel), vt.resolveTranscriptionModel(tctx))
+					transEngine = cmp.Or(cfgModel, vt.resolveTranscriptionModel(tctx))
 					transConf = 0.98
 				}
 			}
@@ -430,6 +544,10 @@ func (m *Manager) SubmitHUDText(raw string) {
 }
 
 func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
+	m.commitDirectUtteranceInternal(pcm16k, "", "", 0)
+}
+
+func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngine string, preConf float64) {
 	if m == nil || len(pcm16k) == 0 {
 		return
 	}
@@ -442,6 +560,10 @@ func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
 		allowed, sim, reason := m.audioGuard.VerifyUtterancePCM16K(pcm16k)
 		similarity = math.Round(sim*1000) / 1000
 		if !allowed {
+			m.mu.Lock()
+			m.livePartial = ""
+			m.mu.Unlock()
+			m.syncHUD(false)
 			m.record.Add("MCP direct voice utterance rejected (%s, sim=%.3f)", cmp.Or(reason, "guard"), similarity)
 			return
 		}
@@ -452,16 +574,26 @@ func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
 	durMs := int64(len(pcm16k)/2) * 1000 / vadSampleRate
 	rms := math.Round(pcm16RMS(pcm16k)*10000) / 10000
 
-	// Audio-first fast commit: skip ASR completely when VoiceTranscribe is off (default false),
-	// cutting utterance commit latency to <1ms and forcing multimodal models to listen to native 16 kHz audio/wav.
 	cfg := m.currentSettings()
-	var transcript, transEngine string
-	var transConf float64
-	if cfg.VoiceTranscribe {
-		transcript, transEngine, transConf = m.transcribeDirectWAV(context.Background(), wav)
+	transcript := cleanTranscribedText(preText)
+	transEngine := preEngine
+	transConf := preConf
+
+	// If an explicit non-Sherpa external transcribe model was configured and VoiceTranscribe is enabled, honor it;
+	// otherwise use the instant in-process Sherpa-ONNX transcript (or run transcribeDirectWAV if VoiceTranscribe=true).
+	if cfg.VoiceTranscribe && (transcript == "" || !isLocalSherpaModelPref(cfg.TranscribeModel)) {
+		if extTxt, extEng, extConf := m.transcribeDirectWAV(context.Background(), wav); extTxt != "" {
+			transcript = extTxt
+			transEngine = extEng
+			transConf = extConf
+		}
+	}
+	if transcript != "" && m.privacy != nil && m.privacy.Enabled != nil && m.privacy.Enabled() && m.privacy.MaskText != nil {
+		transcript = m.privacy.MaskText(transcript)
 	}
 
 	m.mu.Lock()
+	m.livePartial = ""
 	m.directUtteranceSeq++
 	utt := DirectUtterance{
 		Seq:                  m.directUtteranceSeq,
@@ -589,9 +721,13 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		m.directVAD = newFastDirectUtteranceVAD()
 	}
 	m.directVAD.setSilenceMs(opts.SilenceMs)
+	if m.directSherpa == nil && !hasOfflineTranscribeHookForTest() && IsLocalNeuralASRReady() {
+		m.directSherpa = newSherpaStreamSession(m.onDirectLivePartial, m.onDirectSherpaFinalUtterance)
+	}
 	m.mu.Unlock()
 
 	if !wasDirect {
+		PrewarmLocalNeuralASR()
 		if err := eng.SetDirectMic(m.onDirectMicPCM16K); err != nil {
 			return DirectListenResult{}, err
 		}

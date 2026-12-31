@@ -413,6 +413,74 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "forgotten": true, "skydive": u.skydive.Status(ctx)}, nil)
 		return true
 
+	case r.Method == http.MethodGet && p == "/api/ui/skydive/asr":
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":  true,
+			"asr": skydive.GetLocalNeuralASRStatus(),
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/skydive/asr":
+		var body struct {
+			Action    string `json:"action"` // "install" | "prewarm" | "benchmark"
+			Preset    string `json:"preset"` // "dual" | "streaming" | "sensevoice"
+			WAVBase64 string `json:"wavBase64"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		act := cmp.Or(strings.ToLower(strings.TrimSpace(body.Action)), "benchmark")
+		switch act {
+		case "install":
+			if err := skydive.StartInstallLocalNeuralASR(body.Preset); err != nil {
+				core.SendJSON(w, http.StatusBadRequest, map[string]any{
+					"ok":    false,
+					"error": err.Error(),
+					"asr":   skydive.GetLocalNeuralASRStatus(),
+				}, nil)
+				return true
+			}
+			core.SendJSON(w, http.StatusOK, map[string]any{
+				"ok":  true,
+				"asr": skydive.GetLocalNeuralASRStatus(),
+			}, nil)
+			return true
+		case "prewarm":
+			skydive.PrewarmLocalNeuralASR()
+			time.Sleep(120 * time.Millisecond)
+			core.SendJSON(w, http.StatusOK, map[string]any{
+				"ok":  true,
+				"asr": skydive.GetLocalNeuralASRStatus(),
+			}, nil)
+			return true
+		case "benchmark":
+			var wavBytes []byte
+			if rawB64 := strings.TrimSpace(body.WAVBase64); rawB64 != "" {
+				if idx := strings.Index(rawB64, ","); idx >= 0 && strings.HasPrefix(rawB64, "data:") {
+					rawB64 = rawB64[idx+1:]
+				}
+				if dec, err := base64.StdEncoding.DecodeString(rawB64); err == nil {
+					wavBytes = dec
+				}
+			}
+			bench := skydive.BenchmarkLocalNeuralASR(wavBytes)
+			status := http.StatusOK
+			if !bench.OK {
+				status = http.StatusBadRequest
+			}
+			core.SendJSON(w, status, map[string]any{
+				"ok":        bench.OK,
+				"error":     bench.Error,
+				"benchmark": bench,
+				"asr":       skydive.GetLocalNeuralASRStatus(),
+			}, nil)
+			return true
+		default:
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "unsupported asr action"}, nil)
+			return true
+		}
+
 	case r.Method == http.MethodGet && p == "/api/ui/skydive/report":
 		core.SendJSON(w, http.StatusOK, map[string]any{
 			"ok":     true,

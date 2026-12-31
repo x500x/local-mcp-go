@@ -187,10 +187,12 @@ type voiceTranscriber struct {
 	client          *http.Client
 	pluginGW        PluginGateway
 	guard           *AudioGuard
+	onPartial       func(text string)
 	onTranscribed   func(text string)
 
 	mu            sync.Mutex
 	vad           *utteranceVAD
+	sherpaStream  *sherpaStreamSession
 	resolvedModel string
 	modelProbed   bool
 	queue         chan []byte
@@ -203,6 +205,18 @@ func newVoiceTranscriber(
 	client *http.Client,
 	pluginGW PluginGateway,
 	guard *AudioGuard,
+	onTranscribed func(text string),
+) *voiceTranscriber {
+	return newVoiceTranscriberWithPartial(ctx, baseURL, apiKey, account, configuredModel, language, client, pluginGW, guard, nil, onTranscribed)
+}
+
+func newVoiceTranscriberWithPartial(
+	ctx context.Context,
+	baseURL, apiKey, account, configuredModel, language string,
+	client *http.Client,
+	pluginGW PluginGateway,
+	guard *AudioGuard,
+	onPartial func(text string),
 	onTranscribed func(text string),
 ) *voiceTranscriber {
 	if client == nil {
@@ -218,9 +232,36 @@ func newVoiceTranscriber(
 		client:          client,
 		pluginGW:        pluginGW,
 		guard:           guard,
+		onPartial:       onPartial,
 		onTranscribed:   onTranscribed,
-		vad:             newUtteranceVAD(),
+		vad:             newFastDirectUtteranceVAD(),
 		queue:           make(chan []byte, 8),
+	}
+	explicitSherpa := strings.HasPrefix(strings.ToLower(vt.configuredModel), "sherpa-onnx")
+	customExternalGateway := strings.TrimSpace(vt.baseURL) != "" &&
+		!strings.EqualFold(strings.TrimRight(strings.TrimSpace(vt.baseURL), "/"), strings.TrimRight(DefaultMagpieGateway, "/"))
+	if (explicitSherpa || (vt.configuredModel == "" && !customExternalGateway)) && !hasOfflineTranscribeHookForTest() && IsLocalNeuralASRReady() {
+		vt.sherpaStream = newSherpaStreamSession(
+			func(partial string) {
+				if vt.onPartial != nil {
+					vt.onPartial(partial)
+				}
+			},
+			func(pcm16k []byte, text, _ string, _ float64) {
+				if vt.ctx.Err() != nil {
+					return
+				}
+				if vt.guard != nil {
+					if allowed, _, _ := vt.guard.VerifyUtterancePCM16K(pcm16k); !allowed {
+						return
+					}
+				}
+				clean := cleanTranscribedText(text)
+				if clean != "" && vt.onTranscribed != nil {
+					vt.onTranscribed(clean)
+				}
+			},
+		)
 	}
 	vt.wg.Add(1)
 	go vt.worker()
@@ -232,6 +273,10 @@ func (vt *voiceTranscriber) PushPCM16K(pcm16k []byte) {
 		return
 	}
 	rms := pcm16RMS(pcm16k)
+	if vt.sherpaStream != nil {
+		vt.sherpaStream.PushPCM16K(pcm16k, rms)
+		return
+	}
 	vt.mu.Lock()
 	utt, ok := vt.vad.feed(pcm16k, rms)
 	vt.mu.Unlock()
@@ -259,6 +304,9 @@ func (vt *voiceTranscriber) enqueue(pcm16k []byte) {
 func (vt *voiceTranscriber) Close() {
 	if vt == nil {
 		return
+	}
+	if vt.sherpaStream != nil {
+		vt.sherpaStream.Close()
 	}
 	close(vt.queue)
 	vt.wg.Wait()
@@ -384,6 +432,14 @@ func (vt *voiceTranscriber) transcribePluginModelName() string {
 }
 
 func (vt *voiceTranscriber) transcribeWAV(ctx context.Context, wav []byte) (string, error) {
+	explicitSherpa := strings.HasPrefix(strings.ToLower(vt.configuredModel), "sherpa-onnx")
+	customExternalGateway := strings.TrimSpace(vt.baseURL) != "" &&
+		!strings.EqualFold(strings.TrimRight(strings.TrimSpace(vt.baseURL), "/"), strings.TrimRight(DefaultMagpieGateway, "/"))
+	if (explicitSherpa || (vt.configuredModel == "" && !customExternalGateway)) && !hasOfflineTranscribeHookForTest() && IsLocalNeuralASRReady() {
+		if localText, lerr := localOfflineTranscribeWAV(ctx, wav, vt.language); lerr == nil && strings.TrimSpace(localText) != "" {
+			return localText, nil
+		}
+	}
 	if plugModel := vt.transcribePluginModelName(); plugModel != "" {
 		if text, perr := vt.pluginGW.AudioTranscriptions(ctx, plugModel, vt.language, vt.account, wav); perr == nil && strings.TrimSpace(text) != "" {
 			return text, nil

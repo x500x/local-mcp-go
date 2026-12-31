@@ -19,6 +19,13 @@ func SetOfflineTranscribeHookForTest(fn func(ctx context.Context, wav []byte) (s
 	offlineTranscribeHookMu.Unlock()
 }
 
+func hasOfflineTranscribeHookForTest() bool {
+	offlineTranscribeHookMu.RLock()
+	has := offlineTranscribeHook != nil
+	offlineTranscribeHookMu.RUnlock()
+	return has
+}
+
 func transcribeOfflineLocalWAV(ctx context.Context, wav []byte) (string, string, float64) {
 	offlineTranscribeHookMu.RLock()
 	hook := offlineTranscribeHook

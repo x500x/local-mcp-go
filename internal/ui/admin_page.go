@@ -1689,7 +1689,7 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
                   <strong style="font-size:13px">① 纯 MCP 零配置直驱（默认推荐）</strong>
                   <span class="tag ok">始终可用</span>
                 </div>
-                <div class="row-desc"><strong>无需安装 Magpie，无需填写任何本地模型 API Key。</strong>由连接 LocalMCP 的上游 MCP 客户端（Claude / Gemini / Codex / Cursor）直接驱动顶部胶囊条、68 维声纹锁、38ms WinRT OCR 屏幕坐标与本机离线语音识别。</div>
+                <div class="row-desc"><strong>无需安装 Magpie，无需填写任何本地模型 API Key。</strong>由连接 LocalMCP 的上游 MCP 客户端（Claude / Gemini / Codex / Cursor）直接驱动顶部胶囊条、20ms 原生流式实时字幕与阿里通义 SenseVoiceSmall INT8 进程内语音识别、68 维声纹锁与 38ms WinRT OCR 屏幕坐标。</div>
               </div>
               <div style="padding:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
@@ -1706,6 +1706,54 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
                 <div class="row-desc" id="skydiveModeGatewayDesc">也可在下方直接配置 OpenAI / Gemini Live / 任意兼容 <span class="mono">/v1</span> 接口地址与密钥；若本机同时运行了 Basalt 或外部 Magpie (<span class="mono">127.0.0.1:3425</span>) 网关，同样支持自动探测复用。</div>
               </div>
             </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <div>
+              <h3>内置开源神经流式语音引擎 (Sherpa-ONNX · Streaming Zipformer 20ms 实时字幕 + SenseVoiceSmall INT8)</h3>
+              <span class="sub" id="skydiveAsrSummary">纯 Go 进程内直连 C-API（零 Python 依赖、零子进程开销）：说话同时在顶部胶囊悬浮条 30fps 逐字滚动实时字幕，停顿 280ms 即由阿里通义 SenseVoiceSmall INT8 (~120–180ms) 完成中英混说标点与数字 ITN 精修</span>
+            </div>
+            <div class="btn-group">
+              <span class="tag" id="skydiveAsrModeTag">检测本地引擎中...</span>
+              <span class="tag" id="skydiveAsrHotTag">未预热</span>
+            </div>
+          </div>
+          <div class="card-b">
+            <div class="form-grid" style="margin-bottom:12px">
+              <div style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
+                <div class="field-label" style="margin-bottom:4px">原生推理核心 (C-API + ONNXRuntime)</div>
+                <div class="mono" style="font-size:12.5px" id="skydiveAsrRuntimeBox">检测中...</div>
+              </div>
+              <div style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
+                <div class="field-label" style="margin-bottom:4px">Pass 1 · 20ms 双语真流式 (Streaming Zipformer)</div>
+                <div class="mono" style="font-size:12.5px" id="skydiveAsrStreamingBox">检测中...</div>
+              </div>
+              <div style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
+                <div class="field-label" style="margin-bottom:4px">Pass 2 · 阿里通义 SenseVoiceSmall INT8</div>
+                <div class="mono" style="font-size:12.5px" id="skydiveAsrSenseVoiceBox">检测中...</div>
+              </div>
+              <div style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
+                <div class="field-label" style="margin-bottom:4px">模型共享目录 (SKYDIVE_ASR_DIR)</div>
+                <div class="mono" style="font-size:12px;word-break:break-all" id="skydiveAsrRootBox">~/.localmcp/asr</div>
+              </div>
+            </div>
+
+            <div id="skydiveAsrInstallBox" style="display:none;margin-bottom:12px;padding:10px 12px;border:1px solid var(--accent,var(--border));border-radius:var(--radius-sm);background:var(--bg);font-size:12.5px"></div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+              <div class="btn-group">
+                <button type="button" class="btn sm primary" id="skydiveAsrInstallDualBtn" onclick="installSkydiveLocalASR('dual')">一键下载/升级双通极速全套 (推荐 · ~405 MB)</button>
+                <button type="button" class="btn sm" id="skydiveAsrInstallStreamBtn" onclick="installSkydiveLocalASR('streaming')">仅装 20ms 流式字幕包 (~190 MB)</button>
+                <button type="button" class="btn sm" id="skydiveAsrInstallSvBtn" onclick="installSkydiveLocalASR('sensevoice')">仅装 SenseVoiceSmall INT8 (~228 MB)</button>
+              </div>
+              <div class="btn-group">
+                <button type="button" class="btn sm" id="skydiveAsrPrewarmBtn" onclick="prewarmSkydiveLocalASR()">预热模型进内存 (0ms 首句)</button>
+                <button type="button" class="btn sm primary" id="skydiveAsrBenchBtn" onclick="benchmarkSkydiveLocalASR()">一键实测本机识别延迟 (Benchmark)</button>
+              </div>
+            </div>
+            <div id="skydiveAsrBenchBox" class="mono" style="display:none;margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);font-size:12.5px;line-height:1.6"></div>
           </div>
         </div>
 
@@ -1822,7 +1870,7 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
             <div class="row" style="margin-top:6px">
               <div>
                 <div class="row-title">附带语音转写文本 (SKYDIVE_VOICE_TRANSCRIBE)</div>
-                <div class="row-desc">纯音频直传通道建议关闭以保持 &lt;1ms 极速断句；云端纯文本 MCP 桥接通道会自动补全转写文本（优先调用 LocalMCP 内置已登录的 Magpie 转写插件如 <span class="mono">workbuddy/workbuddy-transcribe</span> 或已配置网关，未安装插件/无网关时自动回退 Windows 本机离线语音识别）</div>
+                <div class="row-desc">安装内置 Sherpa-ONNX 开源神经语音引擎后，说话停顿瞬间即在进程内 0ms 产出高精度标点文本；云端纯文本 MCP 桥接通道始终自动补全转写（默认优先使用本机进程内 Sherpa-ONNX 双通引擎，也可在下方显式指定 Magpie 插件或外部网关 ASR 模型）</div>
               </div>
               <input id="skydiveVoiceTranscribeCheck" type="checkbox" onchange="applySkydiveGuardQuick()" style="width:18px;height:18px;cursor:pointer" />
             </div>
@@ -6628,6 +6676,7 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
     }
   }
   var hud = snap.hud || {};
+  renderSkydiveLocalASR(snap.localNeuralAsr || null);
   var hudToggleBtn = document.getElementById('skydiveHudToggleBtn');
   if (hudToggleBtn) {
     hudToggleBtn.textContent = hud.visible ? '隐藏桌面悬浮窗' : '显示桌面悬浮窗';
@@ -6639,6 +6688,7 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
   }
   if (heardBox) {
     var msgParts = [];
+    if (hud.livePartial) msgParts.push('胶囊实时流式字幕：“' + hud.livePartial + '”');
     if (snap.lastHeard) msgParts.push('最近声纹放行语音：“' + snap.lastHeard + '”');
     if (hud.modelReply) msgParts.push('悬浮窗当前模型回复：“' + hud.modelReply + '”');
     if (msgParts.length > 0) {
@@ -6801,7 +6851,8 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
     box.textContent = lines.join('\n');
   }
 
-  var active = snap.state === 'connecting' || snap.state === 'working' || snap.state === 'yielding' || snap.state === 'reviewing' || (sessionLive && snap.voice);
+  var asrInstalling = !!(snap.localNeuralAsr && snap.localNeuralAsr.installing);
+  var active = asrInstalling || snap.state === 'connecting' || snap.state === 'working' || snap.state === 'yielding' || snap.state === 'reviewing' || (sessionLive && snap.voice);
   if (active && !skydivePollTimer) {
     skydivePollTimer = setInterval(function() {
       var sec = document.getElementById('sec-skydive');
@@ -6951,6 +7002,153 @@ async function forgetSkydiveMemory() {
     toast('已清空 Skydive 30 天任务记忆');
   } catch (e) {
     toast(e.message || '清空记忆失败', true);
+  }
+}
+
+function renderSkydiveLocalASR(asr) {
+  var modeTag = document.getElementById('skydiveAsrModeTag');
+  if (!modeTag) return;
+  asr = asr || {};
+  var hotTag = document.getElementById('skydiveAsrHotTag');
+  var sumEl = document.getElementById('skydiveAsrSummary');
+  var rtBox = document.getElementById('skydiveAsrRuntimeBox');
+  var stBox = document.getElementById('skydiveAsrStreamingBox');
+  var svBox = document.getElementById('skydiveAsrSenseVoiceBox');
+  var rootBox = document.getElementById('skydiveAsrRootBox');
+  var instBox = document.getElementById('skydiveAsrInstallBox');
+  var dualBtn = document.getElementById('skydiveAsrInstallDualBtn');
+
+  var mode = asr.activeMode || 'not_installed';
+  if (mode === 'dual_streaming_sensevoice') {
+    modeTag.textContent = '双通流式+SenseVoice 已就绪';
+    modeTag.className = 'tag ok';
+  } else if (mode === 'streaming_zipformer') {
+    modeTag.textContent = '20ms 真流式已就绪';
+    modeTag.className = 'tag ok';
+  } else if (mode === 'sensevoice_int8') {
+    modeTag.textContent = 'SenseVoiceSmall INT8 已就绪';
+    modeTag.className = 'tag ok';
+  } else {
+    modeTag.textContent = asr.installing ? '正在下载模型...' : '待一键安装开源模型';
+    modeTag.className = 'tag warn';
+  }
+
+  if (hotTag) {
+    hotTag.textContent = asr.loaded ? '内存常驻热态 (0ms 首句)' : (mode !== 'not_installed' ? '按需瞬载 / 可预热' : '未加载');
+    hotTag.className = asr.loaded ? 'tag ok' : 'tag';
+  }
+  if (sumEl && asr.activeLabel) {
+    sumEl.textContent = asr.activeLabel;
+  }
+  if (rtBox) {
+    rtBox.textContent = asr.runtimeReady
+      ? ('已就绪' + (asr.runtimeVersion ? (' · v' + asr.runtimeVersion) : '') + ' (CGO_ENABLED=0 直连)')
+      : '未安装 DLL（点击下方一键下载自动部署）';
+  }
+  if (stBox) {
+    stBox.textContent = asr.streamingInstalled
+      ? '已安装 · 20ms 实时胶囊字幕 + 神经端点抗噪'
+      : '未安装';
+  }
+  if (svBox) {
+    svBox.textContent = asr.senseVoiceInstalled
+      ? '已安装 · 中英粤日韩 + 自动标点 / 数字 ITN'
+      : '未安装';
+  }
+  if (rootBox && asr.rootDir) {
+    rootBox.textContent = asr.rootDir;
+  }
+  if (dualBtn) {
+    dualBtn.disabled = !!asr.installing;
+    if (asr.runtimeReady && asr.streamingInstalled && asr.senseVoiceInstalled) {
+      dualBtn.textContent = '双通全套已安装 (点击校验/修复)';
+      dualBtn.className = 'btn sm';
+    } else {
+      dualBtn.textContent = asr.installing ? '正在下载开源语音模型...' : '一键下载/升级双通极速全套 (推荐 · ~405 MB)';
+      dualBtn.className = 'btn sm primary';
+    }
+  }
+  if (instBox) {
+    if (asr.installing || asr.installError) {
+      instBox.style.display = '';
+      var pct = '';
+      if (asr.installBytesTotal > 0) {
+        var p = Math.min(100, Math.round((asr.installBytesDone * 100) / asr.installBytesTotal));
+        var mbDone = (asr.installBytesDone / 1048576).toFixed(1);
+        var mbTot = (asr.installBytesTotal / 1048576).toFixed(1);
+        pct = ' [' + p + '% · ' + mbDone + ' / ' + mbTot + ' MB]';
+      }
+      instBox.textContent = (asr.installStep || '正在下载...') + pct;
+      instBox.style.color = asr.installError ? 'var(--err)' : '';
+    } else {
+      instBox.style.display = 'none';
+    }
+  }
+}
+
+async function installSkydiveLocalASR(preset) {
+  try {
+    var r = await api('/api/ui/skydive/asr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'install', preset: preset || 'dual' })
+    });
+    if (r && r.asr) renderSkydiveLocalASR(r.asr);
+    await loadSkydiveState(false);
+    toast('已启动开源 Sherpa-ONNX 语音引擎国内高速源后台安装');
+  } catch (e) {
+    toast(e.message || '启动安装失败', true);
+  }
+}
+
+async function prewarmSkydiveLocalASR() {
+  try {
+    var r = await api('/api/ui/skydive/asr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'prewarm' })
+    });
+    if (r && r.asr) renderSkydiveLocalASR(r.asr);
+    setTimeout(function() { loadSkydiveState(false); }, 600);
+    toast('已触发本机开源神经语音引擎内存预热');
+  } catch (e) {
+    toast(e.message || '预热失败', true);
+  }
+}
+
+async function benchmarkSkydiveLocalASR() {
+  var box = document.getElementById('skydiveAsrBenchBox');
+  var btn = document.getElementById('skydiveAsrBenchBtn');
+  if (box) {
+    box.style.display = '';
+    box.textContent = '正在本机 CPU 上执行 20ms 流式步进 + SenseVoiceSmall INT8 真实语音基准测试...';
+  }
+  if (btn) btn.disabled = true;
+  try {
+    var r = await api('/api/ui/skydive/asr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'benchmark' })
+    });
+    if (r && r.asr) renderSkydiveLocalASR(r.asr);
+    var b = (r && r.benchmark) || {};
+    if (box) {
+      var speedup = b.rtf > 0 ? (' (' + (1 / b.rtf).toFixed(1) + 'x 实时倍率)') : '';
+      var stepInfo = b.streamingStepMs ? (' · 20ms 流式帧单步耗时: ' + b.streamingStepMs + ' ms') : '';
+      var txtInfo = b.transcript ? ('\n实测识别输出: “' + b.transcript + '”') : '';
+      box.textContent = '实测通过 · 引擎: ' + (b.engine || '-') + (b.runtimeVersion ? (' (v' + b.runtimeVersion + ')') : '')
+        + ' | 样本时长: ' + (b.audioDurationMs || 0) + ' ms | 进程内总解码延迟: ' + (b.finalDecodeMs || 0) + ' ms | RTF: ' + (b.rtf || 0) + speedup + stepInfo + txtInfo;
+      box.style.color = '';
+    }
+    toast('本机开源神经语音实测完成: ' + (b.finalDecodeMs || 0) + ' ms (RTF ' + (b.rtf || 0) + ')');
+  } catch (e) {
+    if (box) {
+      box.textContent = '基准测试未通过: ' + (e.message || '请先点击左侧按钮一键下载开源语音模型');
+      box.style.color = 'var(--err)';
+    }
+    toast(e.message || '基准测试失败', true);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 

@@ -1,0 +1,42 @@
+//go:build !windows || !amd64
+
+package skydive
+
+import "errors"
+
+type sherpaStreamSession struct{}
+
+func sherpaRuntimeProbe(_ string) (dllPath, version string, loaded bool) {
+	return "", "", false
+}
+
+func ensureSherpaLoaded() error {
+	return errors.New("built-in Sherpa-ONNX C-API dynamic loader is only enabled on windows/amd64")
+}
+
+// PrewarmLocalNeuralASR preloads local neural speech models into memory in the background when available.
+func PrewarmLocalNeuralASR() {}
+
+// IsLocalNeuralASRReady reports whether at least one local open-source Sherpa-ONNX model is ready for inference.
+func IsLocalNeuralASRReady() bool { return false }
+
+// HasLocalStreamingNeuralASR reports whether the 20ms frame-by-frame Streaming Zipformer recognizer is ready.
+func HasLocalStreamingNeuralASR() bool { return false }
+
+func sherpaRecognizePCM16K(_ []byte, _ int) (text, engine string, conf float64) {
+	return "", "", 0
+}
+
+func sherpaBenchmarkPCM16K(_ []byte, _ int) (text, engine string, avgStepMs, finalDecodeMs float64, err error) {
+	return "", "", 0, 0, errors.New("unsupported platform")
+}
+
+func newSherpaStreamSession(_ func(partial string), _ func(pcm16k []byte, text, engine string, conf float64)) *sherpaStreamSession {
+	return nil
+}
+
+func (s *sherpaStreamSession) PushPCM16K(_ []byte, _ float64) bool { return false }
+func (s *sherpaStreamSession) Flush()                              {}
+func (s *sherpaStreamSession) Reset()                              {}
+func (s *sherpaStreamSession) Close()                              {}
+func closeSherpaEngine()                                           {}

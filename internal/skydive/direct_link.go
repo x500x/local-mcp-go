@@ -41,6 +41,7 @@ type DirectLinkOptions struct {
 	PluginGateway   PluginGateway
 	AudioGuard      *AudioGuard
 	OnStep          func(driver.Step)
+	OnPartialHeard  func(text string)
 	OnHeard         func(text string)
 	Client          *http.Client
 }
@@ -197,7 +198,7 @@ func (l *directLink) Audio(pcm16k []byte, _ time.Time) {
 	}
 	vt := l.vt
 	if vt == nil {
-		vt = newVoiceTranscriber(
+		vt = newVoiceTranscriberWithPartial(
 			l.ctx,
 			l.opts.BaseURL,
 			l.opts.APIKey,
@@ -207,6 +208,7 @@ func (l *directLink) Audio(pcm16k []byte, _ time.Time) {
 			l.opts.Client,
 			l.opts.PluginGateway,
 			l.opts.AudioGuard,
+			l.opts.OnPartialHeard,
 			l.handleSpokenTranscript,
 		)
 		l.vt = vt
