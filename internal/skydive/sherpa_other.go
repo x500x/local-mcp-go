@@ -23,6 +23,13 @@ func IsLocalNeuralASRReady() bool { return false }
 // HasLocalStreamingNeuralASR reports whether the 20ms frame-by-frame Streaming Zipformer recognizer is ready.
 func HasLocalStreamingNeuralASR() bool { return false }
 
+// IsLocalNeuralSpeakerReady reports whether the Sherpa-ONNX 3D-Speaker CAM++ neural speaker model is ready.
+func IsLocalNeuralSpeakerReady() bool { return false }
+
+func sherpaExtractSpeakerEmbedding16K(_ []float32, _ int) ([]float64, int, error) {
+	return nil, 0, errors.New("unsupported platform")
+}
+
 func sherpaRecognizePCM16K(_ []byte, _ int) (text, engine string, conf float64) {
 	return "", "", 0
 }

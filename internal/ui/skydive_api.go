@@ -354,8 +354,8 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			if sec < 2 {
 				sec = 4
 			}
-			if sec > 10 {
-				sec = 10
+			if sec > 12 {
+				sec = 12
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), time.Duration((sec+4)*float64(time.Second)))
 			defer cancel()
@@ -382,6 +382,55 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 			"voiceprint": vp,
 			"skydive":    u.skydive.Status(ctx),
 			"topology":   u.skydive.SubsystemTopology(ctx),
+		}, nil)
+		return true
+
+	case r.Method == http.MethodPost && p == "/api/ui/skydive/voiceprint/verify":
+		var body struct {
+			Mode      string  `json:"mode"` // "host_mic" (default) or "wav"
+			Seconds   float64 `json:"seconds"`
+			WAVBase64 string  `json:"wavBase64"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return true
+		}
+		var res skydive.VoiceprintVerifyResult
+		var err error
+		if strings.TrimSpace(body.WAVBase64) != "" || strings.EqualFold(strings.TrimSpace(body.Mode), "wav") {
+			rawB64 := strings.TrimSpace(body.WAVBase64)
+			if idx := strings.Index(rawB64, ","); idx >= 0 && strings.HasPrefix(rawB64, "data:") {
+				rawB64 = rawB64[idx+1:]
+			}
+			wavBytes, derr := base64.StdEncoding.DecodeString(rawB64)
+			if derr != nil || len(wavBytes) == 0 {
+				core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的 WAV Base64 音频数据"}, nil)
+				return true
+			}
+			res, err = u.skydive.VerifyVoiceFromWAV(wavBytes)
+		} else {
+			sec := body.Seconds
+			if sec < 1.5 {
+				sec = 3
+			}
+			if sec > 8 {
+				sec = 8
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), time.Duration((sec+4)*float64(time.Second)))
+			defer cancel()
+			res, err = u.skydive.VerifyVoiceFromHostMic(ctx, time.Duration(sec*float64(time.Second)))
+		}
+		if err != nil && !res.OK {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "verify": res}, nil)
+			return true
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"verify":   res,
+			"skydive":  u.skydive.Status(ctx),
+			"topology": u.skydive.SubsystemTopology(ctx),
 		}, nil)
 		return true
 
@@ -423,7 +472,7 @@ func (u *Router) handleSkydiveAPI(w http.ResponseWriter, r *http.Request) bool {
 	case r.Method == http.MethodPost && p == "/api/ui/skydive/asr":
 		var body struct {
 			Action    string `json:"action"` // "install" | "prewarm" | "benchmark"
-			Preset    string `json:"preset"` // "dual" | "streaming" | "sensevoice"
+			Preset    string `json:"preset"` // "dual" | "streaming" | "sensevoice" | "speaker"
 			WAVBase64 string `json:"wavBase64"`
 		}
 		if err := readJSONBody(r, &body); err != nil {

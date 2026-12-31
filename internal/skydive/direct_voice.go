@@ -387,6 +387,18 @@ func (m *Manager) onDirectMicPCM16K(pcm16k []byte, _ time.Time) {
 		m.mu.Unlock()
 		return
 	}
+	if m.audioGuard != nil && m.audioGuard.IsTapActive() {
+		sh := m.directSherpa
+		m.livePartial = ""
+		if m.directVAD != nil {
+			m.directVAD = newFastDirectUtteranceVAD()
+		}
+		m.mu.Unlock()
+		if sh != nil {
+			sh.Reset()
+		}
+		return
+	}
 	if !hasOfflineTranscribeHookForTest() {
 		if m.directSherpa == nil && IsLocalNeuralASRReady() {
 			m.directSherpa = m.newConfiguredSherpaSession()

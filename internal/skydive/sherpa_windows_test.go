@@ -280,3 +280,184 @@ func TestSherpaManagerDirectVoiceZeroWaitAndBenchmark(t *testing.T) {
 		t.Fatalf("expected sherpa-onnx engine, got %q", lres.Utterance.TranscriptEngine)
 	}
 }
+
+func TestSherpaCAMPlusPlusSpeakerEmbeddingMultiVoiceAndShortCommand(t *testing.T) {
+	if got := unsafe.Sizeof(cSherpaSpeakerEmbeddingExtractorConfig{}); got != 24 {
+		t.Fatalf("sizeof(cSherpaSpeakerEmbeddingExtractorConfig) = %d, want 24", got)
+	}
+	if !IsLocalNeuralSpeakerReady() {
+		t.Skip("3D-Speaker CAM++ ONNX model not installed")
+	}
+	ps, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		t.Skip("powershell unavailable")
+	}
+	dir := t.TempDir()
+	script := `
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$voices = @($s.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name })
+Write-Output ("VOICES=" + ($voices -join ","))
+$f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+$s.SelectVoice($voices[0])
+$s.Rate = 0
+$s.SetOutputToWaveFile((Join-Path $env:SPK_DIR "v0_long.wav"), $f)
+$s.Speak("你好，我正在校准本地桌面语音助手，请记住我的声音特征。")
+$s.SetOutputToWaveFile((Join-Path $env:SPK_DIR "v0_step2.wav"), $f)
+$s.Speak("切换浏览器窗口，点击右上角设置按钮，保存当前文件。")
+$s.Rate = 2
+$s.SetOutputToWaveFile((Join-Path $env:SPK_DIR "v0_short1.wav"), $f)
+$s.Speak("打开计算器")
+$s.SetOutputToWaveFile((Join-Path $env:SPK_DIR "v0_short2.wav"), $f)
+$s.Speak("往下滚一点")
+if ($voices.Count -gt 1) {
+  $s.SelectVoice($voices[1])
+  $s.Rate = 0
+  $s.SetOutputToWaveFile((Join-Path $env:SPK_DIR "v1_other.wav"), $f)
+  $s.Speak("Open calculator and scroll down right now please.")
+}
+$s.Dispose()
+`
+	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.Env = append(os.Environ(), "SPK_DIR="+dir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Skipf("TTS unavailable: %v (%s)", err, string(out))
+	}
+	t.Logf("%s", strings.TrimSpace(string(out)))
+
+	loadPCM := func(name string) ([]byte, []byte) {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, nil
+		}
+		pcm, _, _, _, err := parseWAVPCM16(raw)
+		if err != nil {
+			return nil, nil
+		}
+		return raw, pcm
+	}
+	loadF32 := func(name string) []float32 {
+		_, pcm := loadPCM(name)
+		if len(pcm) == 0 {
+			return nil
+		}
+		return pcm16LEToFloat32(pcm, nil)
+	}
+
+	t0 := time.Now()
+	eLong, dim, err := sherpaExtractSpeakerEmbedding16K(loadF32("v0_long.wav"), 16000)
+	if err != nil {
+		t.Fatalf("extract v0_long: %v", err)
+	}
+	t1 := time.Now()
+	eShort1, _, err := sherpaExtractSpeakerEmbedding16K(loadF32("v0_short1.wav"), 16000)
+	if err != nil {
+		t.Fatalf("extract v0_short1: %v", err)
+	}
+	inferShortMs := float64(time.Since(t1).Microseconds()) / 1000.0
+	eShort2, _, err := sherpaExtractSpeakerEmbedding16K(loadF32("v0_short2.wav"), 16000)
+	if err != nil {
+		t.Fatalf("extract v0_short2: %v", err)
+	}
+	rawShort1 := VoiceprintSimilarity(eLong, eShort1)
+	rawShort2 := VoiceprintSimilarity(eLong, eShort2)
+	t.Logf("CAM++ dim=%d load+first=%.1fms shortInfer=%.2fms | sameSpeaker(long vs '打开计算器')=%.4f | sameSpeaker(long vs '往下滚一点')=%.4f",
+		dim, float64(t1.Sub(t0).Microseconds())/1000.0, inferShortMs, rawShort1, rawShort2)
+
+	if fOther := loadF32("v1_other.wav"); len(fOther) > 0 {
+		eOther, _, err := sherpaExtractSpeakerEmbedding16K(fOther, 16000)
+		if err == nil {
+			rawOther := VoiceprintSimilarity(eLong, eOther)
+			t.Logf("CAM++ diffSpeaker(v0 vs v1)=%.4f (separation gap = +%.4f)", rawOther, min(rawShort1, rawShort2)-rawOther)
+			if rawOther >= min(rawShort1, rawShort2)-0.15 {
+				t.Fatalf("expected strong speaker separation, got same=%.3f other=%.3f", min(rawShort1, rawShort2), rawOther)
+			}
+		}
+	}
+
+	// Verify end-to-end VoiceprintStore multi-step CAM++ enrollment, short-command stability, gain invariance, and legacy v1 detection
+	vpDir := t.TempDir()
+	legacyJSON := `{"version":1,"sampleCount":1,"totalVoicedSec":2.5,"meanPitchHz":112.7,"centroid":[`
+	for i := 0; i < voiceprintEmbeddingDim; i++ {
+		if i > 0 {
+			legacyJSON += ","
+		}
+		if i == 0 {
+			legacyJSON += "1"
+		} else {
+			legacyJSON += "0"
+		}
+	}
+	legacyJSON += `],"prototypes":[],"updatedAt":"2026-12-31T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(vpDir, "skydive-voiceprint.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewVoiceprintStore(vpDir)
+	if !store.Status().Enrolled || !store.Status().LegacyProfile || store.Status().Engine != SpeakerEngineDSPMFCC68 {
+		t.Fatalf("expected legacy 68-dim profile detection, got %+v", store.Status())
+	}
+
+	wavStep1, _ := loadPCM("v0_long.wav")
+	wavStep2, _ := loadPCM("v0_step2.wav")
+	_, pcmShort1 := loadPCM("v0_short1.wav")
+	_, pcmShort2 := loadPCM("v0_short2.wav")
+	_, pcmOther := loadPCM("v1_other.wav")
+
+	st1, err := store.EnrollWAV(wavStep1, false)
+	if err != nil {
+		t.Fatalf("EnrollWAV step1: %v", err)
+	}
+	st2, err := store.EnrollWAV(wavStep2, true)
+	if err != nil {
+		t.Fatalf("EnrollWAV step2: %v", err)
+	}
+	t.Logf("Enrolled CAM++ store status: engine=%s dim=%d samples=%d protos=%d voiced=%.2fs legacy=%v",
+		st2.Engine, st2.EmbeddingDim, st2.SampleCount, st2.PrototypeCount, st2.TotalVoicedSec, st2.LegacyProfile)
+	if st1.LegacyProfile || st2.Engine != SpeakerEngineCAMPlusPlus || st2.EmbeddingDim != 192 || st2.SampleCount != 2 || st2.PrototypeCount < 3 {
+		t.Fatalf("unexpected multi-step CAM++ voiceprint status: %+v", st2)
+	}
+
+	vr1 := store.VerifySamplePCM16K(pcmShort1, DefaultVoiceThreshold)
+	vr2 := store.VerifySamplePCM16K(pcmShort2, DefaultVoiceThreshold)
+	t.Logf("Verify short1 ('打开计算器'): sim=%.3f rawCos=%.4f passed=%v infer=%.2fms", vr1.Similarity, vr1.RawCosine, vr1.Passed, vr1.InferMs)
+	t.Logf("Verify short2 ('往下滚一点'): sim=%.3f rawCos=%.4f passed=%v infer=%.2fms", vr2.Similarity, vr2.RawCosine, vr2.Passed, vr2.InferMs)
+	if !vr1.OK || !vr1.Passed || vr1.Similarity < 0.82 {
+		t.Fatalf("expected short command 1 to pass comfortably (>=0.82), got %+v", vr1)
+	}
+	if !vr2.OK || !vr2.Passed || vr2.Similarity < 0.82 {
+		t.Fatalf("expected short command 2 to pass comfortably (>=0.82), got %+v", vr2)
+	}
+
+	// Attenuate short1 to 22% amplitude to verify real-speech gain invariance
+	quietShort1 := make([]byte, len(pcmShort1))
+	for i := 0; i+1 < len(pcmShort1); i += 2 {
+		v := int16(float64(int16(binary.LittleEndian.Uint16(pcmShort1[i:i+2]))) * 0.22)
+		binary.LittleEndian.PutUint16(quietShort1[i:i+2], uint16(v))
+	}
+	vr1Quiet := store.VerifySamplePCM16K(quietShort1, DefaultVoiceThreshold)
+	if math.Abs(vr1Quiet.Similarity-vr1.Similarity) > 0.02 {
+		t.Fatalf("expected real-speech gain invariance: normal=%.3f quiet=%.3f", vr1.Similarity, vr1Quiet.Similarity)
+	}
+
+	if len(pcmOther) > 0 {
+		vrOther := store.VerifySamplePCM16K(pcmOther, DefaultVoiceThreshold)
+		t.Logf("Verify impostor (v1): sim=%.3f rawCos=%.4f passed=%v", vrOther.Similarity, vrOther.RawCosine, vrOther.Passed)
+		if vrOther.Passed || vrOther.Similarity >= 0.68 {
+			t.Fatalf("expected impostor voice to fail verification (<0.68), got %+v", vrOther)
+		}
+	}
+
+	// Also inspect synthetic formant test waveforms
+	synA1 := pcm16LEToFloat32(synthFormantSpeechPCM16(16000, 2.2, 120, 480, 680, 1320, 1580, 2480, 0.65, 2.8), nil)
+	synA2 := pcm16LEToFloat32(synthFormantSpeechPCM16(16000, 1.5, 123, 510, 650, 1360, 1520, 2510, 0.18, 3.7), nil)
+	synFem := pcm16LEToFloat32(synthFormantSpeechPCM16(16000, 1.6, 218, 660, 860, 1950, 2380, 3050, 0.60, 3.1), nil)
+	synTen := pcm16LEToFloat32(synthFormantSpeechPCM16(16000, 1.6, 158, 340, 410, 2050, 2320, 3320, 0.60, 3.0), nil)
+	eSA1, _, _ := sherpaExtractSpeakerEmbedding16K(synA1, 16000)
+	eSA2, _, _ := sherpaExtractSpeakerEmbedding16K(synA2, 16000)
+	eSF, _, _ := sherpaExtractSpeakerEmbedding16K(synFem, 16000)
+	eST, _, _ := sherpaExtractSpeakerEmbedding16K(synTen, 16000)
+	t.Logf("CAM++ on synthetic formants: same=%.4f fem=%.4f ten=%.4f",
+		VoiceprintSimilarity(eSA1, eSA2), VoiceprintSimilarity(eSA1, eSF), VoiceprintSimilarity(eSA1, eST))
+}
+

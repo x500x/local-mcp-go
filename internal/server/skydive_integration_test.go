@@ -336,6 +336,19 @@ func TestSkydiveSubsystemComputerFusionGuardsAndAdminOpsPanel(t *testing.T) {
 		t.Fatalf("expected SkydiveVoiceLock=true and voiceprint enrolled after enroll")
 	}
 
+	verifyBody, _ := json.Marshal(map[string]any{
+		"mode":      "wav",
+		"wavBase64": base64.StdEncoding.EncodeToString(synthEnrollWAV),
+	})
+	verifyReq := httptest.NewRequest(http.MethodPost, "/api/ui/skydive/voiceprint/verify", bytes.NewReader(verifyBody))
+	verifyReq.Header.Set("Content-Type", "application/json")
+	verifyReq.AddCookie(cookie)
+	verifyRec := httptest.NewRecorder()
+	h.ServeHTTP(verifyRec, verifyReq)
+	if verifyRec.Code != http.StatusOK || !strings.Contains(verifyRec.Body.String(), `"passed":true`) {
+		t.Fatalf("POST /api/ui/skydive/voiceprint/verify failed (%d): %s", verifyRec.Code, verifyRec.Body.String())
+	}
+
 	clearReq := httptest.NewRequest(http.MethodPost, "/api/ui/skydive/voiceprint/clear", strings.NewReader(`{}`))
 	clearReq.Header.Set("Content-Type", "application/json")
 	clearReq.AddCookie(cookie)

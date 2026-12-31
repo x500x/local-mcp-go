@@ -268,8 +268,14 @@ func TestReflexEventDrivenSubSecondSpokenToClickAndZeroTimeout(t *testing.T) {
 			break
 		}
 	}
-	time.Sleep(30 * time.Millisecond)
-	snap2 := mgr.Status(context.Background())
+	var snap2 Snapshot
+	for wait := 0; wait < 20; wait++ {
+		time.Sleep(15 * time.Millisecond)
+		snap2 = mgr.Status(context.Background())
+		if strings.Contains(snap2.LastHeard, "滚") || strings.Contains(snap2.LastReflexAction, "滚") {
+			break
+		}
+	}
 	t.Logf("REAL-TIME CONVERSATIONAL SPEECH + LAPTOP FAN NOISE (RMS=%.4f) TO SCROLL: %d ms (lastHeard=%q reflex=%q)",
 		pcm16RMS(fanHiss20ms), scrollExecutedMs, snap2.LastHeard, snap2.LastReflexAction)
 	if scrollExecutedMs < 0 || scrollExecutedMs >= 1000 {

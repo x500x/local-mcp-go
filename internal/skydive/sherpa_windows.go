@@ -158,6 +158,13 @@ type cSherpaOfflineResult struct {
 	Text *byte // offset 0
 }
 
+type cSherpaSpeakerEmbeddingExtractorConfig struct {
+	Model      *byte // offset 0 (8B)
+	NumThreads int32 // offset 8 (4B)
+	Debug      int32 // offset 12 (4B)
+	Provider   *byte // offset 16 (8B) -> total 24B
+}
+
 type sherpaCAPITable struct {
 	dllPath string
 	version string
@@ -184,6 +191,14 @@ type sherpaCAPITable struct {
 	pDecodeOfflineStream            uintptr
 	pGetOfflineStreamResult         uintptr
 	pDestroyOfflineRecognizerResult uintptr
+
+	pCreateSpeakerExtractor          uintptr
+	pDestroySpeakerExtractor         uintptr
+	pSpeakerExtractorDim             uintptr
+	pSpeakerExtractorCreateStream    uintptr
+	pSpeakerExtractorIsReady         uintptr
+	pSpeakerExtractorCompute         uintptr
+	pSpeakerExtractorDestroyEmbed    uintptr
 }
 
 type sherpaNativeEngine struct {
@@ -192,7 +207,10 @@ type sherpaNativeEngine struct {
 	api        *sherpaCAPITable
 	onlineRec  uintptr
 	offlineRec uintptr
+	speakerExt uintptr
+	speakerDim int
 	decodeMu   sync.Mutex // serializes offline SenseVoice decode across concurrent callers
+	speakerMu  sync.Mutex // serializes 3D-Speaker CAM++ embedding extraction across concurrent callers
 }
 
 var globalSherpa sherpaNativeEngine
@@ -231,38 +249,87 @@ func cGoString(p *byte) string {
 	return string(sl)
 }
 
+var (
+	sherpaDLLCacheMu   sync.Mutex
+	sherpaDLLCacheRoot string
+	sherpaDLLCachePath string
+	sherpaDLLCacheAt   time.Time
+)
+
+func validSherpaDLLPair(c string) bool {
+	if c == "" {
+		return false
+	}
+	st, err := os.Stat(c)
+	if err != nil || st.IsDir() || st.Size() <= 512<<10 {
+		return false
+	}
+	ort := filepath.Join(filepath.Dir(c), "onnxruntime.dll")
+	stOrt, errOrt := os.Stat(ort)
+	return errOrt == nil && !stOrt.IsDir() && stOrt.Size() > 512<<10
+}
+
 func discoverSherpaCAPIDLL(root string) string {
-	candidates := []string{
-		filepath.Join(root, "bin", "sherpa-onnx-c-api.dll"),
-	}
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		exeDir := filepath.Dir(exe)
-		candidates = append(candidates,
-			filepath.Join(exeDir, "asr", "bin", "sherpa-onnx-c-api.dll"),
-			filepath.Join(exeDir, "sherpa-onnx-c-api.dll"),
-		)
-	}
-	if p, err := exec.LookPath("sherpa-onnx-c-api.dll"); err == nil && p != "" {
-		candidates = append(candidates, p)
-	}
-	// Also check standard local Python installations (zero Python execution at runtime — only locates the native C++ DLL)
-	for _, pyExe := range []string{`D:\python\python.exe`, `C:\Python313\python.exe`, `C:\Python312\python.exe`} {
-		pyLib := filepath.Join(filepath.Dir(pyExe), "Lib", "site-packages", "sherpa_onnx", "lib", "sherpa-onnx-c-api.dll")
-		candidates = append(candidates, pyLib)
-	}
-	if pyPath, err := exec.LookPath("python.exe"); err == nil && pyPath != "" && !strings.Contains(strings.ToLower(pyPath), "windowsapps") {
-		candidates = append(candidates, filepath.Join(filepath.Dir(pyPath), "Lib", "site-packages", "sherpa_onnx", "lib", "sherpa-onnx-c-api.dll"))
+	// 1. Fast path: check canonical <root>/bin/sherpa-onnx-c-api.dll immediately before any PATH scan.
+	primary := filepath.Join(root, "bin", "sherpa-onnx-c-api.dll")
+	if validSherpaDLLPair(primary) {
+		return primary
 	}
 
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() && st.Size() > 512<<10 {
-			ort := filepath.Join(filepath.Dir(c), "onnxruntime.dll")
-			if stOrt, errOrt := os.Stat(ort); errOrt == nil && !stOrt.IsDir() && stOrt.Size() > 512<<10 {
-				return c
+	now := time.Now()
+	sherpaDLLCacheMu.Lock()
+	if sherpaDLLCacheRoot == root && now.Sub(sherpaDLLCacheAt) < 5*time.Second {
+		cached := sherpaDLLCachePath
+		sherpaDLLCacheMu.Unlock()
+		if cached == "" || validSherpaDLLPair(cached) {
+			return cached
+		}
+	} else {
+		sherpaDLLCacheMu.Unlock()
+	}
+
+	found := ""
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		exeDir := filepath.Dir(exe)
+		for _, c := range []string{
+			filepath.Join(exeDir, "asr", "bin", "sherpa-onnx-c-api.dll"),
+			filepath.Join(exeDir, "sherpa-onnx-c-api.dll"),
+		} {
+			if validSherpaDLLPair(c) {
+				found = c
+				break
 			}
 		}
 	}
-	return ""
+	if found == "" {
+		for _, pyExe := range []string{`D:\python\python.exe`, `C:\Python313\python.exe`, `C:\Python312\python.exe`} {
+			c := filepath.Join(filepath.Dir(pyExe), "Lib", "site-packages", "sherpa_onnx", "lib", "sherpa-onnx-c-api.dll")
+			if validSherpaDLLPair(c) {
+				found = c
+				break
+			}
+		}
+	}
+	if found == "" {
+		if p, err := exec.LookPath("sherpa-onnx-c-api.dll"); err == nil && validSherpaDLLPair(p) {
+			found = p
+		}
+	}
+	if found == "" {
+		if pyPath, err := exec.LookPath("python.exe"); err == nil && pyPath != "" && !strings.Contains(strings.ToLower(pyPath), "windowsapps") {
+			c := filepath.Join(filepath.Dir(pyPath), "Lib", "site-packages", "sherpa_onnx", "lib", "sherpa-onnx-c-api.dll")
+			if validSherpaDLLPair(c) {
+				found = c
+			}
+		}
+	}
+
+	sherpaDLLCacheMu.Lock()
+	sherpaDLLCacheRoot = root
+	sherpaDLLCachePath = found
+	sherpaDLLCacheAt = now
+	sherpaDLLCacheMu.Unlock()
+	return found
 }
 
 func loadSherpaCAPITable(dllPath string) (*sherpaCAPITable, error) {
@@ -317,6 +384,21 @@ func loadSherpaCAPITable(dllPath string) (*sherpaCAPITable, error) {
 			_ = windows.FreeLibrary(h)
 			return nil, err
 		}
+	}
+	// Optional 3D-Speaker / WeSpeaker C-API symbols (present in sherpa-onnx v1.13.x+)
+	for _, opt := range []struct {
+		name string
+		dst  *uintptr
+	}{
+		{"SherpaOnnxCreateSpeakerEmbeddingExtractor", &t.pCreateSpeakerExtractor},
+		{"SherpaOnnxDestroySpeakerEmbeddingExtractor", &t.pDestroySpeakerExtractor},
+		{"SherpaOnnxSpeakerEmbeddingExtractorDim", &t.pSpeakerExtractorDim},
+		{"SherpaOnnxSpeakerEmbeddingExtractorCreateStream", &t.pSpeakerExtractorCreateStream},
+		{"SherpaOnnxSpeakerEmbeddingExtractorIsReady", &t.pSpeakerExtractorIsReady},
+		{"SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding", &t.pSpeakerExtractorCompute},
+		{"SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding", &t.pSpeakerExtractorDestroyEmbed},
+	} {
+		_ = resolve(opt.name, opt.dst)
 	}
 	r0, _, _ := syscall.SyscallN(t.pGetVersionStr)
 	if r0 != 0 {
@@ -454,20 +536,188 @@ func ensureSherpaLoaded() error {
 
 var prewarmOnce sync.Mutex
 
-// PrewarmLocalNeuralASR preloads available local open-source Sherpa-ONNX models in the background
+// PrewarmLocalNeuralASR preloads available local open-source Sherpa-ONNX ASR & 3D-Speaker CAM++ models in the background
 // so the very first spoken command experiences 0ms cold-start delay.
 func PrewarmLocalNeuralASR() {
 	root := ResolveLocalASRRoot()
 	_, _, svOK := checkSenseVoiceFiles(root)
 	_, _, _, _, _, stOK := checkStreamingZipformerFiles(root)
-	if (!svOK && !stOK) || discoverSherpaCAPIDLL(root) == "" {
+	_, spkOK := checkSpeakerEmbeddingFile(root)
+	if (!svOK && !stOK && !spkOK) || discoverSherpaCAPIDLL(root) == "" {
 		return
 	}
 	go func() {
 		prewarmOnce.Lock()
 		defer prewarmOnce.Unlock()
-		_ = ensureSherpaLoaded()
+		if svOK || stOK {
+			_ = ensureSherpaLoaded()
+		}
+		if spkOK {
+			_ = ensureSherpaSpeakerLoaded()
+		}
 	}()
+}
+
+func ensureSherpaSpeakerLoaded() error {
+	globalSherpa.mu.RLock()
+	hotAPI := globalSherpa.api
+	hotExt := globalSherpa.speakerExt
+	hotDim := globalSherpa.speakerDim
+	globalSherpa.mu.RUnlock()
+	if hotAPI != nil && hotExt != 0 && hotDim > 0 {
+		return nil
+	}
+
+	root := ResolveLocalASRRoot()
+	spkModel, ok := checkSpeakerEmbeddingFile(root)
+	if !ok {
+		return errors.New("3D-Speaker CAM++ model not installed under " + filepath.Join(root, "models", "speaker"))
+	}
+
+	globalSherpa.loadMu.Lock()
+	defer globalSherpa.loadMu.Unlock()
+
+	globalSherpa.mu.RLock()
+	api := globalSherpa.api
+	curExt := globalSherpa.speakerExt
+	curDim := globalSherpa.speakerDim
+	globalSherpa.mu.RUnlock()
+	if api != nil && curExt != 0 && curDim > 0 {
+		return nil
+	}
+
+	if api == nil {
+		dllPath := discoverSherpaCAPIDLL(root)
+		if dllPath == "" {
+			return errors.New("sherpa-onnx-c-api.dll not found")
+		}
+		loadedAPI, err := loadSherpaCAPITable(dllPath)
+		if err != nil {
+			return err
+		}
+		api = loadedAPI
+		globalSherpa.mu.Lock()
+		globalSherpa.api = api
+		globalSherpa.mu.Unlock()
+	}
+
+	if api.pCreateSpeakerExtractor == 0 || api.pSpeakerExtractorDim == 0 ||
+		api.pSpeakerExtractorCreateStream == 0 || api.pSpeakerExtractorIsReady == 0 ||
+		api.pSpeakerExtractorCompute == 0 || api.pSpeakerExtractorDestroyEmbed == 0 {
+		return errors.New("sherpa-onnx-c-api.dll missing SpeakerEmbeddingExtractor exports")
+	}
+
+	var arena cStringArena
+	var cfg cSherpaSpeakerEmbeddingExtractorConfig
+	cfg.Model = arena.ptr(spkModel)
+	cfg.NumThreads = max(1, min(2, optimalSherpaThreads()))
+	cfg.Debug = 0
+	cfg.Provider = arena.ptr("cpu")
+
+	ext, _, _ := syscall.SyscallN(api.pCreateSpeakerExtractor, uintptr(unsafe.Pointer(&cfg)))
+	runtime.KeepAlive(arena)
+	runtime.KeepAlive(&cfg)
+	if ext == 0 {
+		return errors.New("SherpaOnnxCreateSpeakerEmbeddingExtractor returned NULL")
+	}
+	dimR, _, _ := syscall.SyscallN(api.pSpeakerExtractorDim, ext)
+	dim := int(int32(dimR))
+	if dim <= 0 || dim > 4096 {
+		_, _, _ = syscall.SyscallN(api.pDestroySpeakerExtractor, ext)
+		return fmt.Errorf("invalid speaker embedding dimension %d", dim)
+	}
+
+	// 1-time 0.4s zero-buffer warm-up so ONNX arenas are pre-allocated before first live verification
+	if st, _, _ := syscall.SyscallN(api.pSpeakerExtractorCreateStream, ext); st != 0 {
+		warm := make([]float32, 6400)
+		_, _, _ = syscall.SyscallN(api.pOnlineStreamAcceptWaveform, st, 16000, uintptr(unsafe.Pointer(&warm[0])), uintptr(int32(len(warm))))
+		runtime.KeepAlive(warm)
+		_, _, _ = syscall.SyscallN(api.pOnlineStreamInputFinished, st)
+		if rdy, _, _ := syscall.SyscallN(api.pSpeakerExtractorIsReady, ext, st); int32(rdy) != 0 {
+			if vecPtr, _, _ := syscall.SyscallN(api.pSpeakerExtractorCompute, ext, st); vecPtr != 0 {
+				_, _, _ = syscall.SyscallN(api.pSpeakerExtractorDestroyEmbed, vecPtr)
+			}
+		}
+		_, _, _ = syscall.SyscallN(api.pDestroyOnlineStream, st)
+	}
+
+	globalSherpa.mu.Lock()
+	globalSherpa.speakerExt = ext
+	globalSherpa.speakerDim = dim
+	globalSherpa.mu.Unlock()
+	return nil
+}
+
+// IsLocalNeuralSpeakerReady reports whether Sherpa-ONNX C-API and the 3D-Speaker CAM++ neural voiceprint model are ready.
+func IsLocalNeuralSpeakerReady() bool {
+	globalSherpa.mu.RLock()
+	hot := globalSherpa.speakerExt != 0 && globalSherpa.speakerDim > 0
+	globalSherpa.mu.RUnlock()
+	if hot {
+		return true
+	}
+	root := ResolveLocalASRRoot()
+	if discoverSherpaCAPIDLL(root) == "" {
+		return false
+	}
+	_, ok := checkSpeakerEmbeddingFile(root)
+	return ok
+}
+
+func sherpaExtractSpeakerEmbedding16K(samples []float32, sampleRate int) ([]float64, int, error) {
+	if len(samples) < 2400 {
+		return nil, 0, errors.New("audio clip too short for neural speaker embedding")
+	}
+	if sampleRate <= 0 {
+		sampleRate = 16000
+	}
+	if err := ensureSherpaSpeakerLoaded(); err != nil {
+		return nil, 0, err
+	}
+	globalSherpa.mu.RLock()
+	api := globalSherpa.api
+	ext := globalSherpa.speakerExt
+	dim := globalSherpa.speakerDim
+	globalSherpa.mu.RUnlock()
+	if api == nil || ext == 0 || dim <= 0 {
+		return nil, 0, errors.New("speaker extractor not initialized")
+	}
+
+	globalSherpa.speakerMu.Lock()
+	defer globalSherpa.speakerMu.Unlock()
+
+	stream, _, _ := syscall.SyscallN(api.pSpeakerExtractorCreateStream, ext)
+	if stream == 0 {
+		return nil, 0, errors.New("SherpaOnnxSpeakerEmbeddingExtractorCreateStream returned NULL")
+	}
+	defer syscall.SyscallN(api.pDestroyOnlineStream, stream)
+
+	_, _, _ = syscall.SyscallN(
+		api.pOnlineStreamAcceptWaveform,
+		stream,
+		uintptr(int32(sampleRate)),
+		uintptr(unsafe.Pointer(&samples[0])),
+		uintptr(int32(len(samples))),
+	)
+	runtime.KeepAlive(samples)
+	_, _, _ = syscall.SyscallN(api.pOnlineStreamInputFinished, stream)
+
+	rdy, _, _ := syscall.SyscallN(api.pSpeakerExtractorIsReady, ext, stream)
+	if int32(rdy) == 0 {
+		return nil, 0, errors.New("speaker embedding stream not ready (audio too short)")
+	}
+	vecPtr, _, _ := syscall.SyscallN(api.pSpeakerExtractorCompute, ext, stream)
+	if vecPtr == 0 {
+		return nil, 0, errors.New("SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding returned NULL")
+	}
+	defer syscall.SyscallN(api.pSpeakerExtractorDestroyEmbed, vecPtr)
+
+	cFloats := unsafe.Slice(cHeapPtr[float32](vecPtr), dim)
+	out := make([]float64, dim)
+	for i := 0; i < dim; i++ {
+		out[i] = float64(cFloats[i])
+	}
+	return l2Normalize(out), dim, nil
 }
 
 // IsLocalNeuralASRReady reports whether Sherpa-ONNX C-API and at least one local neural ASR model exist on disk.
@@ -1165,6 +1415,11 @@ func closeSherpaEngine() {
 		if globalSherpa.offlineRec != 0 {
 			_, _, _ = syscall.SyscallN(globalSherpa.api.pDestroyOfflineRecognizer, globalSherpa.offlineRec)
 			globalSherpa.offlineRec = 0
+		}
+		if globalSherpa.speakerExt != 0 && globalSherpa.api.pDestroySpeakerExtractor != 0 {
+			_, _, _ = syscall.SyscallN(globalSherpa.api.pDestroySpeakerExtractor, globalSherpa.speakerExt)
+			globalSherpa.speakerExt = 0
+			globalSherpa.speakerDim = 0
 		}
 		_ = windows.FreeLibrary(globalSherpa.api.handle)
 		globalSherpa.api = nil

@@ -1744,9 +1744,10 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
 
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
               <div class="btn-group">
-                <button type="button" class="btn sm primary" id="skydiveAsrInstallDualBtn" onclick="installSkydiveLocalASR('dual')">一键下载/升级双通极速全套 (推荐 · ~405 MB)</button>
+                <button type="button" class="btn sm primary" id="skydiveAsrInstallDualBtn" onclick="installSkydiveLocalASR('dual')">一键下载/升级双通极速全套 (含 3D-Speaker 声纹 · ~433 MB)</button>
                 <button type="button" class="btn sm" id="skydiveAsrInstallStreamBtn" onclick="installSkydiveLocalASR('streaming')">仅装 20ms 流式字幕包 (~190 MB)</button>
                 <button type="button" class="btn sm" id="skydiveAsrInstallSvBtn" onclick="installSkydiveLocalASR('sensevoice')">仅装 SenseVoiceSmall INT8 (~228 MB)</button>
+                <button type="button" class="btn sm primary" id="skydiveAsrInstallSpeakerBtn" style="display:none" onclick="installSkydiveLocalASR('speaker')">补装 3D-Speaker CAM++ 深度声纹 (~28 MB)</button>
               </div>
               <div class="btn-group">
                 <button type="button" class="btn sm" id="skydiveAsrPrewarmBtn" onclick="prewarmSkydiveLocalASR()">预热模型进内存 (0ms 首句)</button>
@@ -1813,10 +1814,11 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
         <div class="card">
           <div class="card-h">
             <div>
-              <h3>音色声纹锁校准与系统外放串音防护 (Voiceprint Calibration &amp; System Audio Guard)</h3>
-              <span class="sub">本地零隐私外传提取 68 维音色声纹特征，配合 Windows WASAPI 系统外放电平实时感知，过滤旁人插话与视频/会议外放串音</span>
+              <h3>音色声纹锁校准与系统外放串音防护 (3D-Speaker CAM++ 神经声纹 &amp; System Audio Guard)</h3>
+              <span class="sub">基于阿里达摩院开源 3D-Speaker CAM++ 中文 16kHz 文本无关深度声纹 (192维 · C-API 进程内 ~24ms 推理) + 三步长/短句多原型建模，彻底消除短口令元音波动，配合 WASAPI 外放实时抑制旁人插话与视频串音</span>
             </div>
             <div class="btn-group">
+              <span class="tag" id="skydiveVoiceEngineTag">3D-Speaker CAM++ 192维</span>
               <span class="tag" id="skydiveVoiceprintTag">未录入音色</span>
               <span class="tag" id="skydiveSysAudioTag">系统外放监测就绪</span>
             </div>
@@ -1826,17 +1828,65 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
               <span id="skydiveMicIssueText">检测到 Windows 系统麦克风处于静音状态</span>
               <button type="button" class="btn sm primary" id="skydiveBannerUnmuteBtn" onclick="unmuteSkydiveMic()">一键解除系统麦克风静音</button>
             </div>
-            <div style="padding:10px 12px;margin-bottom:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
-              <div style="font-size:13px;margin-bottom:8px">
-                <strong>校准提示：</strong>点击下方录入按钮后，请对着麦克风自然连续说 4 秒话完成本地声纹建模（若系统麦克风处于静音状态，点击录入时会自动尝试解除静音）。
+            <div id="skydiveLegacyVoiceBanner" style="display:none;margin-bottom:10px;padding:10px 12px;border-radius:var(--radius-sm);border:1px solid var(--warn-border,var(--accent));background:var(--warn-bg,var(--bg));font-size:13px;line-height:1.55">
+              <strong>⚠️ 检测到旧版 68 维 MFCC 声纹模板：</strong>传统频谱包络在 2~5 字短口令下易随元音剧烈波动。本机 <strong>3D-Speaker CAM++ (192 维神经声纹)</strong> 已就绪，请点击下方<strong>「第 1 步 → 第 2 步 → 第 3 步」</strong>完成重录升级！
+            </div>
+            <div style="padding:12px 14px;margin-bottom:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+                <div style="font-size:13px">
+                  <strong>三步多原型引导式声纹建模：</strong>自动剥离风扇底噪并同时提取全句 + 1.1s 短口令子窗口多原型（录制与自测期间自动挂起桌面执行，朗读示例口令<strong>不会</strong>误触打开应用）
+                </div>
+                <span class="sub mono" id="skydiveEnrollProgressText" style="font-size:12px">建议依次完成 3 步录入（共 13 秒），覆盖长句与短促桌面口令</span>
               </div>
-              <div class="btn-group">
-                <button type="button" class="btn sm primary" id="skydiveEnrollHostBtn" onclick="enrollSkydiveVoiceHost(false)">宿主机麦克风录入 (4秒)</button>
-                <button type="button" class="btn sm" id="skydiveEnrollBrowserBtn" onclick="enrollSkydiveVoiceBrowser(false)">浏览器麦克风录入 (4秒)</button>
-                <button type="button" class="btn sm" id="skydiveAppendVoiceBtn" style="display:none" onclick="enrollSkydiveVoiceHost(true)">追加样本校准 (+4秒)</button>
-                <button type="button" class="btn sm danger" id="skydiveClearVoiceBtn" style="display:none" onclick="clearSkydiveVoiceprint()">清除声纹</button>
+
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:10px;margin-bottom:10px">
+                <div id="skydiveStep1Card" style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--card-bg,var(--bg));display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+                  <div>
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px">
+                      <strong style="font-size:12.5px">第 1 步 · 连贯基准句 (5秒)</strong>
+                      <span class="tag" id="skydiveStep1Badge" style="font-size:11px">待录入</span>
+                    </div>
+                    <div class="sub" style="font-size:12px;line-height:1.5">点击按钮后自然朗读：<br/><span style="color:var(--fg);font-weight:500">“你好，我正在校准本地桌面语音助手，请记住我的声音特征。”</span></div>
+                  </div>
+                  <button type="button" class="btn sm primary" id="skydiveEnrollHostBtn" onclick="enrollSkydiveVoiceStep(1, 5, false)">录第 1 步建立基准 (5秒)</button>
+                </div>
+
+                <div id="skydiveStep2Card" style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--card-bg,var(--bg));display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+                  <div>
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px">
+                      <strong style="font-size:12.5px">第 2 步 · 高频短促口令 (+4秒)</strong>
+                      <span class="tag" id="skydiveStep2Badge" style="font-size:11px">建议追加</span>
+                    </div>
+                    <div class="sub" style="font-size:12px;line-height:1.5">强化 2~5 字短指令稳定性：<br/><span style="color:var(--fg);font-weight:500">“打开计算器，往下滚一点，切换到浏览器，刷新页面。”</span></div>
+                  </div>
+                  <button type="button" class="btn sm" id="skydiveAppendStep2Btn" onclick="enrollSkydiveVoiceStep(2, 4, true)">录第 2 步短口令 (+4秒)</button>
+                </div>
+
+                <div id="skydiveStep3Card" style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--card-bg,var(--bg));display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+                  <div>
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px">
+                      <strong style="font-size:12.5px">第 3 步 · 跨句语速补采 (+4秒)</strong>
+                      <span class="tag" id="skydiveStep3Badge" style="font-size:11px">建议追加</span>
+                    </div>
+                    <div class="sub" style="font-size:12px;line-height:1.5">覆盖日常快慢语速与句尾声调：<br/><span style="color:var(--fg);font-weight:500">“点击右上角设置按钮，保存当前文件，最小化窗口。”</span></div>
+                  </div>
+                  <button type="button" class="btn sm" id="skydiveAppendVoiceBtn" onclick="enrollSkydiveVoiceStep(3, 4, true)">录第 3 步稳健补采 (+4秒)</button>
+                </div>
               </div>
-              <div id="skydiveGuardTelemetryBox" class="sub mono" style="margin-top:8px;font-size:12px">尚未触发音色比对（录入音色后，每次语音断句都会在此实时显示匹配度与放行/拦截统计）</div>
+
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+                <div class="btn-group">
+                  <button type="button" class="btn sm primary" id="skydiveVerifyHostBtn" onclick="verifySkydiveVoiceHost(3)">试说 3 秒自测相似度 (不触发桌面动作)</button>
+                  <button type="button" class="btn sm" id="skydiveEnrollBrowserBtn" onclick="enrollSkydiveVoiceBrowser(!!(skydiveLastSnap && skydiveLastSnap.voiceprint && skydiveLastSnap.voiceprint.enrolled && !skydiveLastSnap.voiceprint.legacyProfile))">浏览器麦克风录入/追加 (4秒)</button>
+                  <button type="button" class="btn sm" id="skydiveVerifyBrowserBtn" onclick="verifySkydiveVoiceBrowser(3)">浏览器麦克风自测 (3秒)</button>
+                </div>
+                <div class="btn-group">
+                  <button type="button" class="btn sm danger" id="skydiveClearVoiceBtn" style="display:none" onclick="clearSkydiveVoiceprint()">清除声纹</button>
+                </div>
+              </div>
+
+              <div id="skydiveVoiceVerifyBox" class="mono" style="display:none;margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--card-bg,var(--bg));font-size:12.5px;line-height:1.6"></div>
+              <div id="skydiveGuardTelemetryBox" class="sub mono" style="margin-top:8px;font-size:12px">尚未触发音色比对（录入音色后，可点击上方「试说 3 秒自测相似度」验证任意短口令得分，或直接开始实时语音控制）</div>
             </div>
 
             <div class="row">
@@ -6702,16 +6752,47 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
 
   var vp = snap.voiceprint || {};
   var ag = snap.audioGuard || {};
+  var vpEngineTag = document.getElementById('skydiveVoiceEngineTag');
   var vpTag = document.getElementById('skydiveVoiceprintTag');
   var sysTag = document.getElementById('skydiveSysAudioTag');
+  var legacyBanner = document.getElementById('skydiveLegacyVoiceBanner');
+  var progTxt = document.getElementById('skydiveEnrollProgressText');
+  var step1Btn = document.getElementById('skydiveEnrollHostBtn');
+  var step2Btn = document.getElementById('skydiveAppendStep2Btn');
   var appendBtn = document.getElementById('skydiveAppendVoiceBtn');
+  var verifyHostBtn = document.getElementById('skydiveVerifyHostBtn');
+  var verifyBrowserBtn = document.getElementById('skydiveVerifyBrowserBtn');
+  var step1Badge = document.getElementById('skydiveStep1Badge');
+  var step2Badge = document.getElementById('skydiveStep2Badge');
+  var step3Badge = document.getElementById('skydiveStep3Badge');
   var clearBtn = document.getElementById('skydiveClearVoiceBtn');
   var teleBox = document.getElementById('skydiveGuardTelemetryBox');
+  var isNeuralProfile = vp.enrolled && vp.engine && vp.engine.indexOf('campplus') >= 0;
+  var sc = vp.enrolled ? (vp.sampleCount || 1) : 0;
+
+  if (vpEngineTag) {
+    if (isNeuralProfile) {
+      vpEngineTag.textContent = '3D-Speaker CAM++ · ' + (vp.embeddingDim || 192) + '维 (' + (vp.prototypeCount || 1) + ' 原型)';
+      vpEngineTag.className = 'tag ok';
+    } else if (vp.enrolled && vp.legacyProfile) {
+      vpEngineTag.textContent = '旧版 68维 MFCC (待重录升级 CAM++)';
+      vpEngineTag.className = 'tag warn';
+    } else if (vp.neuralReady) {
+      vpEngineTag.textContent = '3D-Speaker CAM++ 192维引擎就绪';
+      vpEngineTag.className = 'tag ok';
+    } else {
+      vpEngineTag.textContent = vp.engineLabel || '本地声纹引擎';
+      vpEngineTag.className = 'tag';
+    }
+  }
+  if (legacyBanner) {
+    legacyBanner.style.display = (vp.enrolled && vp.legacyProfile) ? '' : 'none';
+  }
   if (vpTag) {
     if (vp.enrolled) {
       var pitchInfo = vp.meanPitchHz ? (' · 基频 ' + Math.round(vp.meanPitchHz) + 'Hz') : '';
-      vpTag.textContent = (ag.voiceLockActive ? '声纹锁已激活' : '已录入声纹 (锁未开)') + ' · ' + (vp.sampleCount || 1) + ' 段样本' + pitchInfo;
-      vpTag.className = ag.voiceLockActive ? 'tag ok' : 'tag warn';
+      vpTag.textContent = (ag.voiceLockActive ? '声纹锁已激活' : '已录入声纹 (锁未开)') + ' · ' + sc + ' 步样本' + pitchInfo;
+      vpTag.className = (ag.voiceLockActive && !vp.legacyProfile) ? 'tag ok' : 'tag warn';
     } else if (ag.voiceLockEnabled) {
       vpTag.textContent = '声纹锁已勾选 · 待录入音色';
       vpTag.className = 'tag warn';
@@ -6720,7 +6801,42 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
       vpTag.className = 'tag';
     }
   }
-  if (appendBtn) appendBtn.style.display = vp.enrolled ? '' : 'none';
+  if (progTxt) {
+    if (!vp.enrolled) {
+      progTxt.textContent = '当前未录入：建议依次完成第 1 → 2 → 3 步录入（共 13 秒），覆盖长句与短口令';
+    } else if (vp.legacyProfile) {
+      progTxt.textContent = '当前为旧版 68 维单步样本：请先点「重录第 1 步」切换至 192 维 CAM++ 深度声纹';
+    } else {
+      var doneSteps = Math.min(3, sc);
+      progTxt.textContent = '已完成 ' + doneSteps + '/3 步（累计 ' + sc + ' 段样本 · ' + (vp.prototypeCount || 1) + ' 个长/短句原型 · 有效人声 ' + (vp.totalVoicedSec || 0) + 's）' + (sc < 3 ? ' — 建议继续补齐剩余步骤' : ' — 多原型声纹建模已达最佳状态');
+    }
+  }
+  if (step1Badge) {
+    step1Badge.textContent = (!vp.enrolled || vp.legacyProfile) ? '第 1 步必录' : '已完成 ✓';
+    step1Badge.className = (!vp.enrolled || vp.legacyProfile) ? 'tag warn' : 'tag ok';
+  }
+  if (step2Badge) {
+    step2Badge.textContent = (!vp.enrolled || vp.legacyProfile) ? '待第 1 步后' : (sc >= 2 ? '已完成 ✓' : '推荐下一步');
+    step2Badge.className = (!vp.enrolled || vp.legacyProfile) ? 'tag' : (sc >= 2 ? 'tag ok' : 'tag warn');
+  }
+  if (step3Badge) {
+    step3Badge.textContent = (!vp.enrolled || vp.legacyProfile) ? '待第 1 步后' : (sc >= 3 ? '已完成 ✓' : '建议补采');
+    step3Badge.className = (!vp.enrolled || vp.legacyProfile) ? 'tag' : (sc >= 3 ? 'tag ok' : 'tag warn');
+  }
+  if (step1Btn) {
+    step1Btn.textContent = vp.enrolled ? '重录第 1 步重置模板 (5秒)' : '录第 1 步建立基准 (5秒)';
+    step1Btn.className = (!vp.enrolled || vp.legacyProfile) ? 'btn sm primary' : 'btn sm';
+  }
+  if (step2Btn) {
+    step2Btn.disabled = !vp.enrolled || !!vp.legacyProfile;
+    step2Btn.className = (vp.enrolled && !vp.legacyProfile && sc === 1) ? 'btn sm primary' : 'btn sm';
+  }
+  if (appendBtn) {
+    appendBtn.disabled = !vp.enrolled || !!vp.legacyProfile;
+    appendBtn.className = (vp.enrolled && !vp.legacyProfile && sc === 2) ? 'btn sm primary' : 'btn sm';
+  }
+  if (verifyHostBtn) verifyHostBtn.disabled = !vp.enrolled;
+  if (verifyBrowserBtn) verifyBrowserBtn.disabled = !vp.enrolled;
   if (clearBtn) clearBtn.style.display = vp.enrolled ? '' : 'none';
   if (sysTag) {
     if (!ag.systemAudioGuard) {
@@ -7018,6 +7134,7 @@ function renderSkydiveLocalASR(asr) {
   var rootBox = document.getElementById('skydiveAsrRootBox');
   var instBox = document.getElementById('skydiveAsrInstallBox');
   var dualBtn = document.getElementById('skydiveAsrInstallDualBtn');
+  var spkBtn = document.getElementById('skydiveAsrInstallSpeakerBtn');
 
   var mode = asr.activeMode || 'not_installed';
   if (mode === 'dual_streaming_sensevoice') {
@@ -7042,9 +7159,14 @@ function renderSkydiveLocalASR(asr) {
     sumEl.textContent = asr.activeLabel;
   }
   if (rtBox) {
+    var spkTxt = asr.speakerModelInstalled ? ' · CAM++ 192维声纹已就绪' : ' · 声纹模型待补装';
     rtBox.textContent = asr.runtimeReady
-      ? ('已就绪' + (asr.runtimeVersion ? (' · v' + asr.runtimeVersion) : '') + ' (CGO_ENABLED=0 直连)')
+      ? ('已就绪' + (asr.runtimeVersion ? (' · v' + asr.runtimeVersion) : '') + ' (CGO_ENABLED=0' + spkTxt + ')')
       : '未安装 DLL（点击下方一键下载自动部署）';
+  }
+  if (spkBtn) {
+    spkBtn.disabled = !!asr.installing;
+    spkBtn.style.display = (!asr.speakerModelInstalled) ? '' : 'none';
   }
   if (stBox) {
     stBox.textContent = asr.streamingInstalled
@@ -7061,11 +7183,11 @@ function renderSkydiveLocalASR(asr) {
   }
   if (dualBtn) {
     dualBtn.disabled = !!asr.installing;
-    if (asr.runtimeReady && asr.streamingInstalled && asr.senseVoiceInstalled) {
-      dualBtn.textContent = '双通全套已安装 (点击校验/修复)';
+    if (asr.runtimeReady && asr.streamingInstalled && asr.senseVoiceInstalled && asr.speakerModelInstalled) {
+      dualBtn.textContent = '双通+CAM++声纹全套已安装 (点击校验/修复)';
       dualBtn.className = 'btn sm';
     } else {
-      dualBtn.textContent = asr.installing ? '正在下载开源语音模型...' : '一键下载/升级双通极速全套 (推荐 · ~405 MB)';
+      dualBtn.textContent = asr.installing ? '正在下载开源语音/声纹模型...' : '一键下载/升级双通极速全套 (含 3D-Speaker 声纹 · ~433 MB)';
       dualBtn.className = 'btn sm primary';
     }
   }
@@ -7180,19 +7302,48 @@ async function applySkydiveGuardQuick() {
   }
 }
 
-async function enrollSkydiveVoiceHost(appendSample) {
-  var btnId = appendSample ? 'skydiveAppendVoiceBtn' : 'skydiveEnrollHostBtn';
+function renderSkydiveVoiceVerifyResult(v, errMsg) {
+  var box = document.getElementById('skydiveVoiceVerifyBox');
+  if (!box) return;
+  box.style.display = '';
+  if (errMsg && (!v || !v.ok)) {
+    box.style.borderColor = 'var(--err-border,var(--border))';
+    box.style.color = 'var(--err)';
+    box.textContent = '声纹自测未通过：' + errMsg;
+    return;
+  }
+  v = v || {};
+  var simPct = ((v.similarity || 0) * 100).toFixed(1);
+  var thrPct = Math.round((v.threshold || 0.78) * 100);
+  var badge = v.passed ? '✅ 本人音色匹配通过' : '⚠️ 低于当前拦截阈值';
+  var txtLine = v.transcript ? ('\n识别文本预览：“' + v.transcript + '”（自测模式已自动挂起桌面动作）') : '';
+  box.style.borderColor = v.passed ? 'var(--ok-border,var(--border))' : 'var(--warn-border,var(--err-border))';
+  box.style.color = v.passed ? '' : 'var(--err)';
+  box.textContent = badge + ' · 校准相似度: ' + simPct + '% (当前阈值 ' + thrPct + '%) | CAM++ 原始余弦: ' + (v.rawCosine !== undefined ? Number(v.rawCosine).toFixed(4) : '-')
+    + ' | 有效人声: ' + (v.voicedSec || 0) + 's | 声纹推理: ' + (v.inferMs || 0) + ' ms | 引擎: ' + (v.engineLabel || v.engine || '-') + txtLine;
+}
+
+async function enrollSkydiveVoiceStep(stepNum, seconds, appendSample) {
+  var btnId = stepNum === 1 ? 'skydiveEnrollHostBtn' : (stepNum === 2 ? 'skydiveAppendStep2Btn' : 'skydiveAppendVoiceBtn');
   var btn = document.getElementById(btnId);
   var origText = btn ? btn.textContent : '';
-  var left = 4;
+  var left = seconds || 4;
   var timer = null;
   try {
+    var mh = skydiveLastSnap && skydiveLastSnap.micHealth;
+    if (mh && mh.supported && (mh.endpointMuted || (typeof mh.endpointVolume === 'number' && mh.endpointVolume < 0.05))) {
+      await api('/api/ui/skydive/mic/unmute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+    }
     if (btn) {
       btn.disabled = true;
-      btn.textContent = '正在采集宿主机麦克风 (' + left + 's)...';
+      btn.textContent = '请朗读第 ' + stepNum + ' 步词句 (' + left + 's)...';
       timer = setInterval(function() {
         left = Math.max(1, left - 1);
-        btn.textContent = '请继续自然说话 (' + left + 's)...';
+        btn.textContent = '正在采集第 ' + stepNum + ' 步 (' + left + 's)...';
       }, 1000);
     }
     var r = await api('/api/ui/skydive/voiceprint/enroll', {
@@ -7200,18 +7351,157 @@ async function enrollSkydiveVoiceHost(appendSample) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         mode: 'host_mic',
-        seconds: 4,
+        seconds: seconds || 4,
         appendSample: !!appendSample,
         enableLock: true
       })
     });
     if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true, r.topology || null);
-    toast(appendSample ? '已追加声纹校准样本并更新模型' : '已录入本人音色并自动开启声纹锁');
+    var vp = (r && r.voiceprint) || {};
+    toast('第 ' + stepNum + ' 步录入成功（当前 ' + (vp.prototypeCount || 1) + ' 个声纹原型，累计有效人声 ' + (vp.totalVoicedSec || 0) + 's）');
   } catch (e) {
-    toast(e.message || '宿主机麦克风录入失败', true);
+    toast(e.message || ('第 ' + stepNum + ' 步声纹录入失败'), true);
     loadSkydiveState(false);
   } finally {
     if (timer) clearInterval(timer);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+    if (skydiveLastSnap) renderSkydiveSnapshot(skydiveLastSnap, false, null);
+  }
+}
+
+async function enrollSkydiveVoiceHost(appendSample) {
+  return enrollSkydiveVoiceStep(appendSample ? 2 : 1, appendSample ? 4 : 5, !!appendSample);
+}
+
+async function verifySkydiveVoiceHost(seconds) {
+  var btn = document.getElementById('skydiveVerifyHostBtn');
+  var box = document.getElementById('skydiveVoiceVerifyBox');
+  var origText = btn ? btn.textContent : '';
+  var left = seconds || 3;
+  var timer = null;
+  try {
+    var mh = skydiveLastSnap && skydiveLastSnap.micHealth;
+    if (mh && mh.supported && (mh.endpointMuted || (typeof mh.endpointVolume === 'number' && mh.endpointVolume < 0.05))) {
+      await api('/api/ui/skydive/mic/unmute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+    }
+    if (box) {
+      box.style.display = '';
+      box.style.color = '';
+      box.textContent = '请对着麦克风随意说一句短口令（如“打开计算器”或“往下滚一点”），正在采集 ' + left + ' 秒音频并计算 3D-Speaker CAM++ 相似度...';
+    }
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '请说测试口令 (' + left + 's)...';
+      timer = setInterval(function() {
+        left = Math.max(1, left - 1);
+        btn.textContent = '自测录音中 (' + left + 's)...';
+      }, 1000);
+    }
+    var r = await api('/api/ui/skydive/voiceprint/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'host_mic', seconds: seconds || 3 })
+    });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false, r.topology || null);
+    renderSkydiveVoiceVerifyResult(r && r.verify, '');
+    if (r && r.verify) {
+      toast((r.verify.passed ? '自测通过：' : '自测低于阈值：') + ((r.verify.similarity || 0) * 100).toFixed(1) + '%');
+    }
+  } catch (e) {
+    renderSkydiveVoiceVerifyResult(null, e.message || '宿主机麦克风自测失败');
+    toast(e.message || '声纹自测失败', true);
+  } finally {
+    if (timer) clearInterval(timer);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+}
+
+async function verifySkydiveVoiceBrowser(seconds) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    toast('当前浏览器环境不支持网页麦克风，请使用左侧「试说 3 秒自测相似度」', true);
+    return;
+  }
+  var btn = document.getElementById('skydiveVerifyBrowserBtn');
+  var box = document.getElementById('skydiveVoiceVerifyBox');
+  var origText = btn ? btn.textContent : '';
+  var stream = null;
+  var audioCtx = null;
+  var timer = null;
+  var durSec = seconds || 3;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: { ideal: 2 }, echoCancellation: false, noiseSuppression: false, autoGainControl: true }
+    });
+    var AC = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AC();
+    if (audioCtx.state === 'suspended') await audioCtx.resume();
+    var src = audioCtx.createMediaStreamSource(stream);
+    var inCh = Math.min(2, Math.max(1, src.channelCount || 2));
+    var proc = audioCtx.createScriptProcessor(4096, inCh, inCh);
+    var silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+    var leftChunks = [];
+    var rightChunks = inCh === 2 ? [] : null;
+    proc.onaudioprocess = function(ev) {
+      leftChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+      if (inCh === 2 && ev.inputBuffer.numberOfChannels >= 2) {
+        rightChunks.push(new Float32Array(ev.inputBuffer.getChannelData(1)));
+      } else if (rightChunks) {
+        rightChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+      }
+    };
+    src.connect(proc);
+    proc.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
+    window._skydiveBrowserVerifyRec = { src: src, proc: proc, silentGain: silentGain };
+
+    var left = durSec;
+    if (box) {
+      box.style.display = '';
+      box.style.color = '';
+      box.textContent = '浏览器麦克风自测录音中 (' + left + 's)，请随意说一句指令...';
+    }
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '浏览器自测中 (' + left + 's)...';
+      timer = setInterval(function() {
+        left = Math.max(1, left - 1);
+        btn.textContent = '请继续说话 (' + left + 's)...';
+      }, 1000);
+    }
+    await new Promise(function(res) { setTimeout(res, durSec * 1000 + 120); });
+    proc.disconnect();
+    silentGain.disconnect();
+    src.disconnect();
+    window._skydiveBrowserVerifyRec = null;
+    if (leftChunks.length === 0) throw new Error('浏览器未采集到麦克风音频帧');
+    var sr = Math.round(audioCtx.sampleRate || 48000);
+    var wavB64 = encodeAudioChunksToPCM16WAVBase64(leftChunks, rightChunks, sr);
+    var r = await api('/api/ui/skydive/voiceprint/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'wav', wavBase64: wavB64 })
+    });
+    if (r && r.skydive) renderSkydiveSnapshot(r.skydive, false, r.topology || null);
+    renderSkydiveVoiceVerifyResult(r && r.verify, '');
+  } catch (e) {
+    renderSkydiveVoiceVerifyResult(null, e.message || '浏览器麦克风自测失败');
+    toast(e.message || '浏览器麦克风自测失败', true);
+  } finally {
+    window._skydiveBrowserVerifyRec = null;
+    if (timer) clearInterval(timer);
+    if (stream) stream.getTracks().forEach(function(t) { t.stop(); });
+    if (audioCtx && audioCtx.close) { try { audioCtx.close(); } catch (_) {} }
     if (btn) {
       btn.disabled = false;
       btn.textContent = origText;
@@ -7366,6 +7656,8 @@ async function enrollSkydiveVoiceBrowser(appendSample) {
 async function clearSkydiveVoiceprint() {
   try {
     var r = await api('/api/ui/skydive/voiceprint/clear', { method: 'POST', body: '{}' });
+    var vbox = document.getElementById('skydiveVoiceVerifyBox');
+    if (vbox) { vbox.style.display = 'none'; vbox.textContent = ''; }
     if (r && r.skydive) renderSkydiveSnapshot(r.skydive, true);
     toast('已清除本地音色声纹并关闭声纹锁');
   } catch (e) {

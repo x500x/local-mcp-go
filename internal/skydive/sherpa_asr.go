@@ -26,6 +26,9 @@ const (
 	modelScopeStreamingZipformerBase = "https://modelscope.cn/models/pengzhendong/sherpa-onnx-streaming-zipformer-bilingual-zh-en/resolve/master"
 	modelScopeSenseVoiceInt8Base     = "https://modelscope.cn/models/chriscrs/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/resolve/master"
 	modelScopeSileroVADURL           = "https://modelscope.cn/models/jkman2023/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/master/silero_vad.onnx"
+	speakerCAMPlusPlusFileName       = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+	speakerCAMPlusPlusGitHubURL      = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+	speakerCAMPlusPlusHFMirrorURL    = "https://hf-mirror.com/csukuangfj/speaker-embedding-models/resolve/main/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
 	// Official sherpa-onnx-core v1.13.8 Windows x64 wheel (standard ZIP archive containing sherpa-onnx-c-api.dll & onnxruntime.dll)
 	sherpaCoreWin64WheelSHA256 = "5579e80196d516e6dae23c8f629292ce3142ab8869925d32b94612fd86f93733"
@@ -34,17 +37,18 @@ const (
 )
 
 // LocalNeuralASRStatus describes the installation, runtime health, and loaded models of LocalMCP's
-// built-in open-source Sherpa-ONNX neural streaming speech engine.
+// built-in open-source Sherpa-ONNX neural streaming speech & 3D-Speaker CAM++ voiceprint engine.
 type LocalNeuralASRStatus struct {
-	Supported           bool   `json:"supported"`
-	RootDir             string `json:"rootDir"`
-	RuntimeReady        bool   `json:"runtimeReady"`
-	RuntimeDLLPath      string `json:"runtimeDllPath,omitempty"`
-	RuntimeVersion      string `json:"runtimeVersion,omitempty"`
-	StreamingInstalled  bool   `json:"streamingInstalled"`
-	SenseVoiceInstalled bool   `json:"senseVoiceInstalled"`
-	SileroVADInstalled  bool   `json:"sileroVadInstalled"`
-	Loaded              bool   `json:"loaded"`
+	Supported             bool   `json:"supported"`
+	RootDir               string `json:"rootDir"`
+	RuntimeReady          bool   `json:"runtimeReady"`
+	RuntimeDLLPath        string `json:"runtimeDllPath,omitempty"`
+	RuntimeVersion        string `json:"runtimeVersion,omitempty"`
+	StreamingInstalled    bool   `json:"streamingInstalled"`
+	SenseVoiceInstalled   bool   `json:"senseVoiceInstalled"`
+	SileroVADInstalled    bool   `json:"sileroVadInstalled"`
+	SpeakerModelInstalled bool   `json:"speakerModelInstalled"`
+	Loaded                bool   `json:"loaded"`
 	ActiveMode          string `json:"activeMode"` // "dual_streaming_sensevoice" | "streaming_zipformer" | "sensevoice_int8" | "not_installed"
 	ActiveLabel         string `json:"activeLabel"`
 	Installing          bool   `json:"installing"`
@@ -135,12 +139,25 @@ func checkSileroVADFile(root string) (string, bool) {
 	return "", false
 }
 
+func checkSpeakerEmbeddingFile(root string) (string, bool) {
+	for _, cand := range []string{
+		filepath.Join(root, "models", "speaker", speakerCAMPlusPlusFileName),
+		filepath.Join(root, "models", speakerCAMPlusPlusFileName),
+	} {
+		if st, err := os.Stat(cand); err == nil && st.Size() > 15<<20 {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
 // GetLocalNeuralASRStatus inspects installed open-source Sherpa-ONNX runtime DLLs, models, and active download state.
 func GetLocalNeuralASRStatus() LocalNeuralASRStatus {
 	root := ResolveLocalASRRoot()
 	_, _, svOK := checkSenseVoiceFiles(root)
 	_, _, _, _, _, stOK := checkStreamingZipformerFiles(root)
 	_, vadOK := checkSileroVADFile(root)
+	_, spkOK := checkSpeakerEmbeddingFile(root)
 	dllPath, ver, loaded := sherpaRuntimeProbe(root)
 	rtOK := dllPath != ""
 
@@ -171,36 +188,37 @@ func GetLocalNeuralASRStatus() LocalNeuralASRStatus {
 	asrInstallMu.Unlock()
 
 	return LocalNeuralASRStatus{
-		Supported:           runtime.GOOS == "windows" && runtime.GOARCH == "amd64",
-		RootDir:             root,
-		RuntimeReady:        rtOK,
-		RuntimeDLLPath:      dllPath,
-		RuntimeVersion:      ver,
-		StreamingInstalled:  stOK,
-		SenseVoiceInstalled: svOK,
-		SileroVADInstalled:  vadOK,
-		Loaded:              loaded,
-		ActiveMode:          mode,
-		ActiveLabel:         label,
-		Installing:          installing,
-		InstallStep:         step,
-		InstallBytesDone:    done,
-		InstallBytesTotal:   tot,
-		InstallError:        ierr,
+		Supported:             runtime.GOOS == "windows" && runtime.GOARCH == "amd64",
+		RootDir:               root,
+		RuntimeReady:          rtOK,
+		RuntimeDLLPath:        dllPath,
+		RuntimeVersion:        ver,
+		StreamingInstalled:    stOK,
+		SenseVoiceInstalled:   svOK,
+		SileroVADInstalled:    vadOK,
+		SpeakerModelInstalled: spkOK,
+		Loaded:                loaded,
+		ActiveMode:            mode,
+		ActiveLabel:           label,
+		Installing:            installing,
+		InstallStep:           step,
+		InstallBytesDone:      done,
+		InstallBytesTotal:     tot,
+		InstallError:          ierr,
 	}
 }
 
 // StartInstallLocalNeuralASR starts an asynchronous pure-Go download of the requested open-source
-// Sherpa-ONNX runtime & models ("dual" [recommended], "streaming", or "sensevoice") from domestic high-speed CDNs.
+// Sherpa-ONNX runtime & models ("dual" [recommended], "streaming", "sensevoice", or "speaker").
 func StartInstallLocalNeuralASR(preset string) error {
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		return errors.New("built-in Sherpa-ONNX C-API auto-installer currently targets windows/amd64")
 	}
 	preset = cmp.Or(strings.ToLower(strings.TrimSpace(preset)), "dual")
 	switch preset {
-	case "dual", "streaming", "sensevoice":
+	case "dual", "streaming", "sensevoice", "speaker":
 	default:
-		return fmt.Errorf("unknown ASR preset %q (expected dual, streaming, or sensevoice)", preset)
+		return fmt.Errorf("unknown ASR preset %q (expected dual, streaming, sensevoice, or speaker)", preset)
 	}
 
 	asrInstallMu.Lock()
@@ -415,6 +433,21 @@ func runInstallLocalNeuralASR(ctx context.Context, preset string) error {
 			}
 			if err := downloadFileAtomicWithProgress(ctx, modelScopeSenseVoiceInt8Base+"/model.int8.onnx", filepath.Join(dir, "model.int8.onnx"), "正在下载阿里通义 SenseVoiceSmall INT8 模型 (2/2 · 228 MB)..."); err != nil {
 				return err
+			}
+		}
+	}
+	if preset == "dual" || preset == "speaker" {
+		if _, ok := checkSpeakerEmbeddingFile(root); !ok {
+			spkDst := filepath.Join(root, "models", "speaker", speakerCAMPlusPlusFileName)
+			var spkErr error
+			for _, u := range []string{speakerCAMPlusPlusGitHubURL, speakerCAMPlusPlusHFMirrorURL} {
+				spkErr = downloadFileAtomicWithProgress(ctx, u, spkDst, "正在下载阿里 3D-Speaker CAM++ 中文 16kHz 深度声纹模型 (27 MB)...")
+				if spkErr == nil {
+					break
+				}
+			}
+			if spkErr != nil && preset == "speaker" {
+				return spkErr
 			}
 		}
 	}

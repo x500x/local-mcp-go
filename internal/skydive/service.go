@@ -1617,33 +1617,91 @@ func (m *Manager) EnrollVoiceFromHostMic(ctx context.Context, duration time.Dura
 	if duration < 2*time.Second {
 		duration = 4 * time.Second
 	}
-	if duration > 10*time.Second {
-		duration = 10 * time.Second
+	if duration > 12*time.Second {
+		duration = 12 * time.Second
 	}
-	var pcm16k []byte
-	if m.audioGuard != nil {
-		if tapped, ok := m.audioGuard.TapLiveMicPCM16K(ctx, duration); ok && len(tapped) > 0 {
-			pcm16k = tapped
-		}
-	}
-	if len(pcm16k) == 0 {
-		captured, err := captureStandaloneHostMicPCM16K(ctx, duration)
-		if err != nil {
-			m.record.Add("host mic capture failed: %v", err)
-			return m.voiceprints.Status(), err
-		}
-		pcm16k = captured
+	pcm16k, err := m.captureOrTapHostMicPCM16K(ctx, duration)
+	if err != nil {
+		return m.voiceprints.Status(), err
 	}
 	st, err := m.voiceprints.EnrollPCM16K(pcm16k, appendSample)
 	if err != nil {
 		m.record.Add("voiceprint host-mic enroll failed: %v", err)
 		return st, err
 	}
-	m.record.Add("voiceprint enrolled from host mic (samples=%d, voiced=%.2fs)", st.SampleCount, st.TotalVoicedSec)
+	m.record.Add("voiceprint enrolled from host mic (engine=%s, dim=%d, samples=%d, protos=%d, voiced=%.2fs)",
+		st.Engine, st.EmbeddingDim, st.SampleCount, st.PrototypeCount, st.TotalVoicedSec)
 	m.mu.Lock()
 	m.notifyLocked()
 	m.mu.Unlock()
 	return st, nil
+}
+
+func (m *Manager) captureOrTapHostMicPCM16K(ctx context.Context, duration time.Duration) ([]byte, error) {
+	if m.audioGuard != nil {
+		if tapped, ok := m.audioGuard.TapLiveMicPCM16K(ctx, duration); ok && len(tapped) > 0 {
+			return tapped, nil
+		}
+	}
+	captured, err := captureStandaloneHostMicPCM16K(ctx, duration)
+	if err != nil {
+		m.record.Add("host mic capture failed: %v", err)
+		return nil, err
+	}
+	return captured, nil
+}
+
+func (m *Manager) verifyPCM16KSample(pcm16k []byte) VoiceprintVerifyResult {
+	cfg := m.currentSettings()
+	res := m.voiceprints.VerifySamplePCM16K(pcm16k, cfg.VoiceThreshold)
+	if res.OK && IsLocalNeuralASRReady() {
+		if txt, _, _ := sherpaRecognizePCM16K(pcm16k, voiceprintSampleRate); txt != "" {
+			res.Transcript = cleanTranscribedText(txt)
+		}
+	}
+	if res.OK {
+		m.record.Add("voiceprint self-test (%s, sim=%.3f, rawCos=%.4f, thr=%.2f, passed=%v, voiced=%.2fs, infer=%.1fms, text=%q)",
+			res.Engine, res.Similarity, res.RawCosine, res.Threshold, res.Passed, res.VoicedSec, res.InferMs, res.Transcript)
+	}
+	return res
+}
+
+// VerifyVoiceFromWAV runs a live speaker verification self-test on a 16-bit PCM WAV clip without executing desktop commands.
+func (m *Manager) VerifyVoiceFromWAV(wav []byte) (VoiceprintVerifyResult, error) {
+	if m == nil || m.voiceprints == nil {
+		return VoiceprintVerifyResult{}, errors.New("voiceprint store not initialized")
+	}
+	pcm16k, err := decodeWAVToMono16K(wav)
+	if err != nil {
+		return VoiceprintVerifyResult{OK: false, Message: err.Error()}, err
+	}
+	res := m.verifyPCM16KSample(pcm16k)
+	if !res.OK {
+		return res, errors.New(res.Message)
+	}
+	return res, nil
+}
+
+// VerifyVoiceFromHostMic captures a short phrase from the host microphone and runs speaker verification + ASR preview.
+func (m *Manager) VerifyVoiceFromHostMic(ctx context.Context, duration time.Duration) (VoiceprintVerifyResult, error) {
+	if m == nil || m.voiceprints == nil {
+		return VoiceprintVerifyResult{}, errors.New("voiceprint store not initialized")
+	}
+	if duration < 1500*time.Millisecond {
+		duration = 3 * time.Second
+	}
+	if duration > 8*time.Second {
+		duration = 8 * time.Second
+	}
+	pcm16k, err := m.captureOrTapHostMicPCM16K(ctx, duration)
+	if err != nil {
+		return VoiceprintVerifyResult{OK: false, Message: err.Error()}, err
+	}
+	res := m.verifyPCM16KSample(pcm16k)
+	if !res.OK {
+		return res, errors.New(res.Message)
+	}
+	return res, nil
 }
 
 // ClearVoiceprint deletes the persisted local speaker voiceprint profile.
