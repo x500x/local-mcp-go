@@ -73,7 +73,7 @@ func NewDirectLink(opts DirectLinkOptions, on LinkEvents) (Link, string) {
 		opts.Platform = PlatformName()
 	}
 	if opts.Client == nil {
-		opts.Client = &http.Client{Timeout: 120 * time.Second}
+		opts.Client = &http.Client{Timeout: 25 * time.Second}
 	}
 	return &directLink{
 		opts:      opts,

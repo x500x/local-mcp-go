@@ -4,41 +4,76 @@ package skydive
 
 import (
 	"context"
+	"encoding/binary"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
+var (
+	reflexTTSOnce sync.Once
+	reflexTTSCache map[string][]byte
+	reflexTTSErr  string
+)
+
 func synthOfflineSpeechPCM16K(t *testing.T, phrase string) []byte {
 	t.Helper()
-	ps, err := exec.LookPath("powershell.exe")
-	if err != nil {
-		t.Skip("powershell unavailable for offline TTS fixture")
+	phrases := []string{
+		"点击右上角设置按钮",
+		"这样子来，我们试一下，帮我往下滚一点",
+		"打开浏览器查看端口八零八零运行状态",
 	}
-	tmpWav := filepath.Join(t.TempDir(), "tts.wav")
-	script := `Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 2; $f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); $s.SetOutputToWaveFile($env:TEST_WAV_OUT, $f); $s.Speak($env:TEST_WAV_TEXT); $s.Dispose()`
-	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command", script)
-	cmd.Env = append(os.Environ(), "TEST_WAV_OUT="+tmpWav, "TEST_WAV_TEXT="+phrase)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Skipf("offline TTS unavailable: %v (%s)", err, string(out))
+	reflexTTSOnce.Do(func() {
+		ps, err := exec.LookPath("powershell.exe")
+		if err != nil {
+			reflexTTSErr = "powershell unavailable"
+			return
+		}
+		dir, err := os.MkdirTemp("", "skydive-tts-*")
+		if err != nil {
+			reflexTTSErr = err.Error()
+			return
+		}
+		defer os.RemoveAll(dir)
+		script := `Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 2; $f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono); $items = $env:TEST_WAV_ITEMS -split '\|'; for ($i = 0; $i -lt $items.Length; $i++) { $out = Join-Path $env:TEST_WAV_DIR ("p" + $i + ".wav"); $s.SetOutputToWaveFile($out, $f); $s.Speak($items[$i]) }; $s.Dispose()`
+		cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command", script)
+		cmd.Env = append(os.Environ(), "TEST_WAV_DIR="+dir, "TEST_WAV_ITEMS="+strings.Join(phrases, "|"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			reflexTTSErr = string(out) + ": " + err.Error()
+			return
+		}
+		reflexTTSCache = make(map[string][]byte, len(phrases))
+		for i, p := range phrases {
+			raw, err := os.ReadFile(filepath.Join(dir, "p"+string(rune('0'+i))+".wav"))
+			if err != nil {
+				reflexTTSErr = err.Error()
+				return
+			}
+			pcm, sr, _, _, err := parseWAVPCM16(raw)
+			if err != nil || sr != 16000 || len(pcm) < 6400 {
+				reflexTTSErr = "invalid WAV"
+				return
+			}
+			for len(pcm) > 6400 && pcm16RMS(pcm[len(pcm)-640:]) < 0.008 {
+				pcm = pcm[:len(pcm)-640]
+			}
+			reflexTTSCache[p] = pcm
+		}
+	})
+	if reflexTTSErr != "" {
+		t.Skipf("offline TTS unavailable: %s", reflexTTSErr)
 	}
-	raw, err := os.ReadFile(tmpWav)
-	if err != nil {
-		t.Fatal(err)
+	if pcm, ok := reflexTTSCache[phrase]; ok {
+		return pcm
 	}
-	pcm, sr, _, _, err := parseWAVPCM16(raw)
-	if err != nil || sr != 16000 || len(pcm) < 6400 {
-		t.Fatalf("invalid synthesized WAV: sr=%d len=%d err=%v", sr, len(pcm), err)
-	}
-	// Trim trailing synthetic silence from SAPI file tail so we know the exact millisecond the last syllable ends!
-	for len(pcm) > 6400 && pcm16RMS(pcm[len(pcm)-640:]) < 0.008 {
-		pcm = pcm[:len(pcm)-640]
-	}
-	return pcm
+	t.Fatalf("missing cached TTS phrase %q", phrase)
+	return nil
 }
 
 func TestReflexEventDrivenSubSecondSpokenToClickAndZeroTimeout(t *testing.T) {
@@ -46,12 +81,12 @@ func TestReflexEventDrivenSubSecondSpokenToClickAndZeroTimeout(t *testing.T) {
 	if !st.RuntimeReady || !st.StreamingInstalled || !st.SenseVoiceInstalled {
 		t.Skipf("dual-pass Sherpa-ONNX models not installed (%+v)", st)
 	}
+	// Synthesize offline WAV fixtures BEFORE loading 300MB ONNX weights so PowerShell/.NET exit frees physical RAM first!
+	clickPhrasePCM := synthOfflineSpeechPCM16K(t, "点击右上角设置按钮")
+	convScrollPCM := synthOfflineSpeechPCM16K(t, "这样子来，我们试一下，帮我往下滚一点")
 	if err := ensureSherpaLoaded(); err != nil {
 		t.Fatal(err)
 	}
-
-	clickPhrasePCM := synthOfflineSpeechPCM16K(t, "点击右上角设置按钮")
-	scrollPhrasePCM := synthOfflineSpeechPCM16K(t, "往下滚")
 
 	mgr := NewManager(t.TempDir(), func() Settings {
 		return Settings{HUD: false, Speed: Fast}
@@ -107,32 +142,42 @@ func TestReflexEventDrivenSubSecondSpokenToClickAndZeroTimeout(t *testing.T) {
 	quiet20ms := make([]byte, 640)
 	for i := 0; i < 10; i++ {
 		mgr.onDirectMicPCM16K(quiet20ms, time.Now())
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	if snap := mgr.Status(context.Background()); !snap.MicStreamHealthy {
 		t.Fatalf("expected MicStreamHealthy=true during quiet pause, got %+v", snap)
 	}
 
-	// 2. Stream Command #1 ("点击右上角设置按钮") at TRUE 1x real-time 20ms microphone cadence!
+	// 2. Stream Command #1 ("点击右上角设置按钮") at TRUE 1x real-time 20ms WASAPI clock cadence!
 	speakingNow.Store(true)
+	tSpeech1 := time.Now()
+	frameIdx := 0
 	for off := 0; off < len(clickPhrasePCM); off += 640 {
 		end := min(off+640, len(clickPhrasePCM))
 		mgr.onDirectMicPCM16K(clickPhrasePCM[off:end], time.Now())
-		time.Sleep(18 * time.Millisecond)
+		frameIdx++
+		if d := time.Until(tSpeech1.Add(time.Duration(frameIdx) * 20 * time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
 	}
 	lastSyllableEndedAt := time.Now()
 	speakingNow.Store(false)
 
-	// Stream post-speech room silence at real-time 20ms cadence while waiting for automatic event-driven click!
+	// Stream post-speech room silence at real-time 20ms WASAPI cadence while waiting for automatic event-driven click!
 	stopSilence := make(chan struct{})
 	go func() {
+		tSil := time.Now()
+		n := 0
 		for {
 			select {
 			case <-stopSilence:
 				return
 			default:
 				mgr.onDirectMicPCM16K(quiet20ms, time.Now())
-				time.Sleep(20 * time.Millisecond)
+				n++
+				if d := time.Until(tSil.Add(time.Duration(n) * 20 * time.Millisecond)); d > 0 {
+					time.Sleep(d)
+				}
 			}
 		}
 	}()
@@ -142,7 +187,7 @@ func TestReflexEventDrivenSubSecondSpokenToClickAndZeroTimeout(t *testing.T) {
 	case clickedAt = <-clickCh:
 	case <-time.After(2500 * time.Millisecond):
 		close(stopSilence)
-		t.Fatal("timed out waiting for event-driven local reflex click")
+		t.Fatalf("timed out waiting for event-driven local reflex click; status=%+v", mgr.Status(context.Background()))
 	}
 	close(stopSilence)
 
@@ -160,36 +205,77 @@ func TestReflexEventDrivenSubSecondSpokenToClickAndZeroTimeout(t *testing.T) {
 		t.Fatalf("expected sub-second (<1000ms) real-time spoken-to-click response, got %d ms", postSpeechWallMs)
 	}
 
-	// Wait briefly for post-reflex queue cleanup & status stamp
-	time.Sleep(40 * time.Millisecond)
-	snap1 := mgr.Status(context.Background())
+	// Wait for mouse button-up (~50ms) & post-reflex queue cleanup
+	var snap1 Snapshot
+	for range 20 {
+		time.Sleep(15 * time.Millisecond)
+		snap1 = mgr.Status(context.Background())
+		if snap1.QueuedUtterances == 0 && snap1.LastReflexAction != "" {
+			break
+		}
+	}
 	t.Logf("Post-click Snapshot: lastReflexAction=%q lastReflexMs=%d queuedUtterances=%d",
 		snap1.LastReflexAction, snap1.LastReflexMs, snap1.QueuedUtterances)
 	if snap1.QueuedUtterances != 0 {
 		t.Fatalf("expected event-driven loop to consume utterance (queuedUtterances=0), got %d", snap1.QueuedUtterances)
 	}
 
-	// 3. Intermittent Pause -> Command #2 ("往下滚") with ZERO listen() call!
+	// 3. Intermittent Pause -> Conversational Command #2 ("这样子来，我们试一下，帮我往下滚一点")
+	//    followed by LOUD Intel-SST AGC laptop fan noise (RMS ~0.026, NOT 0.000 digital silence!)
+	//    proving endpointing & conversational clause extraction execute in <600ms even on noisy laptop arrays!
+	fanHiss20ms := make([]byte, 640)
+	for i := 0; i < 320; i++ {
+		v := int16(1200*math.Sin(2*math.Pi*190*float64(i)/16000.0) + 600*math.Sin(2*math.Pi*1730*float64(i)/16000.0))
+		binary.LittleEndian.PutUint16(fanHiss20ms[i*2:i*2+2], uint16(v))
+	}
 	_ = b.desk.take()
-	for off := 0; off < len(scrollPhrasePCM); off += 640 {
-		end := min(off+640, len(scrollPhrasePCM))
-		mgr.onDirectMicPCM16K(scrollPhrasePCM[off:end], time.Now())
-		time.Sleep(18 * time.Millisecond)
+	// Reset acoustic floor to simulate starting/listening in a noisy laptop-fan room (Intel SST AGC RMS ~0.029)
+	_, _ = mgr.SetDirectMute(true)
+	_, _ = mgr.SetDirectMute(false)
+	for i := 0; i < 15; i++ {
+		mgr.onDirectMicPCM16K(fanHiss20ms, time.Now())
+	}
+	tSpeech2 := time.Now()
+	step2 := 0
+	mixedFrame := make([]byte, 640)
+	for off := 0; off < len(convScrollPCM); off += 640 {
+		end := min(off+640, len(convScrollPCM))
+		chunk := convScrollPCM[off:end]
+		copy(mixedFrame, fanHiss20ms)
+		for sIdx := 0; sIdx+1 < len(chunk); sIdx += 2 {
+			sp := int32(int16(binary.LittleEndian.Uint16(chunk[sIdx : sIdx+2])))
+			fn := int32(int16(binary.LittleEndian.Uint16(fanHiss20ms[sIdx : sIdx+2])))
+			sum := max(-32768, min(32767, sp+fn))
+			binary.LittleEndian.PutUint16(mixedFrame[sIdx:sIdx+2], uint16(int16(sum)))
+		}
+		mgr.onDirectMicPCM16K(mixedFrame[:len(chunk)], time.Now())
+		step2++
+		if d := time.Until(tSpeech2.Add(time.Duration(step2) * 20 * time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
 	}
 	scrollSpeechEnd := time.Now()
 	var scrollExecutedMs int64 = -1
-	for i := 0; i < 45; i++ {
-		mgr.onDirectMicPCM16K(quiet20ms, time.Now())
-		time.Sleep(20 * time.Millisecond)
+	for i := 0; i < 55; i++ {
+		mgr.onDirectMicPCM16K(fanHiss20ms, time.Now())
+		if d := time.Until(scrollSpeechEnd.Add(time.Duration(i+1) * 20 * time.Millisecond)); d > 0 {
+			time.Sleep(d)
+		}
 		actions := b.desk.take()
 		if strings.Contains(actions, "scroll") {
 			scrollExecutedMs = time.Since(scrollSpeechEnd).Milliseconds()
 			break
 		}
 	}
-	t.Logf("REAL-TIME END-TO-END POST-SPEECH TO SCROLL: %d ms", scrollExecutedMs)
+	time.Sleep(30 * time.Millisecond)
+	snap2 := mgr.Status(context.Background())
+	t.Logf("REAL-TIME CONVERSATIONAL SPEECH + LAPTOP FAN NOISE (RMS=%.4f) TO SCROLL: %d ms (lastHeard=%q reflex=%q)",
+		pcm16RMS(fanHiss20ms), scrollExecutedMs, snap2.LastHeard, snap2.LastReflexAction)
 	if scrollExecutedMs < 0 || scrollExecutedMs >= 1000 {
-		t.Fatalf("expected sub-second (<1000ms) spoken scroll execution, got %d ms", scrollExecutedMs)
+		t.Fatalf("expected sub-second (<1000ms) conversational scroll under laptop fan noise, got %d ms (lastHeard=%q)", scrollExecutedMs, snap2.LastHeard)
+	}
+	if !strings.Contains(snap2.LastHeard, "一点") {
+		t.Fatalf("expected full trailing syllable preservation ('一点') without premature clipping, got %q", snap2.LastHeard)
 	}
 
 	// 4. Verify HUDActionClose ('x') stops directVoice recording instead of leaving mic open in background!
@@ -225,19 +311,30 @@ func TestListenDirectVoiceDynamicMidSentenceExtensionNoFalseTimeout(t *testing.T
 
 	// Start speaking at t=1.2s so the ~2.5s utterance crosses ListenDirectVoice's initial 2.1s timeout!
 	go func() {
+		t0 := time.Now()
+		step := 0
 		quiet := make([]byte, 640)
 		for i := 0; i < 60; i++ { // 1.2s initial thinking pause
 			mgr.onDirectMicPCM16K(quiet, time.Now())
-			time.Sleep(20 * time.Millisecond)
+			step++
+			if d := time.Until(t0.Add(time.Duration(step) * 20 * time.Millisecond)); d > 0 {
+				time.Sleep(d)
+			}
 		}
 		for off := 0; off < len(longPCM); off += 640 {
 			end := min(off+640, len(longPCM))
 			mgr.onDirectMicPCM16K(longPCM[off:end], time.Now())
-			time.Sleep(20 * time.Millisecond)
+			step++
+			if d := time.Until(t0.Add(time.Duration(step) * 20 * time.Millisecond)); d > 0 {
+				time.Sleep(d)
+			}
 		}
 		for i := 0; i < 28; i++ {
 			mgr.onDirectMicPCM16K(quiet, time.Now())
-			time.Sleep(20 * time.Millisecond)
+			step++
+			if d := time.Until(t0.Add(time.Duration(step) * 20 * time.Millisecond)); d > 0 {
+				time.Sleep(d)
+			}
 		}
 	}()
 

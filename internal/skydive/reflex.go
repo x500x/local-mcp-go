@@ -205,14 +205,99 @@ func stripPunctAndSpace(s string) string {
 func trimCommandPolitePrefix(s string) string {
 	s = strings.TrimSpace(s)
 	s = strings.TrimRight(s, "。，！？.!?,;；、~～ ")
-	for _, p := range []string{"请帮我", "麻烦帮我", "帮我把", "帮我", "请把", "麻烦", "立即", "马上", "现在", "please "} {
-		if after, ok := strings.CutPrefix(strings.ToLower(s), p); ok {
-			s = strings.TrimSpace(s[len(s)-len(after):])
-		} else if strings.HasPrefix(s, p) {
-			s = strings.TrimSpace(strings.TrimPrefix(s, p))
+	if s == "" {
+		return ""
+	}
+	// If the user spoke a conversational lead-in ("这样子来，我们试一下，帮我打开一下计算器"),
+	// pick the last clause containing an actionable desktop command verb unless multi-step chaining ("然后"/"接着") is used.
+	lowAll := strings.ToLower(s)
+	hasChain := false
+	for _, ch := range []string{"然后", "接着", "再把", "并且", "之后"} {
+		if strings.Contains(lowAll, ch) {
+			hasChain = true
+			break
+		}
+	}
+	if !hasChain && strings.ContainsAny(s, "，,。！？;；") {
+		clauses := strings.FieldsFunc(s, func(r rune) bool {
+			return strings.ContainsRune("，,。！？;；", r)
+		})
+		actionKws := []string{
+			"打开", "启动", "运行", "点击", "点一下", "点开", "双击", "右键", "右击", "按一下", "选择",
+			"往下", "向下", "往上", "向上", "滚到", "拉到", "滑到", "回到", "下一页", "上一页", "后退", "返回", "前进", "刷新",
+			"输入", "打字", "键入", "搜索", "查找", "切换到", "切到", "聚焦", "最小化", "最大化", "关闭", "关掉", "新建",
+			"复制", "粘贴", "全选", "撤销", "重做", "保存", "回车", "确认", "取消", "显示桌面",
+			"open ", "click ", "scroll", "type ", "search ", "switch to ",
+		}
+		for i := len(clauses) - 1; i >= 0; i-- {
+			cl := strings.TrimSpace(clauses[i])
+			clLow := strings.ToLower(cl)
+			for _, kw := range actionKws {
+				if strings.Contains(clLow, kw) {
+					s = cl
+					i = -1
+					break
+				}
+			}
+		}
+	}
+	for round := 0; round < 6; round++ {
+		changed := false
+		for _, p := range []string{
+			"这样子来", "这样子", "那我们", "我们来", "我们试一下", "试一下", "试试看", "先试一下",
+			"请帮我", "麻烦帮我", "你帮我", "给我把", "帮我把", "请把", "你把", "给我", "帮我", "麻烦",
+			"你先", "请你", "你给我", "你", "先", "来", "那", "好", "喂", "诶", "立即", "马上", "现在", "please ",
+		} {
+			if strings.HasPrefix(strings.ToLower(s), p) {
+				s = strings.TrimSpace(s[len(p):])
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	// Strip trailing conversational particles (except for literal "输入 ..." dictation payloads)
+	lowS := strings.ToLower(s)
+	if !strings.HasPrefix(lowS, "输入") && !strings.HasPrefix(lowS, "打字") && !strings.HasPrefix(lowS, "type ") {
+		for _, suf := range []string{"看看吧", "试试吧", "好不好", "可以吗", "行不行", "看看", "试试", "一下吧", "一下", "一点", "吧", "呢", "啊", "呀", "哦", "呗"} {
+			if len([]rune(s)) > len([]rune(suf))+1 && strings.HasSuffix(s, suf) {
+				s = strings.TrimSpace(strings.TrimSuffix(s, suf))
+			}
+		}
+	}
+	// Normalize common Mandarin "把 X <action>" patterns
+	if strings.HasPrefix(s, "把") && len([]rune(s)) >= 4 {
+		rest := strings.TrimPrefix(s, "把")
+		rest = strings.TrimPrefix(rest, "这个")
+		rest = strings.TrimPrefix(rest, "当前")
+		switch {
+		case strings.HasSuffix(rest, "最小化"):
+			return "最小化"
+		case strings.HasSuffix(rest, "最大化"):
+			return "最大化"
+		case strings.HasSuffix(rest, "关掉") || strings.HasSuffix(rest, "关闭"):
+			target := strings.TrimSuffix(strings.TrimSuffix(rest, "关掉"), "关闭")
+			if strings.Contains(target, "标签") {
+				return "关闭标签页"
+			}
+			if target == "" || strings.Contains(target, "窗口") {
+				return "关闭窗口"
+			}
+		case strings.HasSuffix(rest, "打开"):
+			target := strings.TrimSpace(strings.TrimSuffix(rest, "打开"))
+			if target != "" {
+				return "打开" + target
+			}
 		}
 	}
 	return strings.TrimSpace(s)
+}
+
+func isDictationReflexCandidate(s string) bool {
+	t := strings.ToLower(trimCommandPolitePrefix(s))
+	return strings.HasPrefix(t, "输入") || strings.HasPrefix(t, "打字") || strings.HasPrefix(t, "键入") || strings.HasPrefix(t, "type ")
 }
 
 func extractSpatialAndCleanTarget(raw string) (target string, zone spatialZone) {

@@ -789,12 +789,14 @@ func ProbeLocalMagpie(ctx context.Context, baseURL, apiKey string) (reachable bo
 	}
 	var parsed struct {
 		Data []struct {
-			ID          string `json:"id"`
-			DisplayName string `json:"display_name"`
-			MagpieLabel string `json:"magpie_label"`
-			OwnedBy     string `json:"owned_by"`
-			ToolCall    *bool  `json:"tool_call"`
-			Modalities  struct {
+			ID              string   `json:"id"`
+			DisplayName     string   `json:"display_name"`
+			MagpieLabel     string   `json:"magpie_label"`
+			OwnedBy         string   `json:"owned_by"`
+			Free            bool     `json:"free"`
+			ToolCall        *bool    `json:"tool_call"`
+			NativeEndpoints []string `json:"native_endpoints"`
+			Modalities      struct {
 				Input []string `json:"input"`
 			} `json:"modalities"`
 		} `json:"data"`
@@ -817,13 +819,16 @@ func ProbeLocalMagpie(ctx context.Context, baseURL, apiKey string) (reachable bo
 		if !hasImage || !hasTools {
 			continue
 		}
-		label := cmp.Or(strings.TrimSpace(item.MagpieLabel), strings.TrimSpace(item.DisplayName), id)
 		mode := "direct"
 		if strings.HasPrefix(id, "sd-") {
 			mode = "webrtc"
 		} else if IsLiveRealtimeModel(id) {
 			mode = "live"
+		} else if len(item.NativeEndpoints) > 0 && !slices.Contains(item.NativeEndpoints, "/v1/chat/completions") {
+			// Skip /v1/responses-only entries (such as xingchiapi/stream-guard) that 404 or hang on /v1/chat/completions.
+			continue
 		}
+		label := cmp.Or(strings.TrimSpace(item.MagpieLabel), strings.TrimSpace(item.DisplayName), id)
 		out = append(out, ModelOption{
 			ID:       id,
 			Label:    label,
@@ -831,6 +836,7 @@ func ProbeLocalMagpie(ctx context.Context, baseURL, apiKey string) (reachable bo
 			Mode:     mode,
 			Vision:   true,
 			Tools:    hasTools,
+			Free:     item.Free,
 		})
 	}
 	if WebRTCSupported {
@@ -865,14 +871,17 @@ func looksLikeVisionModel(id string) bool {
 
 func visionModelPriority(id string) int {
 	low := strings.ToLower(strings.TrimSpace(id))
+	score := 1
 	switch {
-	case strings.Contains(low, "gpt-6") || strings.Contains(low, "gemini") || strings.Contains(low, "claude-sonnet") || strings.Contains(low, "claude-opus"):
-		return 3
-	case strings.Contains(low, "gpt-5") || strings.Contains(low, "gpt-4o") || strings.Contains(low, "vl") || strings.Contains(low, "omni"):
-		return 2
-	default:
-		return 1
+	case strings.Contains(low, "glm-5.3-flash") || strings.Contains(low, "gemini") || strings.Contains(low, "claude-sonnet"):
+		score = 3
+	case strings.Contains(low, "gpt-5") || strings.Contains(low, "gpt-4o") || strings.Contains(low, "vl") || strings.Contains(low, "omni") || strings.Contains(low, "flash"):
+		score = 2
 	}
+	if strings.HasPrefix(low, "auto/") || strings.HasPrefix(low, "workbuddy/") {
+		score++
+	}
+	return score
 }
 
 type offerBinder interface {

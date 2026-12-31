@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -152,7 +153,7 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 		m.directVAD = newFastDirectUtteranceVAD()
 	}
 	if m.directSherpa == nil && !hasOfflineTranscribeHookForTest() && isRealDesktopAudioHost(m.host) && IsLocalNeuralASRReady() {
-		m.directSherpa = newSherpaStreamSession(m.onDirectLivePartial, m.onDirectSherpaFinalUtterance)
+		m.directSherpa = m.newConfiguredSherpaSession()
 	}
 	realHost := isRealDesktopAudioHost(m.host)
 	m.mu.Unlock()
@@ -282,6 +283,84 @@ func (m *Manager) onDirectLivePartial(partial string) {
 	m.syncHUD(false)
 }
 
+func (m *Manager) newConfiguredSherpaSession() *sherpaStreamSession {
+	sh := newSherpaStreamSession(m.onDirectLivePartial, m.onDirectSherpaFinalUtterance)
+	if sh != nil {
+		sh.SetFastReflex(m.onDirectSherpaFastReflex)
+	}
+	return sh
+}
+
+func (m *Manager) onDirectSherpaFastReflex(pcm16k []byte, onlineText, engine string, conf float64) bool {
+	if m == nil || len(pcm16k) == 0 {
+		return false
+	}
+	clean := cleanTranscribedText(onlineText)
+	if clean == "" || hasOfflineTranscribeHookForTest() || !m.canAutoActLocally() {
+		return false
+	}
+	m.mu.Lock()
+	hasSyncWaiter := len(m.waiters) > 0
+	m.mu.Unlock()
+	if hasSyncWaiter {
+		return false
+	}
+
+	if m.audioGuard != nil {
+		allowed, sim, reason := m.audioGuard.VerifyUtterancePCM16K(pcm16k)
+		if !allowed {
+			m.mu.Lock()
+			m.livePartial = ""
+			m.mu.Unlock()
+			m.syncHUD(false)
+			m.record.Add("MCP direct voice utterance rejected (%s, sim=%.3f)", cmp.Or(reason, "guard"), math.Round(sim*1000)/1000)
+			return true
+		}
+	}
+
+	rctx, rcancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	res := m.ExecuteLocalReflex(rctx, clean)
+	rcancel()
+	if !res.Handled {
+		return false
+	}
+
+	if m.privacy != nil && m.privacy.Enabled != nil && m.privacy.Enabled() && m.privacy.MaskText != nil {
+		clean = m.privacy.MaskText(clean)
+	}
+	durMs := int64(len(pcm16k)/2) * 1000 / vadSampleRate
+	m.mu.Lock()
+	m.livePartial = ""
+	m.directUtteranceSeq++
+	seq := m.directUtteranceSeq
+	m.lastHeard = clean
+	m.prompt = clean
+	m.lastReflexAction = res.Summary
+	m.lastReflexMs = res.ElapsedMs
+	m.hudCustomStatus = res.Summary
+	m.hudReply = ""
+	statusStamp := res.Summary
+	m.notifyLocked()
+	m.mu.Unlock()
+	m.syncHUD(false)
+	m.record.Add("Skydive streaming-pass reflex #%d executed (%d ms, audio=%d ms, engine=%s, conf=%.2f): %s [heard=%q]",
+		seq, res.ElapsedMs, durMs, engine, conf, res.Action, clean)
+
+	time.AfterFunc(2200*time.Millisecond, func() {
+		m.mu.Lock()
+		changed := false
+		if m.hudCustomStatus == statusStamp {
+			m.hudCustomStatus = ""
+			changed = true
+		}
+		m.mu.Unlock()
+		if changed {
+			m.syncHUD(false)
+		}
+	})
+	return true
+}
+
 func (m *Manager) onDirectSherpaFinalUtterance(pcm16k []byte, text, engine string, conf float64) {
 	m.commitDirectUtteranceInternal(pcm16k, text, engine, conf)
 }
@@ -310,7 +389,7 @@ func (m *Manager) onDirectMicPCM16K(pcm16k []byte, _ time.Time) {
 	}
 	if !hasOfflineTranscribeHookForTest() {
 		if m.directSherpa == nil && IsLocalNeuralASRReady() {
-			m.directSherpa = newSherpaStreamSession(m.onDirectLivePartial, m.onDirectSherpaFinalUtterance)
+			m.directSherpa = m.newConfiguredSherpaSession()
 		}
 		if sh := m.directSherpa; sh != nil {
 			m.mu.Unlock()
@@ -597,16 +676,8 @@ func (m *Manager) dispatchLocalDesktopEvent(transcript string, uttSeq int64) {
 	}
 	m.mu.Unlock()
 
-	if m.IsSubloopActive() {
-		m.consumeQueuedUtteranceBySeq(uttSeq)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = m.Order(ctx, Order{Do: "text", Text: clean})
-		cancel()
-		m.syncHUD(false)
-		return
-	}
-
-	// Tier 1: Sub-second (<50ms post-ASR) in-process Win32 UI + WinRT OCR Reflex Executor
+	// Tier 1 ALWAYS runs first (<50ms post-ASR) — even if a VLM sub-loop is open — so single-step clicks,
+	// scrolls, app launches, and shortcuts NEVER pay a multi-second VLM round-trip!
 	rctx, rcancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	res := m.ExecuteLocalReflex(rctx, clean)
 	rcancel()
@@ -616,6 +687,7 @@ func (m *Manager) dispatchLocalDesktopEvent(transcript string, uttSeq int64) {
 		m.lastReflexAction = res.Summary
 		m.lastReflexMs = res.ElapsedMs
 		m.hudCustomStatus = res.Summary
+		m.hudReply = ""
 		statusStamp := res.Summary
 		m.notifyLocked()
 		m.mu.Unlock()
@@ -637,10 +709,21 @@ func (m *Manager) dispatchLocalDesktopEvent(transcript string, uttSeq int64) {
 		return
 	}
 
-	// Tier 2: Auto-escalate multi-step / reasoning commands to autonomous VLM sub-loop when a model is available
+	if m.IsSubloopActive() {
+		m.consumeQueuedUtteranceBySeq(uttSeq)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = m.Order(ctx, Order{Do: "text", Text: clean})
+		cancel()
+		m.syncHUD(false)
+		return
+	}
+
+	// Tier 2: Auto-escalate ONLY genuinely actionable multi-step desktop tasks AND ONLY when the user explicitly
+	// configured SKYDIVE_MODEL or signed into a LocalMCP built-in vision plugin (NEVER hijack directVoice onto
+	// an unconfigured external 127.0.0.1:3425 model on casual conversational remarks!).
 	cfg := m.currentSettings()
-	subloopReady := strings.TrimSpace(cfg.Model) != "" || m.peekCachedMagpieOK() || m.hasPluginVisionModels()
-	if subloopReady {
+	explicitVLM := strings.TrimSpace(cfg.Model) != "" || m.hasPluginVisionModels()
+	if explicitVLM && looksLikeActionableVLMInstruction(clean) {
 		m.consumeQueuedUtteranceBySeq(uttSeq)
 		voiceOn := true
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -651,8 +734,25 @@ func (m *Manager) dispatchLocalDesktopEvent(transcript string, uttSeq int64) {
 		return
 	}
 
-	// No VLM model configured for multi-step open-ended tasks: show instant honest capsule feedback
-	m.SetHUDModelReply("已识别：“"+truncateRunes(clean, 28)+"”（单步点击/滚动/打开/输入已支持 <0.4s 直执；多步推理可在插件系统启用免费视觉模型）", false)
+	// Keep directVoice + 20ms Streaming Zipformer active without blocking; show instant capsule feedback!
+	m.SetHUDModelReply("已听清：“"+truncateRunes(clean, 30)+"”（请说具体桌面动作，如：打开计算器 / 往下滚 / 点击 XXX）", false)
+}
+
+func looksLikeActionableVLMInstruction(s string) bool {
+	if utf8.RuneCountInString(s) < 5 {
+		return false
+	}
+	for _, chatter := range []string{"有在听吗", "听得到吗", "能听到吗", "实时性", "声音不行", "好卡", "喂喂"} {
+		if strings.Contains(s, chatter) {
+			return false
+		}
+	}
+	for _, verb := range []string{"打开", "点击", "搜索", "查找", "输入", "填写", "修改", "切换", "关闭", "复制", "移动", "拖拽", "下载", "保存", "查看", "帮我把", "然后", "接着"} {
+		if strings.Contains(s, verb) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) consumeQueuedUtteranceBySeq(seq int64) {
@@ -877,7 +977,7 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 	}
 	m.directVAD.setSilenceMs(opts.SilenceMs)
 	if m.directSherpa == nil && !hasOfflineTranscribeHookForTest() && isRealDesktopAudioHost(m.host) && IsLocalNeuralASRReady() {
-		m.directSherpa = newSherpaStreamSession(m.onDirectLivePartial, m.onDirectSherpaFinalUtterance)
+		m.directSherpa = m.newConfiguredSherpaSession()
 	}
 	realHost := isRealDesktopAudioHost(m.host)
 	m.mu.Unlock()

@@ -414,6 +414,7 @@ func ensureSherpaLoaded() error {
 			return errors.New("SherpaOnnxCreateOnlineRecognizer returned NULL")
 		}
 		curOn = rec
+		_, _ = decodeOnlineWholeBuffer(api, rec, make([]float32, 3200), 16000)
 		globalSherpa.mu.Lock()
 		globalSherpa.onlineRec = rec
 		globalSherpa.mu.Unlock()
@@ -439,6 +440,7 @@ func ensureSherpaLoaded() error {
 			return errors.New("SherpaOnnxCreateOfflineRecognizer(SenseVoiceSmall) returned NULL")
 		}
 		curOff = rec
+		_ = decodeSenseVoiceOfflineLocked(api, rec, make([]float32, 3200), 16000)
 		globalSherpa.mu.Lock()
 		globalSherpa.offlineRec = rec
 		globalSherpa.mu.Unlock()
@@ -685,10 +687,31 @@ type sherpaFrameCmd struct {
 }
 
 type sherpaStreamSession struct {
-	ch        chan sherpaFrameCmd
-	stopCh    chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
+	ch           chan sherpaFrameCmd
+	stopCh       chan struct{}
+	closeOnce    sync.Once
+	wg           sync.WaitGroup
+	fastMu       sync.RWMutex
+	onFastReflex func(pcm16k []byte, onlineText, engine string, conf float64) bool
+}
+
+func (s *sherpaStreamSession) SetFastReflex(fn func(pcm16k []byte, onlineText, engine string, conf float64) bool) {
+	if s == nil {
+		return
+	}
+	s.fastMu.Lock()
+	s.onFastReflex = fn
+	s.fastMu.Unlock()
+}
+
+func (s *sherpaStreamSession) getFastReflex() func(pcm16k []byte, onlineText, engine string, conf float64) bool {
+	if s == nil {
+		return nil
+	}
+	s.fastMu.RLock()
+	fn := s.onFastReflex
+	s.fastMu.RUnlock()
+	return fn
 }
 
 func newSherpaStreamSession(
@@ -795,14 +818,18 @@ func (s *sherpaStreamSession) loop(
 		tailZeros    = make([]float32, 3200) // 200ms right-context flush pad
 		preRoll      [][]byte
 		uttBuf       bytes.Buffer
-		uttActive    bool
-		uttFrames    int
-		quietFrames  int
-		noiseRMS     = 0.003
-		onsetFrames  int
-		lastPartial  string
-		fallbackVAD  = newFastDirectUtteranceVAD()
-		lastRollAt   time.Time
+		uttActive           bool
+		uttFrames           int
+		quietFrames         int
+		relQuietFrames      int
+		stablePartialFrames int
+		uttPeakRMS          float64
+		noiseRMS            = 0.003
+		noiseSeeded         bool
+		onsetFrames         int
+		lastPartial         string
+		fallbackVAD         = newFastDirectUtteranceVAD()
+		lastRollAt          time.Time
 	)
 
 	emitPartial := func(txt string) {
@@ -810,6 +837,9 @@ func (s *sherpaStreamSession) loop(
 			return
 		}
 		lastPartial = txt
+		if txt != "" {
+			stablePartialFrames = 0
+		}
 		if onPartial != nil {
 			onPartial(txt)
 		}
@@ -820,6 +850,9 @@ func (s *sherpaStreamSession) loop(
 		uttActive = false
 		uttFrames = 0
 		quietFrames = 0
+		relQuietFrames = 0
+		stablePartialFrames = 0
+		uttPeakRMS = 0
 		onsetFrames = 0
 		emitPartial("")
 		if stream != 0 {
@@ -861,6 +894,14 @@ func (s *sherpaStreamSession) loop(
 		if len(pcm) < 640*6 {
 			return
 		}
+		// Stage-1 O(1) Streaming-Pass Fast Reflex (~10ms post-endpoint):
+		// Execute non-dictation single-step desktop actions immediately from Streaming Zipformer's online transcript
+		// without waiting 180-850ms for Pass-2 offline SenseVoiceSmall re-decoding!
+		if onlineText != "" && !isDictationReflexCandidate(onlineText) {
+			if fastFn := s.getFastReflex(); fastFn != nil && fastFn(pcm, onlineText, "sherpa-onnx:streaming-zipformer-zh-en", 0.96) {
+				return
+			}
+		}
 		finalTxt := onlineText
 		engName := "sherpa-onnx:streaming-zipformer-zh-en"
 		conf := 0.96
@@ -870,7 +911,7 @@ func (s *sherpaStreamSession) loop(
 			// Trim excess dead post-speech silence beyond 120ms (6 frames = 3840 bytes) before offline pass
 			pass2PCM := pcm
 			minTailKeep := 640 * 6
-			tailSilenceThresh := max(0.0065, min(noiseRMS*1.65, 0.028))
+			tailSilenceThresh := max(0.0065, min(noiseRMS*1.45, 0.055))
 			for len(pass2PCM) > minTailKeep*2 && pcm16RMS(pass2PCM[len(pass2PCM)-640:]) < tailSilenceThresh {
 				if len(pass2PCM)-640 < minTailKeep || len(pcm)-len(pass2PCM) >= 640*8 {
 					break
@@ -927,6 +968,7 @@ func (s *sherpaStreamSession) loop(
 			case 2: // Reset
 				fallbackVAD = newFastDirectUtteranceVAD()
 				preRoll = nil
+				noiseSeeded = false
 				resetUtterance(false)
 
 			case 0: // 20ms PCM16K audio frame
@@ -953,8 +995,12 @@ func (s *sherpaStreamSession) loop(
 				// Dual-pass or pure Streaming Zipformer mode:
 				// Only run continuous neural decoder while active OR when ambient energy suggests possible voice,
 				// keeping idle CPU usage at literally 0.0% during quiet hours!
-				startThresh := max(0.0085, min(noiseRMS*2.3, 0.038))
-				keepThresh := max(0.0065, min(noiseRMS*1.65, 0.028))
+				if !uttActive && !noiseSeeded && cmd.rms < 0.050 {
+					noiseRMS = max(0.002, cmd.rms)
+					noiseSeeded = true
+				}
+				startThresh := max(0.0085, min(noiseRMS*1.38, 0.046))
+				keepThresh := max(0.0065, min(noiseRMS*1.15, 0.038))
 
 				if !uttActive {
 					preRoll = append(preRoll, cmd.pcm16k)
@@ -967,6 +1013,9 @@ func (s *sherpaStreamSession) loop(
 							uttActive = true
 							uttFrames = 0
 							quietFrames = 0
+							relQuietFrames = 0
+							stablePartialFrames = 0
+							uttPeakRMS = cmd.rms
 							uttBuf.Reset()
 							if stream == 0 {
 								stream = newStream()
@@ -998,7 +1047,8 @@ func (s *sherpaStreamSession) loop(
 						}
 					} else {
 						onsetFrames = 0
-						noiseRMS = max(0.001, min(0.015, noiseRMS*0.97+cmd.rms*0.03))
+						// Track real laptop AGC / cooling-fan room floor up to 0.050 so fan noise never blocks silence detection!
+						noiseRMS = max(0.001, min(0.050, noiseRMS*0.92+cmd.rms*0.08))
 					}
 					continue
 				}
@@ -1006,10 +1056,22 @@ func (s *sherpaStreamSession) loop(
 				// Active utterance: feed 20ms frame immediately into Streaming Zipformer
 				_, _ = uttBuf.Write(cmd.pcm16k)
 				uttFrames++
+				if cmd.rms > uttPeakRMS {
+					uttPeakRMS = cmd.rms
+				}
 				if cmd.rms >= keepThresh {
 					quietFrames = 0
 				} else {
 					quietFrames++
+				}
+				relQuietCeil := keepThresh
+				if uttPeakRMS >= 0.08 {
+					relQuietCeil = max(keepThresh, min(0.042, uttPeakRMS*0.22))
+				}
+				if cmd.rms < relQuietCeil {
+					relQuietFrames++
+				} else {
+					relQuietFrames = 0
 				}
 
 				floatScratch = pcm16LEToFloat32(cmd.pcm16k, floatScratch)
@@ -1022,6 +1084,7 @@ func (s *sherpaStreamSession) loop(
 				)
 				runtime.KeepAlive(floatScratch)
 
+				prevPartial := lastPartial
 				decodedStep := false
 				for {
 					rdy, _, _ := syscall.SyscallN(api.pIsOnlineStreamReady, onRec, stream)
@@ -1036,22 +1099,36 @@ func (s *sherpaStreamSession) loop(
 						emitPartial(cur)
 					}
 				}
+				if lastPartial != "" && lastPartial == prevPartial {
+					stablePartialFrames++
+				}
+				if lastPartial == "" && uttFrames >= 46 && cmd.rms < 0.048 {
+					noiseRMS = max(0.001, min(0.050, noiseRMS*0.85+cmd.rms*0.15))
+				}
 
 				ep, _, _ := syscall.SyscallN(api.pOnlineStreamIsEndpoint, onRec, stream)
 				isEndpoint := int32(ep) != 0
 				incomplete := isIncompletePartialPhrase(lastPartial)
 				needQuiet := 13         // 260ms fast turnaround on complete spoken commands
 				needEndpointQuiet := 11 // 220ms when neural acoustic endpoint also fired
+				needNeuralHold := 20    // 400ms neural endpoint + stable tokens fallback
 				if incomplete {
-					needQuiet = 20         // 400ms bridge across natural mid-phrase or mid-number breath pauses
-					needEndpointQuiet = 16 // 320ms
+					needQuiet = 26         // 520ms bridge across conversational lead-in commas or mid-number pauses
+					needEndpointQuiet = 22 // 440ms
+					needNeuralHold = 28    // 560ms
 				}
+				neuralQuietFallback := isEndpoint && (relQuietFrames >= needEndpointQuiet || (stablePartialFrames >= needNeuralHold && cmd.rms < uttPeakRMS*0.35))
+				shouldCommit := lastPartial != "" && (
+					(isEndpoint && quietFrames >= needEndpointQuiet) ||
+						quietFrames >= needQuiet ||
+						neuralQuietFallback ||
+						uttFrames >= 750)
 
 				switch {
-				case lastPartial != "" && ((isEndpoint && quietFrames >= needEndpointQuiet) || quietFrames >= needQuiet || uttFrames >= 900):
+				case shouldCommit:
 					commitActiveUtterance()
-				case lastPartial == "" && (isEndpoint || quietFrames >= 26 || uttFrames >= 200):
-					// Noise burst (keyboard click / desk bump / cough) with ZERO recognized human words -> discard silently!
+				case lastPartial == "" && (isEndpoint || quietFrames >= 24 || uttFrames >= 80):
+					// Noise burst / unadapted fan hum with ZERO recognized human words -> discard silently!
 					resetUtterance(false)
 				}
 			}
@@ -1071,7 +1148,10 @@ func isIncompletePartialPhrase(s string) bool {
 	if utf8.RuneCountInString(s) <= 2 {
 		return true
 	}
-	for _, suf := range []string{"把", "将", "在", "到", "的", "和", "与", "打开", "点击", "点一下", "双击", "右键", "输入", "打字", "搜索", "查找", "切换到"} {
+	for _, suf := range []string{
+		"把", "将", "在", "到", "的", "和", "与", "打开", "点击", "点一下", "双击", "右键", "输入", "打字", "搜索", "查找", "切换到",
+		"这样子来", "这样子", "我们试一下", "试一下", "试试看", "先试一下", "那我们", "我们来", "帮我", "请帮我", "麻烦帮我",
+	} {
 		if strings.HasSuffix(s, suf) {
 			return true
 		}
