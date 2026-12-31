@@ -1686,10 +1686,10 @@ tr.log-err-row td:first-child{box-shadow:inset 3px 0 0 var(--err)}
             <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px">
               <div style="padding:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
-                  <strong style="font-size:13px">① 纯 MCP 零配置直驱（默认推荐）</strong>
+                  <strong style="font-size:13px">① 零超时事件驱动 · &lt;0.5s 本机亚秒级直执（默认推荐）</strong>
                   <span class="tag ok">始终可用</span>
                 </div>
-                <div class="row-desc"><strong>无需安装 Magpie，无需填写任何本地模型 API Key。</strong>由连接 LocalMCP 的上游 MCP 客户端（Claude / Gemini / Codex / Cursor）直接驱动顶部胶囊条、20ms 原生流式实时字幕与阿里通义 SenseVoiceSmall INT8 进程内语音识别、68 维声纹锁与 38ms WinRT OCR 屏幕坐标。</div>
+                <div class="row-desc"><strong>彻底废除“听声音超时”轮询：支持任意时断时续说话，空闲 0% CPU。</strong>说话中途并行预采样 Win32 UI 控件树 (&lt;2ms) 与 WinRT 屏幕 OCR (~38ms)，停顿 260ms 即由进程内 Sherpa-ONNX 完成精修并在 <strong>~350–480ms 内直接完成本机点击、滚动、输入、搜索、切窗与打开应用</strong>。</div>
               </div>
               <div style="padding:12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg)">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
@@ -6690,7 +6690,8 @@ function renderSkydiveSnapshot(snap, fillInputs, topo) {
     var msgParts = [];
     if (hud.livePartial) msgParts.push('胶囊实时流式字幕：“' + hud.livePartial + '”');
     if (snap.lastHeard) msgParts.push('最近声纹放行语音：“' + snap.lastHeard + '”');
-    if (hud.modelReply) msgParts.push('悬浮窗当前模型回复：“' + hud.modelReply + '”');
+    if (snap.lastReflexAction) msgParts.push('最近本机亚秒级直执：' + snap.lastReflexAction);
+    if (hud.modelReply) msgParts.push('悬浮窗当前提示：“' + hud.modelReply + '”');
     if (msgParts.length > 0) {
       heardBox.style.display = '';
       heardBox.textContent = msgParts.join('  |  ');

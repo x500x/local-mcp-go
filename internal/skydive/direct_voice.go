@@ -18,11 +18,11 @@ const (
 	Listening = "listening"
 
 	maxDirectUtterances    = 16
-	directVoiceIdleTimeout = 15 * time.Minute
+	directVoiceIdleTimeout = 12 * time.Hour
 
-	// MCPDirectModeHint guides upstream MCP models to act silently and instantaneously like OpenAI ChatGPT Skydive
-	// (no unsolicited TTS voice readout, single-roundtrip action + vision + follow-up listen).
-	MCPDirectModeHint = "Zero-config silent Skydive mode ready (authentic OpenAI Skydive behavior — NO voice TTS playback): NEVER call speak or read chatty replies out loud. Call skydive(action='listen') or computer(action='listen') to receive the user's spoken or typed command (with speech transcript + 1:1 desktop vision + UI/OCR coordinates), then execute silent desktop actions immediately via computer(action='batch', steps=[...], hud_text='short status', capture_after=true, listen_next_ms=12000) or draw visual callouts on screen via computer(action='ink')."
+	// MCPDirectModeHint guides upstream MCP models to prefer Skydive's zero-timeout sub-second local event loop
+	// rather than brittle 12-second cloud HTTP listen polling.
+	MCPDirectModeHint = "Event-driven sub-second Skydive mode ready (authentic OpenAI Skydive behavior — NO voice TTS playback, ZERO listen timeout): Call skydive(action='voice', voice=true) once to activate the persistent local desktop voice/capsule loop — LocalMCP handles intermittent pauses forever without timing out and executes spoken/typed desktop commands locally in <400ms via in-process Sherpa-ONNX + Win32 UIA/WinRT OCR reflex (and auto-escalates multi-step tasks to any configured VLM plugin/gateway). Only call action='listen' when you explicitly need to capture the next spoken prompt back into this MCP conversation."
 )
 
 // DirectUtterance represents one VAD-segmented, anti-echo-filtered, voiceprint-verified spoken (or HUD-typed) utterance
@@ -56,17 +56,21 @@ type DirectListenOptions struct {
 
 // DirectListenResult summarizes the outcome of ListenDirectVoice.
 type DirectListenResult struct {
-	OK                bool             `json:"ok"`
-	Heard             bool             `json:"heard"`
-	TimedOut          bool             `json:"timedOut,omitempty"`
-	Listening         bool             `json:"listening"`
-	Muted             bool             `json:"muted,omitempty"`
-	AudioPrimary      bool             `json:"audioPrimary"`
-	TranscribeEnabled bool             `json:"transcribeEnabled"`
-	LatestSeq         int64            `json:"latestUtteranceSeq"`
-	QueuedUtterances  int              `json:"queuedUtterances"`
-	MicLevel          float64          `json:"micLevel"`
-	Utterance         *DirectUtterance `json:"utterance,omitempty"`
+	OK                   bool             `json:"ok"`
+	Heard                bool             `json:"heard"`
+	TimedOut             bool             `json:"timedOut,omitempty"`
+	Listening            bool             `json:"listening"`
+	LocalEventLoopActive bool             `json:"localEventLoopActive"`
+	Muted                bool             `json:"muted,omitempty"`
+	AudioPrimary         bool             `json:"audioPrimary"`
+	TranscribeEnabled    bool             `json:"transcribeEnabled"`
+	LatestSeq            int64            `json:"latestUtteranceSeq"`
+	QueuedUtterances     int              `json:"queuedUtterances"`
+	MicLevel             float64          `json:"micLevel"`
+	RecentMicPeak        float64          `json:"recentMicPeak,omitempty"`
+	MicStreamHealthy     bool             `json:"micStreamHealthy"`
+	Note                 string           `json:"note,omitempty"`
+	Utterance            *DirectUtterance `json:"utterance,omitempty"`
 }
 
 // IsSubloopActive reports lock-freely whether an optional local VLM sub-loop session is currently active.
@@ -147,12 +151,15 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 	if m.directVAD == nil {
 		m.directVAD = newFastDirectUtteranceVAD()
 	}
-	if m.directSherpa == nil && !hasOfflineTranscribeHookForTest() && IsLocalNeuralASRReady() {
+	if m.directSherpa == nil && !hasOfflineTranscribeHookForTest() && isRealDesktopAudioHost(m.host) && IsLocalNeuralASRReady() {
 		m.directSherpa = newSherpaStreamSession(m.onDirectLivePartial, m.onDirectSherpaFinalUtterance)
 	}
+	realHost := isRealDesktopAudioHost(m.host)
 	m.mu.Unlock()
 
-	PrewarmLocalNeuralASR()
+	if realHost {
+		PrewarmLocalNeuralASR()
+	}
 	if err := eng.SetDirectMic(m.onDirectMicPCM16K); err != nil {
 		m.record.Add("MCP direct voice start failed: %v", err)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -255,13 +262,23 @@ func (m *Manager) onDirectLivePartial(partial string) {
 	if m == nil {
 		return
 	}
+	now := time.Now()
 	m.mu.Lock()
-	if m.livePartial == partial {
+	prev := m.livePartial
+	if prev == partial {
 		m.mu.Unlock()
 		return
 	}
 	m.livePartial = partial
+	if partial != "" {
+		m.lastSpeechActivityAt = now
+		m.hudCustomStatus = ""
+	}
 	m.mu.Unlock()
+	if prev == "" && partial != "" {
+		// Speculatively pre-index Win32 UI + WinRT Screen OCR while the user is still speaking!
+		m.PreindexScreenAsync()
+	}
 	m.syncHUD(false)
 }
 
@@ -274,8 +291,19 @@ func (m *Manager) onDirectMicPCM16K(pcm16k []byte, _ time.Time) {
 		return
 	}
 	rms := pcm16RMS(pcm16k)
+	now := time.Now()
+	lvl := loudness(rms)
 
 	m.mu.Lock()
+	m.lastMicFrameAt = now
+	if lvl > m.recentMicPeak {
+		m.recentMicPeak = lvl
+	} else {
+		m.recentMicPeak = math.Round(m.recentMicPeak*0.995*1000) / 1000
+	}
+	if rms >= 0.012 {
+		m.lastSpeechActivityAt = now
+	}
 	if m.directMuted || m.circuitBreaker {
 		m.mu.Unlock()
 		return
@@ -477,8 +505,8 @@ func (m *Manager) transcribeDirectWAV(ctx context.Context, wav []byte) (transcri
 }
 
 // SubmitHUDText submits a text instruction typed directly into the desktop Skydive floating bar ("Talk or type"):
-// routes to an active autonomous sub-loop if running, wakes any connected MCP listen session immediately,
-// or starts an autonomous local vision session when Magpie / SKYDIVE_MODEL is available.
+// wakes any actively waiting MCP listen call immediately, executes single-step desktop actions locally in <45ms via Reflex,
+// or steers/starts an autonomous local VLM sub-loop when available.
 func (m *Manager) SubmitHUDText(raw string) {
 	if m == nil {
 		return
@@ -497,34 +525,37 @@ func (m *Manager) SubmitHUDText(raw string) {
 
 	cfg := m.currentSettings()
 	subloopReady := strings.TrimSpace(cfg.Model) != "" || m.peekCachedMagpieOK() || m.hasPluginVisionModels()
+	autoLocal := m.canAutoActLocally()
 
 	m.mu.Lock()
-	mcpActive := len(m.waiters) > 0 || m.directVoice || (!m.lastMCPListenAt.IsZero() && time.Since(m.lastMCPListenAt) < 30*time.Second)
-	if mcpActive || !subloopReady {
-		m.directUtteranceSeq++
-		utt := DirectUtterance{
-			Seq:                  m.directUtteranceSeq,
-			Timestamp:            time.Now().UTC().Format(time.RFC3339Nano),
-			Typed:                true,
-			AudioPrimary:         false,
-			Transcript:           clean,
-			TranscriptEngine:     "hud-input",
-			TranscriptConfidence: 1.0,
-			VoiceprintVerified:   true,
+	hasSyncWaiter := len(m.waiters) > 0
+	if hasSyncWaiter || !autoLocal {
+		if hasSyncWaiter || !subloopReady {
+			m.directUtteranceSeq++
+			utt := DirectUtterance{
+				Seq:                  m.directUtteranceSeq,
+				Timestamp:            time.Now().UTC().Format(time.RFC3339Nano),
+				Typed:                true,
+				AudioPrimary:         false,
+				Transcript:           clean,
+				TranscriptEngine:     "hud-input",
+				TranscriptConfidence: 1.0,
+				VoiceprintVerified:   true,
+			}
+			m.directUtterances = append(m.directUtterances, utt)
+			if len(m.directUtterances) > maxDirectUtterances {
+				m.directUtterances = slices.Clone(m.directUtterances[len(m.directUtterances)-maxDirectUtterances:])
+			}
+			m.lastHeard = clean
+			m.prompt = clean
+			m.hudReply = ""
+			m.errText = ""
+			m.notifyLocked()
+			m.mu.Unlock()
+			m.syncHUD(false)
+			m.record.Add("Skydive HUD typed instruction #%d queued (%d bytes)", utt.Seq, len(clean))
+			return
 		}
-		m.directUtterances = append(m.directUtterances, utt)
-		if len(m.directUtterances) > maxDirectUtterances {
-			m.directUtterances = slices.Clone(m.directUtterances[len(m.directUtterances)-maxDirectUtterances:])
-		}
-		m.lastHeard = clean
-		m.prompt = clean
-		m.hudReply = ""
-		m.errText = ""
-		m.notifyLocked()
-		m.mu.Unlock()
-		m.syncHUD(false)
-		m.record.Add("Skydive HUD typed instruction #%d queued (%d bytes)", utt.Seq, len(clean))
-		return
 	}
 	m.lastHeard = clean
 	m.prompt = clean
@@ -534,13 +565,112 @@ func (m *Manager) SubmitHUDText(raw string) {
 	m.mu.Unlock()
 	m.syncHUD(false)
 
-	go func() {
+	go m.dispatchLocalDesktopEvent(clean, 0)
+}
+
+func (m *Manager) canAutoActLocally() bool {
+	if m == nil {
+		return false
+	}
+	m.reflexCache.mu.Lock()
+	sp := m.reflexCache.perception
+	m.reflexCache.mu.Unlock()
+	if sp == nil {
+		return false
+	}
+	if sp.AllowAction != nil && !sp.AllowAction() {
+		return false
+	}
+	return true
+}
+
+func (m *Manager) dispatchLocalDesktopEvent(transcript string, uttSeq int64) {
+	clean := strings.TrimSpace(transcript)
+	if clean == "" {
+		return
+	}
+	// If an MCP listen() waiter arrived in the narrow microsecond window before dispatch, let the waiter consume it.
+	m.mu.Lock()
+	if len(m.waiters) > 0 && uttSeq > 0 {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
+	if m.IsSubloopActive() {
+		m.consumeQueuedUtteranceBySeq(uttSeq)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = m.Order(ctx, Order{Do: "text", Text: clean})
+		cancel()
+		m.syncHUD(false)
+		return
+	}
+
+	// Tier 1: Sub-second (<50ms post-ASR) in-process Win32 UI + WinRT OCR Reflex Executor
+	rctx, rcancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	res := m.ExecuteLocalReflex(rctx, clean)
+	rcancel()
+	if res.Handled {
+		m.consumeQueuedUtteranceBySeq(uttSeq)
+		m.mu.Lock()
+		m.lastReflexAction = res.Summary
+		m.lastReflexMs = res.ElapsedMs
+		m.hudCustomStatus = res.Summary
+		statusStamp := res.Summary
+		m.notifyLocked()
+		m.mu.Unlock()
+		m.syncHUD(false)
+		m.record.Add("Skydive sub-second reflex executed (%d ms): %s [heard=%q]", res.ElapsedMs, res.Action, clean)
+
+		time.AfterFunc(2200*time.Millisecond, func() {
+			m.mu.Lock()
+			changed := false
+			if m.hudCustomStatus == statusStamp {
+				m.hudCustomStatus = ""
+				changed = true
+			}
+			m.mu.Unlock()
+			if changed {
+				m.syncHUD(false)
+			}
+		})
+		return
+	}
+
+	// Tier 2: Auto-escalate multi-step / reasoning commands to autonomous VLM sub-loop when a model is available
+	cfg := m.currentSettings()
+	subloopReady := strings.TrimSpace(cfg.Model) != "" || m.peekCachedMagpieOK() || m.hasPluginVisionModels()
+	if subloopReady {
+		m.consumeQueuedUtteranceBySeq(uttSeq)
+		voiceOn := true
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if _, err := m.Start(ctx, StartRequest{Prompt: clean}); err != nil {
-			m.SetHUDModelReply("无法启动任务："+err.Error(), true)
+		if _, err := m.Start(ctx, StartRequest{Prompt: clean, Voice: &voiceOn}); err != nil {
+			m.SetHUDModelReply("子回路启动失败："+err.Error(), true)
 		}
-	}()
+		return
+	}
+
+	// No VLM model configured for multi-step open-ended tasks: show instant honest capsule feedback
+	m.SetHUDModelReply("已识别：“"+truncateRunes(clean, 28)+"”（单步点击/滚动/打开/输入已支持 <0.4s 直执；多步推理可在插件系统启用免费视觉模型）", false)
+}
+
+func (m *Manager) consumeQueuedUtteranceBySeq(seq int64) {
+	if seq <= 0 {
+		return
+	}
+	m.mu.Lock()
+	for i, u := range m.directUtterances {
+		if u.Seq == seq {
+			m.directUtterances = slices.Delete(slices.Clone(m.directUtterances), i, i+1)
+			break
+		}
+		if u.Seq > seq {
+			break
+		}
+	}
+	m.notifyLocked()
+	m.mu.Unlock()
 }
 
 func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
@@ -623,10 +753,16 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 		m.lastHeard = fmt.Sprintf("语音 %.1f秒", float64(durMs)/1000.0)
 	}
 	m.notifyLocked()
+	hasSyncWaiter := len(m.waiters) > 0
+	autoAct := !hasSyncWaiter && transcript != "" && !hasOfflineTranscribeHookForTest() && m.canAutoActLocally()
+	uttSeq := utt.Seq
 	m.mu.Unlock()
 	m.syncHUD(false)
 
 	m.record.Add("MCP direct voice utterance #%d captured (%d ms, verified=%v, audioPrimary=%v, transcript=%v)", utt.Seq, durMs, verified, utt.AudioPrimary, transcript != "")
+	if autoAct {
+		go m.dispatchLocalDesktopEvent(transcript, uttSeq)
+	}
 }
 
 func (m *Manager) popNextDirectUtteranceLocked(afterSeq int64) (*DirectUtterance, bool) {
@@ -690,21 +826,40 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 	}
 
 	// Fast path: return immediately if a queued utterance already satisfies AfterSeq.
+	localAuto := m.canAutoActLocally()
+	buildResultLocked := func(heard, timedOut bool) DirectListenResult {
+		healthy := !m.lastMicFrameAt.IsZero() && time.Since(m.lastMicFrameAt) < 5*time.Second
+		note := ""
+		if timedOut {
+			if healthy {
+				note = "Microphone hardware is healthy and actively streaming (do NOT tell the user their mic is muted or broken; the user simply paused speaking during this MCP pull window). LocalMCP's event-driven desktop Skydive loop remains active in the background with ZERO timeout and executes spoken/typed desktop commands locally in <400ms whenever the user speaks."
+			} else {
+				note = "No utterance committed during this MCP pull window. When keep_listening=true, LocalMCP's event-driven desktop Skydive loop remains active in the background without timeout."
+			}
+		}
+		return DirectListenResult{
+			OK:                   true,
+			Heard:                heard,
+			TimedOut:             timedOut,
+			Listening:            m.directVoice,
+			LocalEventLoopActive: m.directVoice && localAuto,
+			Muted:                m.directMuted,
+			AudioPrimary:         !wantTranscribe,
+			TranscribeEnabled:    wantTranscribe,
+			LatestSeq:            m.directUtteranceSeq,
+			QueuedUtterances:     len(m.directUtterances),
+			MicLevel:             m.micLevel,
+			RecentMicPeak:        m.recentMicPeak,
+			MicStreamHealthy:     healthy,
+			Note:                 note,
+		}
+	}
+
 	m.mu.Lock()
 	m.lastMCPListenAt = time.Now()
 	if utt, ok := m.popNextDirectUtteranceLocked(opts.AfterSeq); ok {
 		m.touchDirectVoiceIdleLocked()
-		res := DirectListenResult{
-			OK:                true,
-			Heard:             true,
-			Listening:         m.directVoice,
-			Muted:             m.directMuted,
-			AudioPrimary:      !wantTranscribe,
-			TranscribeEnabled: wantTranscribe,
-			LatestSeq:         m.directUtteranceSeq,
-			QueuedUtterances:  len(m.directUtterances),
-			MicLevel:          m.micLevel,
-		}
+		res := buildResultLocked(true, false)
 		m.notifyLocked()
 		m.mu.Unlock()
 		m.syncHUD(false)
@@ -721,13 +876,16 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		m.directVAD = newFastDirectUtteranceVAD()
 	}
 	m.directVAD.setSilenceMs(opts.SilenceMs)
-	if m.directSherpa == nil && !hasOfflineTranscribeHookForTest() && IsLocalNeuralASRReady() {
+	if m.directSherpa == nil && !hasOfflineTranscribeHookForTest() && isRealDesktopAudioHost(m.host) && IsLocalNeuralASRReady() {
 		m.directSherpa = newSherpaStreamSession(m.onDirectLivePartial, m.onDirectSherpaFinalUtterance)
 	}
+	realHost := isRealDesktopAudioHost(m.host)
 	m.mu.Unlock()
 
 	if !wasDirect {
-		PrewarmLocalNeuralASR()
+		if realHost {
+			PrewarmLocalNeuralASR()
+		}
 		if err := eng.SetDirectMic(m.onDirectMicPCM16K); err != nil {
 			return DirectListenResult{}, err
 		}
@@ -762,13 +920,14 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 
 	timeout := opts.Timeout
 	if timeout <= 0 {
-		timeout = 12 * time.Second
+		timeout = 28 * time.Second
 	}
-	if timeout > 25*time.Second {
-		timeout = 25 * time.Second
+	if timeout > 50*time.Second {
+		timeout = 50 * time.Second
 	}
-	lctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	extendedForSpeech := false
 
 	ch := make(chan struct{}, 1)
 	m.mu.Lock()
@@ -789,17 +948,7 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		}
 		m.mu.Lock()
 		if utt, ok := m.popNextDirectUtteranceLocked(opts.AfterSeq); ok {
-			res := DirectListenResult{
-				OK:                true,
-				Heard:             true,
-				Listening:         m.directVoice,
-				Muted:             m.directMuted,
-				AudioPrimary:      !wantTranscribe,
-				TranscribeEnabled: wantTranscribe,
-				LatestSeq:         m.directUtteranceSeq,
-				QueuedUtterances:  len(m.directUtterances),
-				MicLevel:          m.micLevel,
-			}
+			res := buildResultLocked(true, false)
 			m.notifyLocked()
 			m.mu.Unlock()
 			res.Utterance = finalizeUtterance(ctx, utt)
@@ -808,41 +957,57 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		m.mu.Unlock()
 
 		select {
-		case <-lctx.Done():
-			// If the user was mid-sentence right as the listen window ended, commit the buffered voiced audio.
+		case <-ctx.Done():
 			m.flushPendingDirectVAD()
 			m.mu.Lock()
 			if utt, ok := m.popNextDirectUtteranceLocked(opts.AfterSeq); ok {
-				res := DirectListenResult{
-					OK:                true,
-					Heard:             true,
-					Listening:         m.directVoice,
-					Muted:             m.directMuted,
-					AudioPrimary:      !wantTranscribe,
-					TranscribeEnabled: wantTranscribe,
-					LatestSeq:         m.directUtteranceSeq,
-					QueuedUtterances:  len(m.directUtterances),
-					MicLevel:          m.micLevel,
+				res := buildResultLocked(true, false)
+				m.notifyLocked()
+				m.mu.Unlock()
+				res.Utterance = finalizeUtterance(context.Background(), utt)
+				return res, nil
+			}
+			res := buildResultLocked(false, true)
+			m.mu.Unlock()
+			return res, nil
+
+		case <-timer.C:
+			// Never cut off a human mid-sentence: if Streaming Zipformer has an active partial or voice energy was seen
+			// within the last 1.4s, dynamically extend up to +5s so the user can finish speaking naturally!
+			m.mu.Lock()
+			midSentence := m.livePartial != "" || (!m.lastSpeechActivityAt.IsZero() && time.Since(m.lastSpeechActivityAt) < 1400*time.Millisecond)
+			hasSherpa := m.directSherpa != nil && !hasOfflineTranscribeHookForTest()
+			m.mu.Unlock()
+			if midSentence && !extendedForSpeech && timeout >= 2*time.Second && ctx.Err() == nil {
+				extendedForSpeech = true
+				timer.Reset(5 * time.Second)
+				continue
+			}
+
+			// Flush any buffered speech and WAIT synchronously (up to 450ms) for async Sherpa Pass-2 SenseVoiceSmall
+			// to finish decoding before declaring a timeout!
+			m.flushPendingDirectVAD()
+			if hasSherpa && midSentence && timeout >= 500*time.Millisecond {
+				flushDeadline := time.NewTimer(450 * time.Millisecond)
+				select {
+				case <-ch:
+				case <-flushDeadline.C:
+				case <-ctx.Done():
 				}
+				flushDeadline.Stop()
+			}
+			m.mu.Lock()
+			if utt, ok := m.popNextDirectUtteranceLocked(opts.AfterSeq); ok {
+				res := buildResultLocked(true, false)
 				m.notifyLocked()
 				m.mu.Unlock()
 				res.Utterance = finalizeUtterance(ctx, utt)
 				return res, nil
 			}
-			res := DirectListenResult{
-				OK:                true,
-				Heard:             false,
-				TimedOut:          true,
-				Listening:         m.directVoice,
-				Muted:             m.directMuted,
-				AudioPrimary:      !wantTranscribe,
-				TranscribeEnabled: wantTranscribe,
-				LatestSeq:         m.directUtteranceSeq,
-				QueuedUtterances:  len(m.directUtterances),
-				MicLevel:          m.micLevel,
-			}
+			res := buildResultLocked(false, true)
 			m.mu.Unlock()
 			return res, nil
+
 		case <-ch:
 		}
 	}

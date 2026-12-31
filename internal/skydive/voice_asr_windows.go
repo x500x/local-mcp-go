@@ -264,3 +264,11 @@ func transcribeOfflineLocalWAV(ctx context.Context, wav []byte) (string, string,
 func closeOfflineLocalASR() {
 	sharedWinASR.close()
 }
+
+func isRealDesktopAudioHost(h Host) bool {
+	if h == nil {
+		return true
+	}
+	_, ok := h.(*winHost)
+	return ok
+}

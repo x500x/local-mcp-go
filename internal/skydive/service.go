@@ -93,9 +93,13 @@ type Snapshot struct {
 	Label              string               `json:"label,omitempty"`
 	Prompt             string               `json:"prompt,omitempty"`
 	LastHeard          string               `json:"lastHeard,omitempty"`
+	LastReflexAction   string               `json:"lastReflexAction,omitempty"`
+	LastReflexMs       int64                `json:"lastReflexMs,omitempty"`
 	Voice              bool                 `json:"voice"`
 	Muted              bool                 `json:"muted"`
 	MicLevel           float64              `json:"micLevel"`
+	RecentMicPeak      float64              `json:"recentMicPeak,omitempty"`
+	MicStreamHealthy   bool                 `json:"micStreamHealthy"`
 	McpDirectReady     bool                 `json:"mcpDirectReady"`
 	McpVoiceReady      bool                 `json:"mcpVoiceReady"`
 	DirectVoice        bool                 `json:"directVoice"`
@@ -211,6 +215,12 @@ type Manager struct {
 	livePartial           string
 	directUtteranceSeq    int64
 	directUtterances      []DirectUtterance
+	lastReflexAction      string
+	lastReflexMs          int64
+	recentMicPeak         float64
+	lastMicFrameAt        time.Time
+	lastSpeechActivityAt  time.Time
+	reflexCache           reflexScreenCache
 
 	warmScreenActive  bool
 	warmScreenDisplay uint32
@@ -1464,9 +1474,13 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 		Label:              m.label,
 		Prompt:             m.prompt,
 		LastHeard:          m.lastHeard,
+		LastReflexAction:   m.lastReflexAction,
+		LastReflexMs:       m.lastReflexMs,
 		Voice:              effVoice,
 		Muted:              effMuted,
 		MicLevel:           m.micLevel,
+		RecentMicPeak:      m.recentMicPeak,
+		MicStreamHealthy:   !m.lastMicFrameAt.IsZero() && time.Since(m.lastMicFrameAt) < 5*time.Second,
 		McpDirectReady:     Available,
 		DirectVoice:        m.directVoice,
 		QueuedUtterances:   len(m.directUtterances),

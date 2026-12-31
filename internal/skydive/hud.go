@@ -194,9 +194,10 @@ func (m *Manager) syncHUD(levelOnly bool) {
 		m.hudUpdatedAt = now
 		st.UpdatedAt = now.UTC().Format(time.RFC3339)
 	}
+	realHost := isRealDesktopAudioHost(m.host)
 	m.mu.Unlock()
 
-	if !levelOnly && st.Visible {
+	if !levelOnly && st.Visible && realHost {
 		PrewarmLocalNeuralASR()
 	}
 	hostUpdateHUD(st, m.HandleHUDAction, m.SubmitHUDText)
@@ -414,9 +415,17 @@ func (m *Manager) HandleHUDAction(act HUDAction) {
 			_, _ = m.ToggleHUDRecording()
 		}
 	case HUDActionClose:
+		m.HushDirectVoice()
+		if m.IsSubloopActive() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = m.Order(ctx, Order{Do: "end", Reason: "hud_close"})
+			cancel()
+		}
+		_, _ = m.SetDirectVoice(false)
 		m.mu.Lock()
 		m.hudVisible = false
 		m.hudDismissed = true
+		m.hudCustomStatus = ""
 		m.notifyLocked()
 		m.mu.Unlock()
 		m.syncHUD(false)

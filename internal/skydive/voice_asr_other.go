@@ -37,3 +37,5 @@ func transcribeOfflineLocalWAV(ctx context.Context, wav []byte) (string, string,
 }
 
 func closeOfflineLocalASR() {}
+
+func isRealDesktopAudioHost(_ Host) bool { return false }

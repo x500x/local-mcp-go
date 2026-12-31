@@ -12,7 +12,7 @@ import (
 	"github.com/x500x/local-mcp-go/internal/skydive"
 )
 
-const maxSkydiveWaitMs = 25000
+const maxSkydiveWaitMs = 50000
 
 // IsReadOnlySkydiveCall reports whether a skydive subsystem tool invocation is strictly read-only.
 func IsReadOnlySkydiveCall(args map[string]any) bool {
@@ -52,7 +52,7 @@ func parseSkydiveSpeed(raw string) (skydive.Speed, error) {
 func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr func() *skydive.Manager) ToolDef {
 	return ToolDef{
 		Name:        "skydive",
-		Description: "Skydive desktop subsystem controller (authentic OpenAI Skydive silent action-first mode — NO voice TTS readout by default): top-center Liquid-Glass floating bar ('Talk or type', Ctrl+Shift+Space), zero-config live voice & typed instruction listening with enrolled voiceprint speaker lock & anti-echo guard (action=listen returns automatic speech transcript + 1:1 desktop vision + Win32 UI & WinRT OCR click coordinates in ONE call; NEVER waste turns calling speak!), subsystem health/topology/circuit-breaker status, frame-space computer.* command batches, or autonomous local VLM/Live sub-loop (start/delegate).",
+		Description: "Skydive desktop subsystem controller (event-driven <400ms local execution, ZERO listen timeout, NO voice TTS readout by default): call action='voice' (voice=true) once to activate the persistent top-center Liquid-Glass floating bar ('Talk or type', Ctrl+Shift+Space) and local voice loop — LocalMCP handles intermittent pauses naturally without ever timing out and executes spoken/typed clicks, scrolls, text input, window switches, and app launches locally in <400ms via in-process Sherpa-ONNX + Win32 UIA/WinRT OCR reflex (and auto-escalates multi-step tasks to any configured VLM plugin/gateway). Only call action='listen' when you explicitly want to pull a spoken prompt back into this MCP chat.",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",

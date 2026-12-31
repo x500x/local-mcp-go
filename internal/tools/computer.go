@@ -19,7 +19,7 @@ const (
 	maxComputerBatchSteps     = 20
 	maxComputerWaitMs         = 10000
 	maxComputerStillTimeoutMs = 15000
-	maxComputerDelegateWaitMs = 25000
+	maxComputerDelegateWaitMs = 50000
 	maxComputerTextBytes      = 16000
 )
 
@@ -352,7 +352,7 @@ func runDirectVoiceListenToolCall(
 		go mgr.PrewarmScreen(disp, stripPtr, nativeScale)
 	}
 
-	waitMs := intArg(args, "wait_ms", 12000)
+	waitMs := intArg(args, "wait_ms", 28000)
 	if waitMs < 0 {
 		waitMs = 0
 	}
@@ -381,7 +381,7 @@ func runDirectVoiceListenToolCall(
 		autoBridgeTranscribe = true
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout+3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout+8*time.Second)
 	defer cancel()
 	res, err := mgr.ListenDirectVoice(ctx, skydive.DirectListenOptions{
 		AfterSeq:      afterSeq,
@@ -396,17 +396,21 @@ func runDirectVoiceListenToolCall(
 	if !res.Heard || res.Utterance == nil {
 		if spoken != "" {
 			return core.JSONResult(map[string]any{
-				"ok":                 res.OK,
-				"heard":              false,
-				"timedOut":           res.TimedOut,
-				"listening":          res.Listening,
-				"muted":              res.Muted,
-				"spoken":             spoken,
-				"audioPrimary":       res.AudioPrimary,
-				"transcribeEnabled":  res.TranscribeEnabled,
-				"latestUtteranceSeq": res.LatestSeq,
-				"queuedUtterances":   res.QueuedUtterances,
-				"micLevel":           res.MicLevel,
+				"ok":                   res.OK,
+				"heard":                false,
+				"timedOut":             res.TimedOut,
+				"listening":            res.Listening,
+				"localEventLoopActive": res.LocalEventLoopActive,
+				"muted":                res.Muted,
+				"spoken":               spoken,
+				"audioPrimary":         res.AudioPrimary,
+				"transcribeEnabled":    res.TranscribeEnabled,
+				"latestUtteranceSeq":   res.LatestSeq,
+				"queuedUtterances":     res.QueuedUtterances,
+				"micLevel":             res.MicLevel,
+				"recentMicPeak":        res.RecentMicPeak,
+				"micStreamHealthy":     res.MicStreamHealthy,
+				"note":                 res.Note,
 			})
 		}
 		return core.JSONResult(res)

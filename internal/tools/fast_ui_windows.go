@@ -3,6 +3,8 @@
 package tools
 
 import (
+	"context"
+	"encoding/base64"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -10,12 +12,16 @@ import (
 	"time"
 	"unicode/utf16"
 	"unsafe"
+
+	"github.com/x500x/local-mcp-go/internal/core"
+	"github.com/x500x/local-mcp-go/internal/skydive"
 )
 
 var (
 	fastDwmapi                     = syscall.NewLazyDLL("dwmapi.dll")
 	procDwmGetWindowAttribute      = fastDwmapi.NewProc("DwmGetWindowAttribute")
 	procGetForegroundWindow        = user32.NewProc("GetForegroundWindow")
+	procGetSystemMetrics           = user32.NewProc("GetSystemMetrics")
 	procGetGUIThreadInfo           = user32.NewProc("GetGUIThreadInfo")
 	procInternalGetWindowText      = user32.NewProc("InternalGetWindowText")
 	procGetClassNameW              = user32.NewProc("GetClassNameW")
@@ -416,4 +422,111 @@ func captureFastDesktopUIContext() *FastUIContext {
 
 	out.ElapsedUs = time.Since(started).Microseconds()
 	return out
+}
+
+// BuildSkydiveScreenPerception bridges LocalMCP's sub-2ms Win32 UI inspector and ~38ms warm WinRT Screen OCR
+// into Skydive's in-process sub-second local voice/typed reflex loop.
+func BuildSkydiveScreenPerception(cfg *core.RuntimeConfig, mgr *skydive.Manager) *skydive.ScreenPerception {
+	toReflexBounds := func(b FastUIBounds) skydive.ReflexBounds {
+		return skydive.ReflexBounds{
+			X:      b.X,
+			Y:      b.Y,
+			Width:  b.Width,
+			Height: b.Height,
+			ClickX: b.ClickX,
+			ClickY: b.ClickY,
+		}
+	}
+	toReflexWin := func(w FastUIWindow) skydive.ReflexWindow {
+		return skydive.ReflexWindow{
+			HWND:      w.HWND,
+			PID:       w.PID,
+			Process:   w.Process,
+			Title:     w.Title,
+			ClassName: w.ClassName,
+			Bounds:    toReflexBounds(w.Bounds),
+		}
+	}
+	toReflexCtrl := func(c FastUIControl) skydive.ReflexControl {
+		return skydive.ReflexControl{
+			HWND:      c.HWND,
+			Role:      c.Role,
+			ClassName: c.ClassName,
+			Text:      c.Text,
+			Enabled:   c.Enabled,
+			Bounds:    toReflexBounds(c.Bounds),
+		}
+	}
+
+	return &skydive.ScreenPerception{
+		AllowAction: func() bool {
+			return cfg != nil && cfg.State().AllowGui && androidBridgeURL() == ""
+		},
+		CaptureUI: func() (skydive.ReflexUISnapshot, error) {
+			raw := captureFastDesktopUIContext()
+			var snap skydive.ReflexUISnapshot
+			w, _, _ := procGetSystemMetrics.Call(0)
+			h, _, _ := procGetSystemMetrics.Call(1)
+			snap.ScreenWidth = max(1, int(w))
+			snap.ScreenHeight = max(1, int(h))
+			if raw == nil {
+				return snap, nil
+			}
+			snap.Cursor = raw.Cursor
+			if raw.ActiveWindow != nil {
+				aw := toReflexWin(*raw.ActiveWindow)
+				snap.ActiveWindow = &aw
+			}
+			if raw.FocusedControl != nil {
+				fc := toReflexCtrl(*raw.FocusedControl)
+				snap.FocusedControl = &fc
+			}
+			if len(raw.Controls) > 0 {
+				snap.Controls = make([]skydive.ReflexControl, len(raw.Controls))
+				for i, c := range raw.Controls {
+					snap.Controls[i] = toReflexCtrl(c)
+				}
+			}
+			if len(raw.TopWindows) > 0 {
+				snap.TopWindows = make([]skydive.ReflexWindow, len(raw.TopWindows))
+				for i, win := range raw.TopWindows {
+					snap.TopWindows[i] = toReflexWin(win)
+				}
+			}
+			return snap, nil
+		},
+		CaptureOCR: func(ctx context.Context) ([]skydive.ReflexOCRItem, error) {
+			if mgr == nil || cfg == nil || !cfg.State().AllowScreenshot {
+				return nil, nil
+			}
+			cf, err := mgr.CaptureStillFrame(ctx, skydive.CaptureFrameOptions{
+				NativeDesktopScale: true,
+				WaitStill:          false,
+			})
+			if err != nil || cf.ImageBase64 == "" {
+				return nil, err
+			}
+			imgBytes, err := base64.StdEncoding.DecodeString(cf.ImageBase64)
+			if err != nil || len(imgBytes) == 0 {
+				return nil, err
+			}
+			items := extractScreenTextItems(ctx, imgBytes, cf.ScaleToDesktopX, cf.ScaleToDesktopY, cf.DesktopRect.X, cf.DesktopRect.Y)
+			if len(items) == 0 {
+				return nil, nil
+			}
+			out := make([]skydive.ReflexOCRItem, len(items))
+			for i, it := range items {
+				out[i] = skydive.ReflexOCRItem{
+					Text:   it.Text,
+					ClickX: it.ClickX,
+					ClickY: it.ClickY,
+					X:      it.X,
+					Y:      it.Y,
+					Width:  it.Width,
+					Height: it.Height,
+				}
+			}
+			return out, nil
+		},
+	}
 }

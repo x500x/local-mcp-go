@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -1037,18 +1039,48 @@ func (s *sherpaStreamSession) loop(
 
 				ep, _, _ := syscall.SyscallN(api.pOnlineStreamIsEndpoint, onRec, stream)
 				isEndpoint := int32(ep) != 0
+				incomplete := isIncompletePartialPhrase(lastPartial)
+				needQuiet := 13         // 260ms fast turnaround on complete spoken commands
+				needEndpointQuiet := 11 // 220ms when neural acoustic endpoint also fired
+				if incomplete {
+					needQuiet = 20         // 400ms bridge across natural mid-phrase or mid-number breath pauses
+					needEndpointQuiet = 16 // 320ms
+				}
 
 				switch {
-				case lastPartial != "" && ((isEndpoint && quietFrames >= 12) || quietFrames >= 19 || uttFrames >= 900):
-					// Crisp 380ms post-speech silence (or neural endpoint with >=240ms physical quiet so mid-phrase breaths aren't split) -> instant commit!
+				case lastPartial != "" && ((isEndpoint && quietFrames >= needEndpointQuiet) || quietFrames >= needQuiet || uttFrames >= 900):
 					commitActiveUtterance()
-				case lastPartial == "" && (isEndpoint || quietFrames >= 28 || uttFrames >= 220):
+				case lastPartial == "" && (isEndpoint || quietFrames >= 26 || uttFrames >= 200):
 					// Noise burst (keyboard click / desk bump / cough) with ZERO recognized human words -> discard silently!
 					resetUtterance(false)
 				}
 			}
 		}
 	}
+}
+
+func isIncompletePartialPhrase(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return true
+	}
+	switch s {
+	case "刷新", "返回", "后退", "前进", "复制", "粘贴", "全选", "撤销", "重做", "保存", "回车", "确认", "取消", "放大", "缩小":
+		return false
+	}
+	if utf8.RuneCountInString(s) <= 2 {
+		return true
+	}
+	for _, suf := range []string{"把", "将", "在", "到", "的", "和", "与", "打开", "点击", "点一下", "双击", "右键", "输入", "打字", "搜索", "查找", "切换到"} {
+		if strings.HasSuffix(s, suf) {
+			return true
+		}
+	}
+	lastRune, _ := utf8.DecodeLastRuneInString(s)
+	if unicode.IsDigit(lastRune) || strings.ContainsRune("零一二三四五六七八九十百千万", lastRune) {
+		return true
+	}
+	return false
 }
 
 func closeSherpaEngine() {

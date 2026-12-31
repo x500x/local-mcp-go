@@ -108,6 +108,7 @@ func New(cfg *core.RuntimeConfig) *Server {
 		},
 	})
 	s.Hub.SetHideWindowsResolver(s.Skydive.EffectiveHideWindows)
+	s.Skydive.SetScreenPerception(tools.BuildSkydiveScreenPerception(cfg, s.Skydive))
 	s.Hub.SetSkydiveRunner(func(ctx context.Context, prompt, model, folder string, newSession bool, onChunk func(string)) (string, string, error) {
 		snap, err := s.Skydive.Start(ctx, skydive.StartRequest{
 			Prompt:     prompt,
