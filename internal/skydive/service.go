@@ -221,6 +221,9 @@ type Manager struct {
 	recentMicPeak         float64
 	lastMicFrameAt        time.Time
 	lastSpeechActivityAt  time.Time
+	lastSpokenText        string
+	lastSpokenAt          time.Time
+	lastAssistantAt       time.Time
 	reflexCache           reflexScreenCache
 
 	warmScreenActive  bool
@@ -607,6 +610,17 @@ func (m *Manager) expireWarmScreen(gen uint64) {
 	m.directMu.Lock()
 	defer m.directMu.Unlock()
 	if !m.warmScreenActive || m.warmScreenGen != gen {
+		return
+	}
+	// Keep warm desktop capture alive while direct voice listening is active so spoken turns reuse
+	// warm frames in <20ms instead of paying a ~700ms cold StartScreen stall mid-conversation.
+	m.mu.Lock()
+	voiceLive := m.directVoice && !m.directMuted
+	m.mu.Unlock()
+	if voiceLive {
+		m.warmScreenTimer = time.AfterFunc(warmScreenIdleTimeout, func() {
+			m.expireWarmScreen(gen)
+		})
 		return
 	}
 	m.warmScreenActive = false
@@ -1469,14 +1483,16 @@ func (m *Manager) Status(ctx context.Context) Snapshot {
 	if pgw := m.pluginGateway(); pgw != nil {
 		plugSummary = pgw.Summary()
 	}
-	isDefaultMagpieURL := strings.TrimSpace(cfg.BaseURL) == "" || strings.Contains(cfg.BaseURL, "127.0.0.1:3425")
+	rawBaseURL := strings.TrimSpace(cfg.BaseURL)
+	isDefaultMagpieURL := rawBaseURL == "" || strings.Contains(rawBaseURL, "127.0.0.1:3425")
+	explicitMagpieConfig := strings.Contains(rawBaseURL, "127.0.0.1:3425") || strings.TrimSpace(cfg.Model) != ""
 	standaloneMode := "mcp_zero_config"
 	switch {
 	case plugSummary.SignedInProviders > 0 && (plugSummary.VisionModels > 0 || plugSummary.TranscribeModels > 0):
 		standaloneMode = "builtin_plugin"
 	case !isDefaultMagpieURL && (magpieOK || cfg.HasAPIKey):
 		standaloneMode = "custom_api"
-	case magpieOK && isDefaultMagpieURL:
+	case magpieOK && explicitMagpieConfig:
 		standaloneMode = "external_magpie"
 	}
 

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -21,8 +22,8 @@ const (
 	directVoiceIdleTimeout = 12 * time.Hour
 	mcpBrainLeaseTTL       = 45 * time.Second
 
-	// MCPDirectModeHint guides upstream MCP models to collaborate cleanly with Skydive's Hybrid Co-Pilot voice loop.
-	MCPDirectModeHint = "Hybrid Skydive Co-Pilot ready (real-time <300ms local reflexes + high-intelligence Web MCP brain): Call skydive(action='voice', voice=true, listen_after=true, wait_ms=25000, transcribe=true, include_ocr=true, include_ui_context=true) to listen. Deterministic single-step commands ('打开记事本', '往下滚', '点击设置', '关闭计算器', '你可以停了') execute locally in <300ms with zero cloud delay and are reported back via recentLocalActions; complex, creative, multi-step, or Q&A utterances wake your MCP listen call immediately with a compact desktopView (live UIA element IDs e1..eN + active-window OCR + diff). Act in 1 batched round-trip using semantic actions (click_element, fill_element, focus_window, close_window, wait_until) and never inject unsolicited demo actions."
+	// MCPDirectModeHint guides upstream MCP decision models to drive Skydive directly with zero Magpie dependency.
+	MCPDirectModeHint = "Zero-Magpie Direct Skydive Co-Pilot ready (you are the decision model; host provides low-latency audio/screen perception and deterministic actuation without regex hijacking): Call skydive(action='voice', voice=true, listen_after=true, wait_ms=25000, transcribe=true, include_ocr=true, include_ui_context=true) to listen. Audio-capable models receive native 16 kHz audio/wav directly alongside dual transcripts (transcript + streamingTranscript) and <60ms warm desktopView (UIA e1..eN + active-window OCR + diff). SILENCE & RELEVANCE RULE (like OpenAI Skydive): judge from the real audio/transcript and screen context whether the user is speaking TO you; if it is ambient sound, video playback, side-talk, or self-muttering not directed at you, STAY 100% SILENT (zero TTS, zero HUD update) and immediately call skydive(action='listen', after_seq=lastSeq, wait_ms=25000). Act silently (tts=false) on desktop commands in 1 batched round-trip; speak concisely (tts=true) only for direct spoken questions."
 )
 
 // LocalReflexRecord summarizes a deterministic single-step desktop command executed locally in <300ms
@@ -49,6 +50,7 @@ type DirectUtterance struct {
 	Typed                bool    `json:"typed,omitempty"`
 	AudioPrimary         bool    `json:"audioPrimary"`
 	Transcript           string  `json:"transcript,omitempty"`
+	StreamingTranscript  string  `json:"streamingTranscript,omitempty"`
 	TranscriptEngine     string  `json:"transcriptEngine,omitempty"`
 	TranscriptConfidence float64 `json:"transcriptConfidence,omitempty"`
 	VoiceLockActive      bool    `json:"voiceLockActive"`
@@ -263,6 +265,7 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 
 	if realHost {
 		PrewarmLocalNeuralASR()
+		go m.PrewarmScreen(0, nil, true)
 	}
 	if err := eng.SetDirectMic(m.onDirectMicPCM16K); err != nil {
 		m.record.Add("MCP direct voice start failed: %v", err)
@@ -481,8 +484,8 @@ func (m *Manager) onDirectSherpaFastReflex(pcm16k []byte, onlineText, engine str
 	return true
 }
 
-func (m *Manager) onDirectSherpaFinalUtterance(pcm16k []byte, text, engine string, conf float64) {
-	m.commitDirectUtteranceInternal(pcm16k, text, engine, conf)
+func (m *Manager) onDirectSherpaFinalUtterance(pcm16k []byte, text, streamingText, engine string, conf float64) {
+	m.commitDirectUtteranceWithStreaming(pcm16k, text, streamingText, engine, conf)
 }
 
 func (m *Manager) onDirectMicPCM16K(pcm16k []byte, _ time.Time) {
@@ -681,11 +684,12 @@ func (m *Manager) transcribeDirectWAV(ctx context.Context, wav []byte) (transcri
 		}
 	}
 
-	// 2. External OpenAI-compatible HTTP gateway (custom SKYDIVE_BASE_URL or external Magpie if running)
+	// 2. External OpenAI-compatible HTTP gateway (ONLY when explicitly configured — never implicitly depend on Magpie
+	//    when local Sherpa-ONNX is installed & ready!)
 	if transcript == "" {
-		tryGateway := (cfgModel != "" && !strings.HasPrefix(strings.ToLower(cfgModel), "sherpa-onnx") && (m.pluginGateway() == nil || !m.pluginGateway().ServesModel(cfgModel))) ||
-			(strings.TrimSpace(cfg.BaseURL) != "" && strings.TrimSpace(cfg.APIKey) != "") ||
-			m.cachedMagpieDetected(ctx, cfg.BaseURL, cfg.APIKey)
+		explicitNonSherpaModel := cfgModel != "" && !strings.HasPrefix(strings.ToLower(cfgModel), "sherpa-onnx") && (m.pluginGateway() == nil || !m.pluginGateway().ServesModel(cfgModel))
+		explicitCustomGW := strings.TrimSpace(cfg.BaseURL) != ""
+		tryGateway := explicitNonSherpaModel || explicitCustomGW || (!IsLocalNeuralASRReady() && m.cachedMagpieDetected(ctx, cfg.BaseURL, cfg.APIKey))
 		if tryGateway {
 			vt := m.getOrCreateDirectTranscriber(cfg)
 			tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -915,11 +919,57 @@ func (m *Manager) consumeQueuedUtteranceBySeq(seq int64) {
 	m.mu.Unlock()
 }
 
+func stripEchoCompareRunes(s string) []rune {
+	var out []rune
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.IsPunct(r) || unicode.IsSymbol(r) || unicode.IsSpace(r) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// isLikelyTTSSelfEcho checks strictly whether a freshly captured transcript acoustically echoes
+// what Skydive itself just spoke via TTS within the last 7 seconds (pure signal-level self-echo guard).
+func isLikelyTTSSelfEcho(transcript, lastSpoken string, since time.Duration) bool {
+	if lastSpoken == "" || since < 0 || since > 7*time.Second {
+		return false
+	}
+	tNorm := stripEchoCompareRunes(transcript)
+	sNorm := stripEchoCompareRunes(lastSpoken)
+	if len(tNorm) < 3 || len(sNorm) < 3 {
+		return false
+	}
+	if strings.Contains(string(sNorm), string(tNorm)) {
+		return true
+	}
+	if len(tNorm) < 4 {
+		return false
+	}
+	spokenBigrams := make(map[string]struct{}, len(sNorm))
+	for i := 0; i+1 < len(sNorm); i++ {
+		spokenBigrams[string(sNorm[i:i+2])] = struct{}{}
+	}
+	matched := 0
+	total := len(tNorm) - 1
+	for i := 0; i+1 < len(tNorm); i++ {
+		if _, ok := spokenBigrams[string(tNorm[i:i+2])]; ok {
+			matched++
+		}
+	}
+	return total > 0 && float64(matched)/float64(total) >= 0.55
+}
+
 func (m *Manager) commitDirectUtterancePCM16K(pcm16k []byte) {
-	m.commitDirectUtteranceInternal(pcm16k, "", "", 0)
+	m.commitDirectUtteranceWithStreaming(pcm16k, "", "", "", 0)
 }
 
 func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngine string, preConf float64) {
+	m.commitDirectUtteranceWithStreaming(pcm16k, preText, "", preEngine, preConf)
+}
+
+func (m *Manager) commitDirectUtteranceWithStreaming(pcm16k []byte, preText, preStreamingText, preEngine string, preConf float64) {
 	if m == nil || len(pcm16k) == 0 {
 		return
 	}
@@ -948,6 +998,10 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 
 	cfg := m.currentSettings()
 	transcript := cleanTranscribedText(preText)
+	streamingTranscript := cleanTranscribedText(preStreamingText)
+	if streamingTranscript == transcript {
+		streamingTranscript = ""
+	}
 	transEngine := preEngine
 	transConf := preConf
 
@@ -962,6 +1016,28 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 	}
 	if transcript != "" && m.privacy != nil && m.privacy.Enabled != nil && m.privacy.Enabled() && m.privacy.MaskText != nil {
 		transcript = m.privacy.MaskText(transcript)
+	}
+	if streamingTranscript != "" && m.privacy != nil && m.privacy.Enabled != nil && m.privacy.Enabled() && m.privacy.MaskText != nil {
+		streamingTranscript = m.privacy.MaskText(streamingTranscript)
+	}
+
+	// Pure signal-level self-echo guard: drop acoustic feedback of what Skydive itself just spoke via TTS.
+	if transcript != "" && !hasOfflineTranscribeHookForTest() {
+		m.mu.Lock()
+		lastSpoken := m.lastSpokenText
+		lastSpokenAt := m.lastSpokenAt
+		m.mu.Unlock()
+		if !lastSpokenAt.IsZero() && isLikelyTTSSelfEcho(transcript, lastSpoken, time.Since(lastSpokenAt)) {
+			if m.audioGuard != nil {
+				m.audioGuard.RecordFilteredAmbient("tts_echo")
+			}
+			m.mu.Lock()
+			m.livePartial = ""
+			m.mu.Unlock()
+			m.syncHUD(false)
+			m.record.Add("Skydive dropped TTS acoustic self-echo: %q", transcript)
+			return
+		}
 	}
 
 	spokenStopCmd := transcript != "" && !hasOfflineTranscribeHookForTest() &&
@@ -1026,6 +1102,7 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 		RMS:                  rms,
 		AudioPrimary:         !cfg.VoiceTranscribe,
 		Transcript:           transcript,
+		StreamingTranscript:  streamingTranscript,
 		TranscriptEngine:     transEngine,
 		TranscriptConfidence: transConf,
 		VoiceLockActive:      voiceLockActive,
@@ -1045,7 +1122,6 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 		m.lastHeard = fmt.Sprintf("语音 %.1f秒", float64(durMs)/1000.0)
 	}
 	hasMCPBrain := m.hasActiveMCPBrainLeaseLocked()
-	var cloudHandoffStamp string
 	if spokenStopCmd {
 		// Cut off directVoice immediately in 0ms even when an upstream MCP listen() waiter is active
 		// so trailing side remarks are never recorded while the cloud response is in flight.
@@ -1056,30 +1132,12 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 		m.hudCustomStatus = ""
 		m.hudReply = "✓ 已按语音指令停止监听"
 		m.hudCompact = false
-	} else if hasMCPBrain && transcript != "" {
-		// Give instant 0ms visual confirmation on the top capsule when handing a complex utterance to Web MCP!
-		cloudHandoffStamp = "✦ 已收到，云端思考中: " + truncateRunes(transcript, 14)
-		m.hudCustomStatus = cloudHandoffStamp
 	}
 	m.notifyLocked()
 	autoAct := !spokenStopCmd && !hasMCPBrain && transcript != "" && !hasOfflineTranscribeHookForTest() && m.canAutoActLocally()
 	uttSeq := utt.Seq
 	m.mu.Unlock()
 	m.syncHUD(false)
-	if cloudHandoffStamp != "" {
-		time.AfterFunc(14*time.Second, func() {
-			m.mu.Lock()
-			changed := false
-			if m.hudCustomStatus == cloudHandoffStamp {
-				m.hudCustomStatus = ""
-				changed = true
-			}
-			m.mu.Unlock()
-			if changed {
-				m.syncHUD(false)
-			}
-		})
-	}
 
 	m.record.Add("MCP direct voice utterance #%d captured (%d ms, verified=%v, audioPrimary=%v, transcript=%v)", utt.Seq, durMs, verified, utt.AudioPrimary, transcript != "")
 	if spokenStopCmd {
@@ -1406,6 +1464,10 @@ func (m *Manager) SpeakDirectVoice(text string) error {
 	}
 	m.mu.Lock()
 	eng := m.ensureEngineLocked()
+	now := time.Now()
+	m.lastSpokenText = clean
+	m.lastSpokenAt = now
+	m.lastAssistantAt = now
 	m.hudReply = clean
 	m.hudCompact = false
 	m.hudSpeaking = true

@@ -216,6 +216,7 @@ func (m *Manager) SetHUDModelReply(reply string, autoShow bool) {
 	m.hudReply = clean
 	if clean != "" {
 		m.hudCompact = false
+		m.lastAssistantAt = time.Now()
 	}
 	m.hudCustomStatus = ""
 	if autoShow {

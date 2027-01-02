@@ -247,7 +247,7 @@ func newVoiceTranscriberWithPartial(
 					vt.onPartial(partial)
 				}
 			},
-			func(pcm16k []byte, text, _ string, _ float64) {
+			func(pcm16k []byte, text, _, _ string, _ float64) {
 				if vt.ctx.Err() != nil {
 					return
 				}

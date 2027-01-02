@@ -933,27 +933,7 @@ func preprocessAudioForASR(samples []float32, sampleRate int) []float32 {
 }
 
 func normalizeDesktopASRTranscript(text string) string {
-	s := cleanTranscribedText(text)
-	if s == "" {
-		return ""
-	}
-	replacer := strings.NewReplacer(
-		"记实本", "记事本",
-		"计事本", "记事本",
-		"纪事本", "记事本",
-		"计蒜器", "计算器",
-		"流览器", "浏览器",
-		"资元管理器", "资源管理器",
-		"没有私信", "没有实时性",
-		"你的私信在哪里", "你的实时性在哪里",
-		"私信在哪里", "实时性在哪里",
-		"什么私信", "什么实时性",
-		"打开微新", "打开微信",
-		"打开飞输", "打开飞书",
-		"打开舍置", "打开设置",
-		"打开射置", "打开设置",
-	)
-	return replacer.Replace(s)
+	return cleanTranscribedText(text)
 }
 
 func createSileroVADHandle(api *sherpaCAPITable) uintptr {
@@ -1232,7 +1212,7 @@ func (s *sherpaStreamSession) getFastReflex() func(pcm16k []byte, onlineText, en
 
 func newSherpaStreamSession(
 	onPartial func(partial string),
-	onFinal func(pcm16k []byte, text, engine string, conf float64),
+	onFinal func(pcm16k []byte, text, streamingText, engine string, conf float64),
 ) *sherpaStreamSession {
 	if !IsLocalNeuralASRReady() {
 		return nil
@@ -1296,7 +1276,7 @@ func (s *sherpaStreamSession) Close() {
 
 func (s *sherpaStreamSession) loop(
 	onPartial func(partial string),
-	onFinal func(pcm16k []byte, text, engine string, conf float64),
+	onFinal func(pcm16k []byte, text, streamingText, engine string, conf float64),
 ) {
 	defer s.wg.Done()
 	if err := ensureSherpaLoaded(); err != nil {
@@ -1341,7 +1321,7 @@ func (s *sherpaStreamSession) loop(
 		vadAccum            = make([]float32, 0, 1024)
 		sileroSpeech        bool
 		hpFilter            streamingHPFilter
-		tailZeros           = make([]float32, 10560) // 660ms official Zipformer chunk + right-context flush pad (prevents swallowing trailing syllable!)
+		tailZeros           = make([]float32, 5120) // 320ms Zipformer right-context flush pad (fast endpointing without clipping tail)
 		preRoll             [][]byte
 		uttBuf              bytes.Buffer
 		uttActive           bool
@@ -1488,7 +1468,7 @@ func (s *sherpaStreamSession) loop(
 			return
 		}
 		if onFinal != nil {
-			onFinal(pcm, finalTxt, engName, conf)
+			onFinal(pcm, finalTxt, onlineText, engName, conf)
 		}
 	}
 
@@ -1516,7 +1496,7 @@ func (s *sherpaStreamSession) loop(
 					emitPartial("")
 					samples := pcm16LEToFloat32(pcm, nil)
 					if txt := decodeSenseVoiceOfflineLocked(api, offRec, samples, 16000); txt != "" && onFinal != nil {
-						onFinal(pcm, txt, "sherpa-onnx:sense-voice-small-int8", 0.99)
+						onFinal(pcm, txt, "", "sherpa-onnx:sense-voice-small-int8", 0.99)
 					}
 				}
 
@@ -1534,7 +1514,7 @@ func (s *sherpaStreamSession) loop(
 						emitPartial("")
 						samples := pcm16LEToFloat32(uttPCM, nil)
 						if txt := decodeSenseVoiceOfflineLocked(api, offRec, samples, 16000); txt != "" && onFinal != nil {
-							onFinal(uttPCM, txt, "sherpa-onnx:sense-voice-small-int8", 0.99)
+							onFinal(uttPCM, txt, "", "sherpa-onnx:sense-voice-small-int8", 0.99)
 						}
 					} else if fallbackVAD.active && fallbackVAD.frames >= 15 && time.Since(lastRollAt) >= 320*time.Millisecond {
 						snap := bytes.Clone(fallbackVAD.buf.Bytes())
@@ -1697,17 +1677,17 @@ func (s *sherpaStreamSession) loop(
 				needEndpointQuiet := 18 // 360ms fallback without Silero
 				needNeuralHold := 26
 				if useNeuralVAD {
-					needQuiet = 16         // 320ms post-speech drop (bridges ~250ms comma pauses while committing <450ms!)
-					needEndpointQuiet = 13 // 260ms with Zipformer acoustic endpoint confirmation
-					needNeuralHold = 18
+					needQuiet = 14         // 280ms post-speech drop (snappy endpointing while bridging short pauses)
+					needEndpointQuiet = 10 // 200ms with Zipformer acoustic endpoint confirmation
+					needNeuralHold = 16
 				}
 				if quickCmd {
 					if useNeuralVAD {
-						needQuiet = 11        // 220ms for terminal reflexes ("往下滚", "刷新", "你可以停了")
-						needEndpointQuiet = 9 // 180ms
+						needQuiet = 9         // 180ms for terminal reflexes ("往下滚", "刷新", "你可以停了")
+						needEndpointQuiet = 7 // 140ms
 					} else {
-						needQuiet = 18
-						needEndpointQuiet = 14
+						needQuiet = 16
+						needEndpointQuiet = 12
 					}
 				} else if incomplete {
 					if useNeuralVAD {

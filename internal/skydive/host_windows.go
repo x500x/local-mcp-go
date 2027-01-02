@@ -616,7 +616,8 @@ func (h *winHost) captureLoop(ctx context.Context, done chan struct{}, fps int, 
 
 	interval := time.Second / time.Duration(max(fps, 1))
 	if !videoMode {
-		interval = 40 * time.Millisecond
+		// 10 FPS (100ms) keeps warm frames fresh while cutting DWM BitBlt contention by 60% on 1080p/4K desktops.
+		interval = 100 * time.Millisecond
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -841,11 +842,11 @@ func (h *winHost) Still(ctx context.Context, quiet, most time.Duration) ([]byte,
 	}
 	h.mu.Unlock()
 
-	// Reuse warm captureLoop frame directly when fresh (<160ms old) and no unrendered ink shapes exist,
-	// eliminating GDI BitBlt contention with the 25-FPS background stillness tracker.
+	// Reuse warm captureLoop frame directly when fresh (<320ms old) and no unrendered ink shapes exist,
+	// eliminating GDI BitBlt contention with the background stillness tracker.
 	maxReuseAge := 25 * time.Millisecond
 	if capturing {
-		maxReuseAge = 160 * time.Millisecond
+		maxReuseAge = 320 * time.Millisecond
 	}
 	if freshImg != nil && len(shapes) == 0 && freshImg.Rect.Dx() == f.W && freshImg.Rect.Dy() == f.H && time.Since(freshAt) <= maxReuseAge {
 		jpg, err := EncodeFrameJPEG(freshImg)

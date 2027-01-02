@@ -130,20 +130,15 @@ func comRelease(obj *comObject) {
 	_, _, _ = syscall.SyscallN(obj.vtbl[2], uintptr(unsafe.Pointer(obj)))
 }
 
-func openDefaultRenderMeter(enumerator *comObject) *comObject {
+func openRenderMeterForRole(enumerator *comObject, role uintptr) *comObject {
 	if enumerator == nil || enumerator.vtbl == nil {
 		return nil
 	}
 	getDefFn := enumerator.vtbl[4]
-
 	var dev *comObject
-	hr, _, _ := syscall.SyscallN(getDefFn, uintptr(unsafe.Pointer(enumerator)), eRenderDataFlow, eMultimediaRole, uintptr(unsafe.Pointer(&dev)))
+	hr, _, _ := syscall.SyscallN(getDefFn, uintptr(unsafe.Pointer(enumerator)), eRenderDataFlow, role, uintptr(unsafe.Pointer(&dev)))
 	if hr != 0 || dev == nil {
-		dev = nil
-		hr, _, _ = syscall.SyscallN(getDefFn, uintptr(unsafe.Pointer(enumerator)), eRenderDataFlow, eConsoleRole, uintptr(unsafe.Pointer(&dev)))
-		if hr != 0 || dev == nil {
-			return nil
-		}
+		return nil
 	}
 	defer comRelease(dev)
 
@@ -161,6 +156,30 @@ func openDefaultRenderMeter(enumerator *comObject) *comObject {
 		return nil
 	}
 	return meter
+}
+
+func openDefaultRenderMeters(enumerator *comObject) []*comObject {
+	var out []*comObject
+	for _, role := range []uintptr{eMultimediaRole, eConsoleRole, eCommunicationsRole} {
+		if m := openRenderMeterForRole(enumerator, role); m != nil {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func readMaxMeterPeak(meters []*comObject) (float64, bool) {
+	var maxPk float64
+	var anyOK bool
+	for _, m := range meters {
+		if pk, ok := readMeterPeak(m); ok {
+			anyOK = true
+			if pk > maxPk {
+				maxPk = pk
+			}
+		}
+	}
+	return maxPk, anyOK
 }
 
 func readMeterPeak(meter *comObject) (float64, bool) {
@@ -224,15 +243,20 @@ func (p *winRenderPeakPoller) loop(ready chan struct{}) {
 	}
 	defer comRelease(enumerator)
 
-	meter := openDefaultRenderMeter(enumerator)
-	defer func() {
-		if meter != nil {
-			comRelease(meter)
+	releaseMeters := func(ms []*comObject) {
+		for _, m := range ms {
+			if m != nil {
+				comRelease(m)
+			}
 		}
+	}
+	meters := openDefaultRenderMeters(enumerator)
+	defer func() {
+		releaseMeters(meters)
 	}()
 
-	if meter != nil {
-		if pk, ok := readMeterPeak(meter); ok {
+	if len(meters) > 0 {
+		if pk, ok := readMaxMeterPeak(meters); ok {
 			p.supported.Store(true)
 			p.peakBits.Store(math.Float64bits(pk))
 		}
@@ -247,23 +271,21 @@ func (p *winRenderPeakPoller) loop(ready chan struct{}) {
 		if now.UnixNano()-p.lastPollNs.Load() > int64(4*time.Second) {
 			return
 		}
-		if meter == nil || now.Sub(lastRefresh) >= 3*time.Second {
-			if meter != nil {
-				comRelease(meter)
-			}
-			meter = openDefaultRenderMeter(enumerator)
+		if len(meters) == 0 || now.Sub(lastRefresh) >= 3*time.Second {
+			releaseMeters(meters)
+			meters = openDefaultRenderMeters(enumerator)
 			lastRefresh = now
 		}
-		if meter == nil {
+		if len(meters) == 0 {
 			p.peakBits.Store(math.Float64bits(0))
 			continue
 		}
-		if pk, ok := readMeterPeak(meter); ok {
+		if pk, ok := readMaxMeterPeak(meters); ok {
 			p.supported.Store(true)
 			p.peakBits.Store(math.Float64bits(pk))
 		} else {
-			comRelease(meter)
-			meter = nil
+			releaseMeters(meters)
+			meters = nil
 			p.peakBits.Store(math.Float64bits(0))
 		}
 	}

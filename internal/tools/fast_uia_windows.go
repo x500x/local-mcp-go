@@ -794,6 +794,7 @@ type winUIADaemon struct {
 	stdout      *bufio.Reader
 	starting    bool
 	readyCh     chan struct{}
+	gen         uint64
 	unavailable bool
 }
 
@@ -848,6 +849,7 @@ func (d *winUIADaemon) resetLocked() {
 	d.stdout = nil
 	d.starting = false
 	d.readyCh = nil
+	d.gen++
 }
 
 func findNetFrameworkCscAndWPF() (cscPath, wpfDir string, ok bool) {
@@ -1000,6 +1002,7 @@ func (d *winUIADaemon) kickStartLocked() chan struct{} {
 	d.starting = true
 	ch := make(chan struct{})
 	d.readyCh = ch
+	myGen := d.gen
 	go func() {
 		defer close(ch)
 
@@ -1008,6 +1011,15 @@ func (d *winUIADaemon) kickStartLocked() chan struct{} {
 			cmd := exec.Command(helperExe)
 			if inPipe, rd, _, serr := startFastUIACmd(cmd, 8*time.Second); serr == nil {
 				d.mu.Lock()
+				if d.gen != myGen {
+					d.mu.Unlock()
+					_ = inPipe.Close()
+					if cmd.Process != nil {
+						_ = cmd.Process.Kill()
+						_, _ = cmd.Process.Wait()
+					}
+					return
+				}
 				d.cmd = cmd
 				d.stdin = inPipe
 				d.stdout = rd
@@ -1021,15 +1033,19 @@ func (d *winUIADaemon) kickStartLocked() chan struct{} {
 		ps, err := exec.LookPath("powershell.exe")
 		if err != nil {
 			d.mu.Lock()
-			d.unavailable = true
-			d.starting = false
+			if d.gen == myGen {
+				d.unavailable = true
+				d.starting = false
+			}
 			d.mu.Unlock()
 			return
 		}
 		scriptPath, err := materializeFastUIAWorkerScript()
 		if err != nil {
 			d.mu.Lock()
-			d.starting = false
+			if d.gen == myGen {
+				d.starting = false
+			}
 			d.mu.Unlock()
 			return
 		}
@@ -1037,14 +1053,25 @@ func (d *winUIADaemon) kickStartLocked() chan struct{} {
 		inPipe, rd, st, serr := startFastUIACmd(cmd, 15*time.Second)
 		if serr != nil {
 			d.mu.Lock()
-			if strings.HasPrefix(st, "NONE:") && st != "NONE:eof" {
-				d.unavailable = true
+			if d.gen == myGen {
+				if strings.HasPrefix(st, "NONE:") && st != "NONE:eof" {
+					d.unavailable = true
+				}
+				d.starting = false
 			}
-			d.starting = false
 			d.mu.Unlock()
 			return
 		}
 		d.mu.Lock()
+		if d.gen != myGen {
+			d.mu.Unlock()
+			_ = inPipe.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+			}
+			return
+		}
 		d.cmd = cmd
 		d.stdin = inPipe
 		d.stdout = rd

@@ -122,6 +122,8 @@ type AudioGuardTelemetry struct {
 	LastVerifyReason      string  `json:"lastVerifyReason,omitempty"`
 	AcceptedUtterances    int64   `json:"acceptedUtterances"`
 	RejectedUtterances    int64   `json:"rejectedUtterances"`
+	FilteredAmbientCount  int64   `json:"filteredAmbientCount,omitempty"`
+	LastFilteredReason    string  `json:"lastFilteredReason,omitempty"`
 	LearnedSpeakerBleed   float64 `json:"learnedSpeakerBleed,omitempty"`
 }
 
@@ -826,6 +828,9 @@ type AudioGuard struct {
 	lastReason     string
 	acceptedCount  int64
 	rejectedCount  int64
+	filteredCount  int64
+	lastFilterWhy  string
+	lastTTSAt      time.Time
 	recentExtBleed time.Time
 
 	// WebRTC continuous rolling verification state
@@ -914,6 +919,17 @@ func (g *AudioGuard) MatchBargeInPCM16K(pcm16k []byte) (similarity float64, matc
 	return sim, true
 }
 
+// RecordFilteredAmbient increments telemetry when the directed-speech gate silently drops ambient noise/echo.
+func (g *AudioGuard) RecordFilteredAmbient(reason string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.filteredCount++
+	g.lastFilterWhy = reason
+	g.mu.Unlock()
+}
+
 // Telemetry returns a thread-safe snapshot of Speaker Lock and System Audio Guard metrics.
 func (g *AudioGuard) Telemetry() AudioGuardTelemetry {
 	if g == nil {
@@ -950,6 +966,8 @@ func (g *AudioGuard) Telemetry() AudioGuardTelemetry {
 		LastVerifyReason:      g.lastReason,
 		AcceptedUtterances:    g.acceptedCount,
 		RejectedUtterances:    g.rejectedCount,
+		FilteredAmbientCount:  g.filteredCount,
+		LastFilteredReason:    g.lastFilterWhy,
 		LearnedSpeakerBleed:   math.Round(g.bleedGain*1000) / 1000,
 	}
 }
@@ -1046,11 +1064,13 @@ func (g *AudioGuard) ObserveMicFrame(pcm48k, pcm16k []byte, isTTSReading, isStil
 	}
 
 	suppressedBySysAudio := false
+	if isTTSReading {
+		g.lastTTSAt = now
+	}
+	inPostTTSTail := !g.lastTTSAt.IsZero() && now.Sub(g.lastTTSAt) <= 450*time.Millisecond
 	if cfg.SystemAudioGuard {
-		// Only record external playback envelope when Skydive's own TTS is NOT speaking.
-		if !isTTSReading {
-			g.extHistory = append(g.extHistory, extPlaySample{at: now, peak: sysPeak})
-		}
+		// Track render output continuously (including TTS playback) so speaker reverberation tail is measured.
+		g.extHistory = append(g.extHistory, extPlaySample{at: now, peak: sysPeak})
 		cutoff := now.Add(-650 * time.Millisecond)
 		n := 0
 		var recentMax float64
@@ -1066,7 +1086,14 @@ func (g *AudioGuard) ObserveMicFrame(pcm48k, pcm16k []byte, isTTSReading, isStil
 		g.extHistory = g.extHistory[:n]
 		g.lastSysLevel = recentMax
 
-		if !isTTSReading && recentMax >= 0.025 {
+		if inPostTTSTail && !isTTSReading {
+			// Suppress post-TTS speaker reverberation tail while still permitting loud near-field user barge-in.
+			tailFloor := max(0.032, recentMax*g.bleedGain*2.0)
+			if rawRMS < tailFloor {
+				suppressedBySysAudio = true
+				g.sysSuppressed++
+			}
+		} else if !isTTSReading && recentMax >= 0.020 {
 			g.recentExtBleed = now
 			// Update speaker-to-mic acoustic coupling ratio conservatively.
 			ratio := rawRMS / recentMax

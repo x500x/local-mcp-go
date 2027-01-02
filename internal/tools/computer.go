@@ -330,8 +330,10 @@ func runDirectVoiceListenToolCall(
 	}
 	st := cfg.State()
 	// Auto-bundle warm desktop frame on listen when interactive desktop control (ALLOW_GUI=1 && ALLOW_SCREENSHOT=1) is enabled,
-	// unless caller explicitly overrides capture_still / capture_after.
-	defaultBundleStill := st.AllowGui && st.AllowScreenshot && androidBridgeURL() == ""
+	// unless caller explicitly overrides capture_still / capture_after OR disables both includeImage and include_ocr.
+	wantListenImg := boolArg(args, "includeImage", true)
+	wantListenOCR := boolArg(args, "include_ocr", false) || authCtx.IsCloudTextBridge
+	defaultBundleStill := st.AllowGui && st.AllowScreenshot && androidBridgeURL() == "" && (wantListenImg || wantListenOCR)
 	captureStill := defaultBundleStill
 	if _, hasCS := args["capture_still"]; hasCS {
 		captureStill = boolArg(args, "capture_still", false)
@@ -384,12 +386,11 @@ func runDirectVoiceListenToolCall(
 	}
 	var localReflexPtr *bool
 	if _, hasLR := args["local_reflex"]; hasLR {
-		v := boolArg(args, "local_reflex", true)
+		v := boolArg(args, "local_reflex", false)
 		localReflexPtr = &v
-	} else if authCtx.IsCloudTextBridge {
-		// On Web MCP connectors (e.g. Gemini Web), enable Hybrid <300ms Local Reflex by default so deterministic
-		// commands execute instantaneously on the host while complex/creative/Q&A utterances wake Gemini Web.
-		v := true
+	} else {
+		// Default false so the MCP decision model owns all semantic decisions cleanly without host regex hijacking.
+		v := false
 		localReflexPtr = &v
 	}
 	_, explicitIncludeAudio := args["includeAudio"]
@@ -490,6 +491,9 @@ func runDirectVoiceListenToolCall(
 		if utt.TranscriptConfidence > 0 {
 			meta["transcriptConfidence"] = utt.TranscriptConfidence
 		}
+	}
+	if utt.StreamingTranscript != "" && utt.StreamingTranscript != utt.Transcript {
+		meta["streamingTranscript"] = utt.StreamingTranscript
 	}
 	if savedPath != "" {
 		meta["savedPath"] = savedPath
@@ -1485,7 +1489,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"timeout_ms":         map[string]any{"type": "integer", "minimum": 100, "maximum": maxComputerWaitMs, "description": "Wait timeout in ms for action=wait_until (default 4000)."},
 				"launch":             map[string]any{"type": "boolean", "description": "Launch app if no matching window is open in action=focus_window (default true)."},
 				"clicks":             map[string]any{"type": "integer", "minimum": 1, "maximum": 3, "description": "Click count (1 or 2) for action=click_element."},
-				"local_reflex":       map[string]any{"type": "boolean", "description": "Enable hybrid <300ms local execution of deterministic single-step voice commands while waiting in listen/listen_next_ms (auto-enabled on Web MCP clients)."},
+				"local_reflex":       map[string]any{"type": "boolean", "description": "Optional legacy host-side regex command shortcut while waiting in listen/listen_next_ms (defaults to false so the MCP decision model owns all semantic decisions cleanly)."},
 				"background":         map[string]any{"type": "boolean"},
 				"x":                  map[string]any{"type": "integer"},
 				"y":                  map[string]any{"type": "integer"},
@@ -1874,10 +1878,10 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				}
 				var lrPtr *bool
 				if _, hasLR := topMerged["local_reflex"]; hasLR {
-					v := boolArg(topMerged, "local_reflex", true)
+					v := boolArg(topMerged, "local_reflex", false)
 					lrPtr = &v
-				} else if authCtx.IsCloudTextBridge {
-					v := true
+				} else {
+					v := false
 					lrPtr = &v
 				}
 				_, explicitIncAudio := topMerged["includeAudio"]

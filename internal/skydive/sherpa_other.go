@@ -40,7 +40,7 @@ func sherpaBenchmarkPCM16K(_ []byte, _ int) (text, engine string, avgStepMs, fin
 	return "", "", 0, 0, errors.New("unsupported platform")
 }
 
-func newSherpaStreamSession(_ func(partial string), _ func(pcm16k []byte, text, engine string, conf float64)) *sherpaStreamSession {
+func newSherpaStreamSession(_ func(partial string), _ func(pcm16k []byte, text, streamingText, engine string, conf float64)) *sherpaStreamSession {
 	return nil
 }
 

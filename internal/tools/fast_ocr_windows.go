@@ -72,6 +72,7 @@ type winOCRDaemon struct {
 	stdout      *bufio.Reader
 	starting    bool
 	readyCh     chan struct{}
+	gen         uint64
 	unavailable bool
 }
 
@@ -203,6 +204,7 @@ func (d *winOCRDaemon) resetLocked() {
 	d.stdout = nil
 	d.starting = false
 	d.readyCh = nil
+	d.gen++
 }
 
 func materializeWinRTOCRWorkerScript() (string, error) {
@@ -230,13 +232,16 @@ func (d *winOCRDaemon) kickStartLocked() chan struct{} {
 	d.starting = true
 	ch := make(chan struct{})
 	d.readyCh = ch
+	myGen := d.gen
 	go func() {
 		defer close(ch)
 		ps, err := exec.LookPath("powershell.exe")
 		if err != nil {
 			d.mu.Lock()
-			d.unavailable = true
-			d.starting = false
+			if d.gen == myGen {
+				d.unavailable = true
+				d.starting = false
+			}
 			d.mu.Unlock()
 			return
 		}
@@ -251,7 +256,9 @@ func (d *winOCRDaemon) kickStartLocked() chan struct{} {
 		inPipe, err := cmd.StdinPipe()
 		if err != nil {
 			d.mu.Lock()
-			d.starting = false
+			if d.gen == myGen {
+				d.starting = false
+			}
 			d.mu.Unlock()
 			return
 		}
@@ -259,14 +266,18 @@ func (d *winOCRDaemon) kickStartLocked() chan struct{} {
 		if err != nil {
 			_ = inPipe.Close()
 			d.mu.Lock()
-			d.starting = false
+			if d.gen == myGen {
+				d.starting = false
+			}
 			d.mu.Unlock()
 			return
 		}
 		if err := cmd.Start(); err != nil {
 			_ = inPipe.Close()
 			d.mu.Lock()
-			d.starting = false
+			if d.gen == myGen {
+				d.starting = false
+			}
 			d.mu.Unlock()
 			return
 		}
@@ -288,7 +299,9 @@ func (d *winOCRDaemon) kickStartLocked() chan struct{} {
 				_, _ = cmd.Process.Wait()
 			}
 			d.mu.Lock()
-			d.starting = false
+			if d.gen == myGen {
+				d.starting = false
+			}
 			d.mu.Unlock()
 		case st := <-readyLineCh:
 			if st != "READY" {
@@ -298,12 +311,23 @@ func (d *winOCRDaemon) kickStartLocked() chan struct{} {
 					_, _ = cmd.Process.Wait()
 				}
 				d.mu.Lock()
-				d.unavailable = true
-				d.starting = false
+				if d.gen == myGen {
+					d.unavailable = true
+					d.starting = false
+				}
 				d.mu.Unlock()
 				return
 			}
 			d.mu.Lock()
+			if d.gen != myGen {
+				d.mu.Unlock()
+				_ = inPipe.Close()
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+					_, _ = cmd.Process.Wait()
+				}
+				return
+			}
 			d.cmd = cmd
 			d.stdin = inPipe
 			d.stdout = rd

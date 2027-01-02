@@ -147,7 +147,7 @@ $s.Dispose()
 			partials = append(partials, p)
 			mu.Unlock()
 		},
-		func(_ []byte, text, engine string, _ float64) {
+		func(_ []byte, text, _, engine string, _ float64) {
 			mu.Lock()
 			finals = append(finals, text)
 			engines = append(engines, engine)
@@ -472,8 +472,8 @@ func TestASRPreprocessLanguageHomophonesAndNotepadMatch(t *testing.T) {
 		t.Fatalf("override resolveSenseVoiceLanguage() = %q, want %q", got, "auto")
 	}
 
-	if got := normalizeDesktopASRTranscript("关闭这个记实本。"); got != "关闭这个记事本。" {
-		t.Fatalf("normalizeDesktopASRTranscript = %q, want %q", got, "关闭这个记事本。")
+	if got := normalizeDesktopASRTranscript("  打开记事本。  "); got != "打开记事本。" {
+		t.Fatalf("normalizeDesktopASRTranscript = %q, want %q", got, "打开记事本。")
 	}
 
 	// Verify DC removal + soft RMS gain normalization + 160ms padding on quiet speech
@@ -508,8 +508,11 @@ func TestASRPreprocessLanguageHomophonesAndNotepadMatch(t *testing.T) {
 	if !isIncompletePartialPhrase("这样子来，我们试一下，你打开一下") {
 		t.Fatalf("expected trailing '打开一下' to be treated as incomplete partial phrase")
 	}
-	if got := normalizeDesktopASRTranscript("所以你的私信在哪里？"); got != "所以你的实时性在哪里？" {
-		t.Fatalf("normalizeDesktopASRTranscript homophone fix = %q", got)
+	if !isLikelyTTSSelfEcho("你现在可以直接说话", "已开启监听，你现在可以直接说话试试看", 2*time.Second) {
+		t.Fatalf("expected isLikelyTTSSelfEcho to suppress recent Skydive TTS acoustic echo")
+	}
+	if isLikelyTTSSelfEcho("打开记事本写一段小说", "已开启监听，你现在可以直接说话试试看", 2*time.Second) {
+		t.Fatalf("expected unrelated user speech not to be flagged as TTS self-echo")
 	}
 }
 
