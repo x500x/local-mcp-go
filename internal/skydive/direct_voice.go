@@ -22,8 +22,8 @@ const (
 	directVoiceIdleTimeout = 12 * time.Hour
 	mcpBrainLeaseTTL       = 45 * time.Second
 
-	// MCPDirectModeHint guides upstream MCP decision models to drive Skydive directly with zero Magpie dependency.
-	MCPDirectModeHint = "Zero-Magpie Direct Skydive Co-Pilot ready (you are the decision model; host provides low-latency audio/screen perception and deterministic actuation without regex hijacking): Call skydive(action='voice', voice=true, listen_after=true, wait_ms=25000, transcribe=true, include_ocr=true, include_ui_context=true) to listen. Audio-capable models receive native 16 kHz audio/wav directly alongside dual transcripts (transcript + streamingTranscript) and <60ms warm desktopView (UIA e1..eN + active-window OCR + diff). SILENCE & RELEVANCE RULE (like OpenAI Skydive): judge from the real audio/transcript and screen context whether the user is speaking TO you; if it is ambient sound, video playback, side-talk, or self-muttering not directed at you, STAY 100% SILENT (zero TTS, zero HUD update) and immediately call skydive(action='listen', after_seq=lastSeq, wait_ms=25000). Act silently (tts=false) on desktop commands in 1 batched round-trip; speak concisely (tts=true) only for direct spoken questions."
+	// MCPDirectModeHint guides Gemini Web and native-audio MCP decision models to run Audio-First continuous Skydive.
+	MCPDirectModeHint = "Audio-First Direct Skydive Co-Pilot ready (zero Magpie, zero ASR lag — listen directly to attached 16 kHz audio/wav blocks!): Call skydive(action='voice', voice=true, listen_after=true, wait_ms=25000, includeAudio=true, include_ui_context=true) to start listening. CONTINUOUS LISTENING RULE: whenever listen returns heard=false (keepListeningRequired=true), do NOT output text to the user and do NOT end your turn — silently call skydive(action='listen', after_seq=latestUtteranceSeq, wait_ms=25000) immediately to stay live. SILENCE & RELEVANCE RULE (like OpenAI Skydive): listen to the real audio/wav directly; if it is ambient noise, video playback, side-talk, or self-muttering not addressed to you, output NO text and immediately call skydive(action='listen', after_seq=utteranceSeq, wait_ms=25000) silently. For desktop commands, act in 1 batched computer(action='batch', steps=[...], after_seq=utteranceSeq, listen_next_ms=25000, includeAudio=true, hud_text='✓ ...') call silently (tts=false); speak concisely (tts=true) only for direct spoken questions. End your turn only when the user asks to stop."
 )
 
 // LocalReflexRecord summarizes a deterministic single-step desktop command executed locally in <300ms
@@ -82,12 +82,14 @@ type DirectListenResult struct {
 	TranscribeEnabled    bool                `json:"transcribeEnabled"`
 	LatestSeq            int64               `json:"latestUtteranceSeq"`
 	QueuedUtterances     int                 `json:"queuedUtterances"`
-	MicLevel             float64             `json:"micLevel"`
-	RecentMicPeak        float64             `json:"recentMicPeak,omitempty"`
-	MicStreamHealthy     bool                `json:"micStreamHealthy"`
-	Note                 string              `json:"note,omitempty"`
-	RecentLocalActions   []LocalReflexRecord `json:"recentLocalActions,omitempty"`
-	Utterance            *DirectUtterance    `json:"utterance,omitempty"`
+	MicLevel              float64             `json:"micLevel"`
+	RecentMicPeak         float64             `json:"recentMicPeak,omitempty"`
+	MicStreamHealthy      bool                `json:"micStreamHealthy"`
+	KeepListeningRequired bool                `json:"keepListeningRequired,omitempty"`
+	NextAction            string              `json:"nextAction,omitempty"`
+	Note                  string              `json:"note,omitempty"`
+	RecentLocalActions    []LocalReflexRecord `json:"recentLocalActions,omitempty"`
+	Utterance             *DirectUtterance    `json:"utterance,omitempty"`
 }
 
 // IsSubloopActive reports lock-freely whether an optional local VLM sub-loop session is currently active.
@@ -260,6 +262,9 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 	if m.directSherpa == nil && !hasOfflineTranscribeHookForTest() && isRealDesktopAudioHost(m.host) && IsLocalNeuralASRReady() {
 		m.directSherpa = m.newConfiguredSherpaSession()
 	}
+	if m.directSherpa != nil {
+		m.directSherpa.SetSkipOfflinePass(!m.currentSettings().VoiceTranscribe && !m.mcpHybridReflex)
+	}
 	realHost := isRealDesktopAudioHost(m.host)
 	m.mu.Unlock()
 
@@ -396,6 +401,7 @@ func (m *Manager) newConfiguredSherpaSession() *sherpaStreamSession {
 	sh := newSherpaStreamSession(m.onDirectLivePartial, m.onDirectSherpaFinalUtterance)
 	if sh != nil {
 		sh.SetFastReflex(m.onDirectSherpaFastReflex)
+		sh.SetSkipOfflinePass(!m.currentSettings().VoiceTranscribe && !m.mcpHybridReflex)
 	}
 	return sh
 }
@@ -1221,12 +1227,13 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		if !wantTranscribe {
 			cp.AudioPrimary = true
 			cp.Transcript = ""
+			cp.StreamingTranscript = ""
 			cp.TranscriptEngine = ""
 			cp.TranscriptConfidence = 0
 			return &cp
 		}
 		cp.AudioPrimary = false
-		if cp.Transcript == "" && len(cp.WAVBytes) > 44 {
+		if (cp.Transcript == "" || cp.TranscriptEngine == "audio-first") && len(cp.WAVBytes) > 44 {
 			txt, engName, conf := m.transcribeDirectWAV(callCtx, cp.WAVBytes)
 			if txt != "" {
 				cp.Transcript = txt
@@ -1245,11 +1252,17 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 	buildResultLocked := func(heard, timedOut bool) DirectListenResult {
 		healthy := !m.lastMicFrameAt.IsZero() && time.Since(m.lastMicFrameAt) < 5*time.Second
 		note := ""
+		keepRequired := false
+		nextAction := ""
 		if timedOut {
+			if m.directVoice {
+				keepRequired = true
+				nextAction = fmt.Sprintf("SILENT_CONTINUE_LISTENING: Live microphone is still active (the user has not spoken yet). Do NOT reply with text to the user and do NOT end your turn. Immediately call skydive(action='listen', after_seq=%d, wait_ms=25000, includeAudio=true, include_ui_context=true) silently.", m.directUtteranceSeq)
+			}
 			if healthy {
-				note = "Microphone hardware is healthy and actively streaming (do NOT tell the user their mic is muted or broken; the user simply paused speaking during this MCP pull window). LocalMCP's event-driven desktop Skydive loop remains active in the background with ZERO timeout and executes spoken/typed desktop commands locally in <400ms whenever the user speaks."
+				note = "Microphone hardware is healthy and actively streaming; the user simply paused speaking during this pull window. Stay silent and call skydive(action='listen') again immediately to keep continuous listening alive."
 			} else {
-				note = "No utterance committed during this MCP pull window. When keep_listening=true, LocalMCP's event-driven desktop Skydive loop remains active in the background without timeout."
+				note = "No utterance committed during this pull window. When listening=true, immediately call skydive(action='listen') again silently."
 			}
 		}
 		var drainedLocal []LocalReflexRecord
@@ -1258,22 +1271,24 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 			m.recentLocalActions = nil
 		}
 		return DirectListenResult{
-			OK:                   true,
-			Heard:                heard,
-			TimedOut:             timedOut,
-			Listening:            m.directVoice,
-			LocalEventLoopActive: m.directVoice && localAuto,
-			HybridLocalReflex:    m.mcpHybridReflex,
-			Muted:                m.directMuted,
-			AudioPrimary:         !wantTranscribe,
-			TranscribeEnabled:    wantTranscribe,
-			LatestSeq:            m.directUtteranceSeq,
-			QueuedUtterances:     len(m.directUtterances),
-			MicLevel:             m.micLevel,
-			RecentMicPeak:        m.recentMicPeak,
-			MicStreamHealthy:     healthy,
-			Note:                 note,
-			RecentLocalActions:   drainedLocal,
+			OK:                    true,
+			Heard:                 heard,
+			TimedOut:              timedOut,
+			Listening:             m.directVoice,
+			LocalEventLoopActive:  m.directVoice && localAuto,
+			HybridLocalReflex:     m.mcpHybridReflex,
+			Muted:                 m.directMuted,
+			AudioPrimary:          !wantTranscribe,
+			TranscribeEnabled:     wantTranscribe,
+			LatestSeq:             m.directUtteranceSeq,
+			QueuedUtterances:      len(m.directUtterances),
+			MicLevel:              m.micLevel,
+			RecentMicPeak:         m.recentMicPeak,
+			MicStreamHealthy:      healthy,
+			KeepListeningRequired: keepRequired,
+			NextAction:            nextAction,
+			Note:                  note,
+			RecentLocalActions:    drainedLocal,
 		}
 	}
 
@@ -1309,6 +1324,9 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 	m.directVAD.setSilenceMs(opts.SilenceMs)
 	if m.directSherpa == nil && !hasOfflineTranscribeHookForTest() && isRealDesktopAudioHost(m.host) && IsLocalNeuralASRReady() {
 		m.directSherpa = m.newConfiguredSherpaSession()
+	}
+	if m.directSherpa != nil {
+		m.directSherpa.SetSkipOfflinePass(!wantTranscribe && !m.mcpHybridReflex)
 	}
 	realHost := isRealDesktopAudioHost(m.host)
 	m.mu.Unlock()

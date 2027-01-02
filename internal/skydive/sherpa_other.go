@@ -44,6 +44,7 @@ func newSherpaStreamSession(_ func(partial string), _ func(pcm16k []byte, text, 
 	return nil
 }
 
+func (s *sherpaStreamSession) SetSkipOfflinePass(_ bool) {}
 func (s *sherpaStreamSession) SetFastReflex(_ func(pcm16k []byte, onlineText, engine string, conf float64) bool) {
 }
 func (s *sherpaStreamSession) PushPCM16K(_ []byte, _ float64) bool { return false }

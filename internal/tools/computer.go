@@ -373,16 +373,9 @@ func runDirectVoiceListenToolCall(
 	includeBase64 := boolArg(args, "includeBase64", false)
 	silenceMs := max(0, intArg(args, "silence_ms", 0))
 	var transcribePtr *bool
-	autoBridgeTranscribe := false
 	if _, hasTr := args["transcribe"]; hasTr {
 		v := boolArg(args, "transcribe", false)
 		transcribePtr = &v
-	} else if authCtx.IsCloudTextBridge {
-		// Cloud HTTP MCP connectors (such as Gemini Web) strip binary audio/wav blocks and block sandbox mediaUrl egress;
-		// auto-enable zero-config speech transcription so spoken commands always arrive as actionable text.
-		v := true
-		transcribePtr = &v
-		autoBridgeTranscribe = true
 	}
 	var localReflexPtr *bool
 	if _, hasLR := args["local_reflex"]; hasLR {
@@ -393,7 +386,6 @@ func runDirectVoiceListenToolCall(
 		v := false
 		localReflexPtr = &v
 	}
-	_, explicitIncludeAudio := args["includeAudio"]
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+8*time.Second)
 	defer cancel()
@@ -423,10 +415,12 @@ func runDirectVoiceListenToolCall(
 				"transcribeEnabled":    res.TranscribeEnabled,
 				"latestUtteranceSeq":   res.LatestSeq,
 				"queuedUtterances":     res.QueuedUtterances,
-				"micLevel":             res.MicLevel,
-				"recentMicPeak":        res.RecentMicPeak,
-				"micStreamHealthy":     res.MicStreamHealthy,
-				"note":                 res.Note,
+				"micLevel":              res.MicLevel,
+				"recentMicPeak":         res.RecentMicPeak,
+				"micStreamHealthy":      res.MicStreamHealthy,
+				"keepListeningRequired": res.KeepListeningRequired,
+				"nextAction":            res.NextAction,
+				"note":                  res.Note,
 			}
 			if len(res.RecentLocalActions) > 0 {
 				out["recentLocalActions"] = res.RecentLocalActions
@@ -473,14 +467,11 @@ func runDirectVoiceListenToolCall(
 	if len(res.RecentLocalActions) > 0 {
 		meta["recentLocalActions"] = res.RecentLocalActions
 	}
-	if autoBridgeTranscribe {
-		meta["transcribeAutoBridge"] = true
-	}
 	if utt.Typed {
 		meta["typed"] = true
 	}
 	if res.AudioPrimary {
-		meta["audioHint"] = "Speech transcription is disabled (audio-first mode); listen to the attached 16 kHz audio/wav block (or fetch mediaUrl) directly."
+		meta["audioHint"] = fmt.Sprintf("Audio-First mode: listen directly to the attached 16 kHz audio/wav block. SILENCE RULE (OpenAI Skydive): if the audio is ambient sound, video playback, side-talk, or self-muttering not directed at you, output NO text and immediately call skydive(action='listen', after_seq=%d, wait_ms=25000) silently. If it is a desktop command, act in 1 batched computer(action='batch', steps=[...], after_seq=%d, listen_next_ms=25000, includeAudio=true, hud_text='✓ ...') call silently (tts=false). End your turn only when the user explicitly asks to stop.", utt.Seq, utt.Seq)
 	}
 	if spoken != "" {
 		meta["spoken"] = spoken
@@ -563,7 +554,9 @@ func runDirectVoiceListenToolCall(
 		}
 		if uiCtx != nil {
 			if authCtx.IsCloudTextBridge {
-				meta["uiContext"] = compactUIContextForCloudBridge(uiCtx, hasUIA)
+				if !hasUIA {
+					meta["uiContext"] = compactUIContextForCloudBridge(uiCtx, false)
+				}
 			} else {
 				meta["uiContext"] = uiCtx
 			}
@@ -571,10 +564,9 @@ func runDirectVoiceListenToolCall(
 	}
 
 	metaBytes, _ := json.Marshal(meta)
-	// On text-only cloud MCP bridges (e.g. Gemini Web), skip dead-weight base64 audio/wav when transcript is already
-	// present (unless caller explicitly requested includeAudio=true), cutting 150-300KB of wasted FRP payload per turn.
-	dropBridgeWAV := authCtx.IsCloudTextBridge && !explicitIncludeAudio && utt.Transcript != ""
-	hasWAV := includeAudio && !dropBridgeWAV && len(utt.WAVBytes) > 44
+	// Always deliver native 16 kHz audio/wav blocks (including to Gemini Web, which hears MCP audio blocks natively!)
+	// unless caller explicitly passed includeAudio=false.
+	hasWAV := includeAudio && len(utt.WAVBytes) > 44
 	if !hasWAV && len(extraMedia) == 0 {
 		return core.TextResult(string(metaBytes))
 	}
@@ -1521,7 +1513,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"muted":              map[string]any{"type": "boolean", "description": "Mute or unmute microphone during active voice listening (action=mute)."},
 				"after_seq":          map[string]any{"type": "integer", "minimum": 0, "description": "Return next spoken utterance after utteranceSeq (action=listen)."},
 				"keep_listening":     map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
-				"transcribe":         map[string]any{"type": "boolean", "description": "Run local/gateway ASR speech transcription on action=listen (auto-enabled on text-only cloud MCP connectors; defaults to SKYDIVE_VOICE_TRANSCRIBE on native audio clients)."},
+				"transcribe":         map[string]any{"type": "boolean", "description": "Optional host ASR transcription on action=listen (defaults to SKYDIVE_VOICE_TRANSCRIBE=false so audio-capable models like Gemini Web receive lossless 16 kHz audio/wav directly with 0ms ASR delay)."},
 				"include_ocr":        map[string]any{"type": "boolean", "description": "Extract ~38ms local WinRT OCR visible text phrases with 1:1 desktop click coordinates into screenText (auto-enabled on text-only cloud MCP connectors)."},
 				"tts":                map[string]any{"type": "boolean", "description": "Explicitly force audible host speaker TTS on action=speak (default false; Skydive acts silently like OpenAI Skydive unless SKYDIVE_VOICE_SPEAK=1 or tts=true)."},
 				"silence_ms":         map[string]any{"type": "integer", "minimum": 120, "maximum": 3000, "description": "Optional trailing-silence threshold in ms before VAD commits a spoken utterance on action=listen (default adaptive 320-380ms)."},
@@ -1849,7 +1841,9 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				}
 				if uiCtx != nil {
 					if authCtx.IsCloudTextBridge {
-						metaMap["uiContext"] = compactUIContextForCloudBridge(uiCtx, hasUIA)
+						if !hasUIA {
+							metaMap["uiContext"] = compactUIContextForCloudBridge(uiCtx, false)
+						}
 					} else {
 						metaMap["uiContext"] = uiCtx
 					}
@@ -1872,9 +1866,6 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				if _, hasTr := topMerged["transcribe"]; hasTr {
 					v := boolArg(topMerged, "transcribe", false)
 					trPtr = &v
-				} else if authCtx.IsCloudTextBridge {
-					v := true
-					trPtr = &v
 				}
 				var lrPtr *bool
 				if _, hasLR := topMerged["local_reflex"]; hasLR {
@@ -1884,7 +1875,6 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					v := false
 					lrPtr = &v
 				}
-				_, explicitIncAudio := topMerged["includeAudio"]
 				dur := time.Duration(listenNextMs) * time.Millisecond
 				lctx, lcancel := context.WithTimeout(context.Background(), dur+3*time.Second)
 				lres, lerr := mgr.ListenDirectVoice(lctx, skydive.DirectListenOptions{
@@ -1899,8 +1889,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				if lerr == nil {
 					metaMap["listenNext"] = lres
 					if lres.Heard && lres.Utterance != nil {
-						dropWAV := authCtx.IsCloudTextBridge && !explicitIncAudio && lres.Utterance.Transcript != ""
-						if boolArg(topMerged, "includeAudio", true) && !dropWAV && len(lres.Utterance.WAVBytes) > 44 {
+						if boolArg(topMerged, "includeAudio", true) && len(lres.Utterance.WAVBytes) > 44 {
 							wavB64 := base64.StdEncoding.EncodeToString(lres.Utterance.WAVBytes)
 							mediaBlocks = append([]core.ContentItem{{
 								Type:     "audio",

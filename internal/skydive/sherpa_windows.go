@@ -1183,12 +1183,23 @@ type sherpaFrameCmd struct {
 }
 
 type sherpaStreamSession struct {
-	ch           chan sherpaFrameCmd
-	stopCh       chan struct{}
-	closeOnce    sync.Once
-	wg           sync.WaitGroup
-	fastMu       sync.RWMutex
-	onFastReflex func(pcm16k []byte, onlineText, engine string, conf float64) bool
+	ch              chan sherpaFrameCmd
+	stopCh          chan struct{}
+	closeOnce       sync.Once
+	wg              sync.WaitGroup
+	skipOfflinePass atomic.Bool
+	fastMu          sync.RWMutex
+	onFastReflex    func(pcm16k []byte, onlineText, engine string, conf float64) bool
+}
+
+// SetSkipOfflinePass toggles Audio-First fast commit: skips the ~300-600ms SenseVoice offline Pass-2
+// and tail-flush decode so multimodal clients (e.g. Gemini Web) receive raw 16 kHz audio/wav immediately
+// after Silero VAD endpointing while keeping real-time Zipformer captions & instant spoken stop active.
+func (s *sherpaStreamSession) SetSkipOfflinePass(skip bool) {
+	if s == nil {
+		return
+	}
+	s.skipOfflinePass.Store(skip)
 }
 
 func (s *sherpaStreamSession) SetFastReflex(fn func(pcm16k []byte, onlineText, engine string, conf float64) bool) {
@@ -1413,8 +1424,9 @@ func (s *sherpaStreamSession) loop(
 	commitActiveUtterance := func() {
 		pcm := bytes.Clone(uttBuf.Bytes())
 		onlineText := lastPartial
-		if stream != 0 {
-			// Feed 200ms right-context silence + InputFinished so trailing syllable flushes cleanly
+		skipOffline := s.skipOfflinePass.Load()
+		if stream != 0 && !skipOffline {
+			// Feed right-context silence + InputFinished so trailing syllable flushes cleanly when transcribing.
 			_, _, _ = syscall.SyscallN(
 				api.pOnlineStreamAcceptWaveform,
 				stream,
@@ -1437,6 +1449,14 @@ func (s *sherpaStreamSession) loop(
 		resetUtterance(true)
 
 		if len(pcm) < 640*6 {
+			return
+		}
+		if skipOffline {
+			// Audio-First fast commit (<1ms post-VAD): deliver lossless raw PCM/WAV straight to audio-capable
+			// models (Gemini Web, etc.) without stalling 300-600ms on SenseVoice offline Pass-2.
+			if onFinal != nil {
+				onFinal(pcm, onlineText, onlineText, "audio-first", 0)
+			}
 			return
 		}
 		// Stage-1 O(1) Streaming-Pass Fast Reflex (~10ms post-endpoint):

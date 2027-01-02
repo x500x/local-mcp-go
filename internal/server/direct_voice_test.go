@@ -560,18 +560,26 @@ func TestGeminiCloudTextOnlyBridgeAutoTranscribeMagpieAndScreenOCR(t *testing.T)
 		t.Fatalf("decode listen RPC response failed: err=%v body=%s", err, listenRec.Body.String())
 	}
 	var textBlock string
+	hasAudioBlock := false
 	for _, blk := range rpcResp.Result.Content {
-		if blk.Type == "text" {
+		if blk.Type == "text" && textBlock == "" {
 			textBlock = blk.Text
-			break
 		}
+		if blk.Type == "audio" && blk.MimeType == "audio/wav" && blk.Data != "" {
+			hasAudioBlock = true
+		}
+	}
+	if !hasAudioBlock {
+		t.Fatalf("expected native audio/wav block to be delivered to Gemini Web, got content=%+v", rpcResp.Result.Content)
 	}
 	var meta map[string]any
 	if err := json.Unmarshal([]byte(textBlock), &meta); err != nil {
 		t.Fatalf("unmarshal listen text metadata: %v (%s)", err, textBlock)
 	}
-	if meta["transcript"] != "打开任务管理器查看内存占用" || meta["transcriptEngine"] != "workbuddy/workbuddy-transcribe" || meta["transcribeAutoBridge"] != true {
-		t.Fatalf("expected zero-config Magpie auto-transcription for Gemini cloud bridge, got hits=%d meta=%+v", transcribeHits.Load(), meta)
+	// With SKYDIVE_VOICE_TRANSCRIBE=0 (Audio-First default), Gemini Web must receive native audio/wav directly
+	// without forcing local/Magpie ASR transcription.
+	if meta["audioPrimary"] != true || transcribeHits.Load() != 0 {
+		t.Fatalf("expected Audio-First native WAV delivery without forced transcription for Gemini Web, got hits=%d meta=%+v", transcribeHits.Load(), meta)
 	}
 	// If host desktop screenshot succeeded on this test runner, screenText OCR items must also be bundled automatically!
 	if _, hasFrame := meta["frame"]; hasFrame {
@@ -579,6 +587,58 @@ func TestGeminiCloudTextOnlyBridgeAutoTranscribeMagpieAndScreenOCR(t *testing.T)
 		if !ok || len(stArr) < 2 {
 			t.Fatalf("expected bundled WinRT OCR screenText items alongside frame for cloud bridge, got %+v", meta["screenText"])
 		}
+	}
+
+	// 3. When caller explicitly requests transcribe=true, Gemini Web must receive BOTH native audio/wav AND transcript.
+	srv.Skydive.InjectDirectMicPCM16KForTest(synthHarmonicSpeechPCM16K(140.0, 1000.0, 900, 380))
+	trBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "skydive",
+			"arguments": map[string]any{
+				"action":         "listen",
+				"after_seq":      1,
+				"wait_ms":        400,
+				"keep_listening": false,
+				"transcribe":     true,
+			},
+		},
+	})
+	trReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(trBody))
+	trReq.Header.Set("Content-Type", "application/json")
+	trReq.Header.Set("User-Agent", "frp-reverse-proxy/0.61")
+	trReq.Header.Set("X-Secret-Key", "cloud-bridge-secret")
+	trRec := httptest.NewRecorder()
+	h.ServeHTTP(trRec, trReq)
+	if trRec.Code != http.StatusOK {
+		t.Fatalf("explicit transcribe listen failed: %d %s", trRec.Code, trRec.Body.String())
+	}
+	var trResp struct {
+		Result struct {
+			Content []core.ContentItem `json:"content"`
+			IsError bool               `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(trRec.Body.Bytes(), &trResp); err != nil || trResp.Result.IsError {
+		t.Fatalf("decode explicit transcribe response failed: err=%v body=%s", err, trRec.Body.String())
+	}
+	trAudio, trText := false, ""
+	for _, blk := range trResp.Result.Content {
+		if blk.Type == "audio" && blk.MimeType == "audio/wav" && blk.Data != "" {
+			trAudio = true
+		}
+		if blk.Type == "text" && trText == "" {
+			trText = blk.Text
+		}
+	}
+	var trMeta map[string]any
+	if err := json.Unmarshal([]byte(trText), &trMeta); err != nil {
+		t.Fatalf("unmarshal explicit transcribe meta: %v", err)
+	}
+	if !trAudio || trMeta["transcript"] != "打开任务管理器查看内存占用" || trMeta["transcriptEngine"] != "workbuddy/workbuddy-transcribe" {
+		t.Fatalf("expected BOTH native audio/wav and transcript when transcribe=true, audio=%v hits=%d meta=%+v", trAudio, transcribeHits.Load(), trMeta)
 	}
 }
 
