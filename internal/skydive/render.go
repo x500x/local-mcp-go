@@ -243,6 +243,28 @@ func DrawCanvasShapes(dst *image.RGBA, targetRect image.Rectangle, display Rect,
 			}
 			rad := math.Max(0, s.Radius*kx)
 			drawRoundedRect(dst, targetRect, x0, y0, x1, y1, rad, lw, fillCol, strokeCol)
+			if txt := strings.TrimSpace(s.Text); txt != "" {
+				fontPx := 16.0 * ky
+				if s.Size > 0 {
+					fontPx = s.Size * ky
+				}
+				fontPx = math.Max(14, math.Min(fontPx, 36))
+				if s.Kind == "platter" {
+					txtCol := color.NRGBA{255, 255, 255, 255}
+					if fillCol.A > 180 && (int(fillCol.R)*299+int(fillCol.G)*587+int(fillCol.B)*114)/1000 > 170 {
+						txtCol = color.NRGBA{20, 22, 26, 255}
+					}
+					drawLabelText(dst, targetRect, x0+12, y0+8, fontPx, txt, true, txtCol, strokeCol)
+				} else {
+					estH := fontPx + 14
+					lx := x0 + 10
+					ly := y0 - estH - 4
+					if ly < float64(targetRect.Min.Y)+10 {
+						ly = y0 + math.Max(8, lw+6)
+					}
+					drawLabelText(dst, targetRect, lx, ly, fontPx, txt, false, color.NRGBA{255, 255, 255, 255}, strokeCol)
+				}
+			}
 
 		case "circle", "arc":
 			if len(s.Points) == 0 || s.Radius <= 0 {
@@ -255,14 +277,27 @@ func DrawCanvasShapes(dst *image.RGBA, targetRect image.Rectangle, display Rect,
 				startDeg, endDeg = s.Start, s.End
 			}
 			drawCircleOrArc(dst, targetRect, cx, cy, r, startDeg, endDeg, lw, fillCol, strokeCol)
+			if txt := strings.TrimSpace(s.Text); txt != "" {
+				fontPx := 16.0 * ky
+				if s.Size > 0 {
+					fontPx = s.Size * ky
+				}
+				fontPx = math.Max(14, math.Min(fontPx, 36))
+				lx := cx - r
+				ly := cy - r - fontPx - 16
+				if ly < float64(targetRect.Min.Y)+10 {
+					ly = cy + r + 10
+				}
+				drawLabelText(dst, targetRect, lx, ly, fontPx, txt, false, color.NRGBA{255, 255, 255, 255}, strokeCol)
+			}
 
 		case "text":
 			if len(s.Points) == 0 || s.Text == "" {
 				continue
 			}
 			tx, ty := mapPt(s.Points[0])
-			fontPx := math.Max(10, s.Size*ky)
-			drawLabelText(dst, targetRect, tx, ty, fontPx, s.Text, s.Bare, strokeCol)
+			fontPx := math.Max(13, s.Size*ky)
+			drawLabelText(dst, targetRect, tx, ty, fontPx, s.Text, s.Bare, strokeCol, strokeCol)
 		}
 	}
 }
@@ -422,7 +457,10 @@ func drawCircleOrArc(dst *image.RGBA, clip image.Rectangle, cx, cy, r, startDeg,
 	}
 }
 
-func drawLabelText(dst *image.RGBA, clip image.Rectangle, tx, ty, fontPx float64, text string, bare bool, col color.NRGBA) {
+func drawLabelText(dst *image.RGBA, clip image.Rectangle, tx, ty, fontPx float64, text string, bare bool, col, accentCol color.NRGBA) {
+	if renderPlatformLabelText(dst, clip, tx, ty, fontPx, text, bare, col, accentCol) {
+		return
+	}
 	face := basicfont.Face7x13
 	scale := max(1, int(math.Round(fontPx/13.0)))
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")

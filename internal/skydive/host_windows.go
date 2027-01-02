@@ -1430,7 +1430,18 @@ var (
 	kbdHookOnce   sync.Once
 	mouseHookCB   uintptr
 	kbdHookCB     uintptr
+
+	lastPhysMouseInit atomic.Bool
+	lastPhysMouseX    atomic.Int32
+	lastPhysMouseY    atomic.Int32
 )
+
+func absInt32(v int32) int32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
 
 func currentWinMods() Mod {
 	var m Mod
@@ -1463,12 +1474,35 @@ func getMouseHookCallback() uintptr {
 						emit := true
 						switch wParam {
 						case wmMouseMove:
-							kind = UserMoved
+							// Ignore sub-4px optical mouse sensor micro-jitter so desk vibration does not
+							// spuriously trigger HUMAN_TAKEOVER_YIELD while real human movement yields instantly.
+							if lastPhysMouseInit.Load() {
+								dx := absInt32(ms.Pt.X - lastPhysMouseX.Load())
+								dy := absInt32(ms.Pt.Y - lastPhysMouseY.Load())
+								if dx+dy < 4 {
+									emit = false
+								}
+							}
+							if emit {
+								lastPhysMouseX.Store(ms.Pt.X)
+								lastPhysMouseY.Store(ms.Pt.Y)
+								lastPhysMouseInit.Store(true)
+								kind = UserMoved
+							}
 						case wmMouseWheel, wmMouseHWhel:
+							lastPhysMouseX.Store(ms.Pt.X)
+							lastPhysMouseY.Store(ms.Pt.Y)
+							lastPhysMouseInit.Store(true)
 							kind = UserScrolled
 						case wmLButtonDn, wmRButtonDn, wmMButtonDn:
+							lastPhysMouseX.Store(ms.Pt.X)
+							lastPhysMouseY.Store(ms.Pt.Y)
+							lastPhysMouseInit.Store(true)
 							kind = UserClicked
 						case wmLButtonUp, wmRButtonUp, wmMButtonUp:
+							lastPhysMouseX.Store(ms.Pt.X)
+							lastPhysMouseY.Store(ms.Pt.Y)
+							lastPhysMouseInit.Store(true)
 							kind = UserLetGo
 						default:
 							emit = false

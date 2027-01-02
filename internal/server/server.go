@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -109,8 +110,16 @@ func New(cfg *core.RuntimeConfig) *Server {
 	})
 	s.Hub.SetHideWindowsResolver(s.Skydive.EffectiveHideWindows)
 	s.Skydive.SetScreenPerception(tools.BuildSkydiveScreenPerception(cfg, s.Skydive))
-	if cfg.State().AllowGui {
-		tools.PrewarmFastUIA()
+	if flag.Lookup("test.v") == nil {
+		if cfg.State().AllowGui {
+			tools.PrewarmFastUIA()
+		}
+		if cfg.State().AllowGui || cfg.State().AllowScreenshot {
+			tools.PrewarmScreenOCR()
+		}
+		if skydive.IsLocalNeuralASRReady() {
+			skydive.PrewarmLocalNeuralASR()
+		}
 	}
 	s.Hub.SetSkydiveRunner(func(ctx context.Context, prompt, model, folder string, newSession bool, onChunk func(string)) (string, string, error) {
 		snap, err := s.Skydive.Start(ctx, skydive.StartRequest{

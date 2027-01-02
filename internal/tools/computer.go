@@ -71,9 +71,9 @@ func computerHandsForAction(action string) skydive.Hands {
 	switch action {
 	case "move", "click", "right_click", "double_click", "middle_click", "drag", "scroll":
 		return skydive.OnMouse
-	case "type", "key":
+	case "type", "key", "fill_element", "focus_window", "close_window":
 		return skydive.OnKeys
-	case "cua_act", "exec", "click_element", "fill_element", "focus_window", "close_window":
+	case "cua_act", "exec", "click_element":
 		return skydive.OnMouse | skydive.OnKeys
 	default:
 		return 0
@@ -639,10 +639,10 @@ func buildErgonomicInkCommands(merged map[string]any) ([]json.RawMessage, error)
 		switch {
 		case hasPts:
 			shape = "polyline"
-		case txt != "":
-			shape = "platter"
 		case hasW || hasH:
 			shape = "rect"
+		case txt != "":
+			shape = "label"
 		case hasX2 && hasY2:
 			shape = "line"
 		default:
@@ -1003,9 +1003,10 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				return core.ErrorResult(err)
 			}
 			disp := uint32(max(0, intArg(merged, "display", 0)))
+			coordSpace := strings.TrimSpace(strArg(merged, "coord_space"))
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			res, err := mgr.DrawInk(ctx, rawCmds, disp)
+			res, err := mgr.DrawInkInCoordSpace(ctx, rawCmds, disp, coordSpace)
 			if err != nil {
 				return core.ErrorResult(err)
 			}

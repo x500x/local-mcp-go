@@ -5,12 +5,16 @@ package tools
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,6 +50,14 @@ func SetScreenOCRHookForTest(fn func(ctx context.Context, imgBytes []byte) []Scr
 	screenOCRHookMu.Unlock()
 }
 
+// PrewarmScreenOCR asynchronously boots the persistent Windows WinRT OCR daemon in the background
+// so the very first screenshot or voice turn with include_ocr=true completes in ~40-120ms instead of cold-starting.
+func PrewarmScreenOCR() {
+	sharedWinOCR.mu.Lock()
+	sharedWinOCR.kickStartLocked()
+	sharedWinOCR.mu.Unlock()
+}
+
 // CloseScreenOCR terminates any warm background WinRT OCR worker process.
 func CloseScreenOCR() {
 	sharedWinOCR.mu.Lock()
@@ -58,6 +70,8 @@ type winOCRDaemon struct {
 	cmd         *exec.Cmd
 	stdin       io.WriteCloser
 	stdout      *bufio.Reader
+	starting    bool
+	readyCh     chan struct{}
 	unavailable bool
 }
 
@@ -183,10 +197,121 @@ func (d *winOCRDaemon) resetLocked() {
 	}
 	if d.cmd != nil && d.cmd.Process != nil {
 		_ = d.cmd.Process.Kill()
-		_ = d.cmd.Wait()
+		_, _ = d.cmd.Process.Wait()
 	}
 	d.cmd = nil
 	d.stdout = nil
+	d.starting = false
+	d.readyCh = nil
+}
+
+func materializeWinRTOCRWorkerScript() (string, error) {
+	sum := sha256.Sum256([]byte(psWinRTOCRWorkerScript))
+	name := "localmcp-winrt-ocr-" + hex.EncodeToString(sum[:8]) + ".ps1"
+	p := filepath.Join(os.TempDir(), name)
+	if st, err := os.Stat(p); err == nil && st.Size() == int64(len(psWinRTOCRWorkerScript)) {
+		return p, nil
+	}
+	if err := os.WriteFile(p, []byte(psWinRTOCRWorkerScript), 0o600); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+// kickStartLocked starts one background boot goroutine decoupled from short per-request contexts
+// so a 2-3s caller timeout NEVER kills the PowerShell WinRT OCR worker mid-initialization.
+func (d *winOCRDaemon) kickStartLocked() chan struct{} {
+	if d.unavailable || (d.cmd != nil && d.stdin != nil && d.stdout != nil) {
+		return nil
+	}
+	if d.starting && d.readyCh != nil {
+		return d.readyCh
+	}
+	d.starting = true
+	ch := make(chan struct{})
+	d.readyCh = ch
+	go func() {
+		defer close(ch)
+		ps, err := exec.LookPath("powershell.exe")
+		if err != nil {
+			d.mu.Lock()
+			d.unavailable = true
+			d.starting = false
+			d.mu.Unlock()
+			return
+		}
+		var cmd *exec.Cmd
+		if scriptPath, serr := materializeWinRTOCRWorkerScript(); serr == nil && scriptPath != "" {
+			cmd = exec.Command(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
+		} else {
+			cmd = exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command", psWinRTOCRWorkerScript)
+		}
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: winOCRNoWindow}
+		cmd.Stderr = io.Discard
+		inPipe, err := cmd.StdinPipe()
+		if err != nil {
+			d.mu.Lock()
+			d.starting = false
+			d.mu.Unlock()
+			return
+		}
+		outPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			_ = inPipe.Close()
+			d.mu.Lock()
+			d.starting = false
+			d.mu.Unlock()
+			return
+		}
+		if err := cmd.Start(); err != nil {
+			_ = inPipe.Close()
+			d.mu.Lock()
+			d.starting = false
+			d.mu.Unlock()
+			return
+		}
+		rd := bufio.NewReaderSize(outPipe, 128*1024)
+		readyLineCh := make(chan string, 1)
+		go func() {
+			line, rerr := rd.ReadString('\n')
+			if rerr != nil {
+				readyLineCh <- "NONE"
+				return
+			}
+			readyLineCh <- strings.TrimSpace(line)
+		}()
+		select {
+		case <-time.After(15 * time.Second):
+			_ = inPipe.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+			}
+			d.mu.Lock()
+			d.starting = false
+			d.mu.Unlock()
+		case st := <-readyLineCh:
+			if st != "READY" {
+				_ = inPipe.Close()
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+					_, _ = cmd.Process.Wait()
+				}
+				d.mu.Lock()
+				d.unavailable = true
+				d.starting = false
+				d.mu.Unlock()
+				return
+			}
+			d.mu.Lock()
+			d.cmd = cmd
+			d.stdin = inPipe
+			d.stdout = rd
+			d.starting = false
+			d.mu.Unlock()
+		}
+	}()
+	return ch
 }
 
 func (d *winOCRDaemon) recognize(ctx context.Context, imgBytes []byte) ([]ScreenTextItem, error) {
@@ -194,70 +319,28 @@ func (d *winOCRDaemon) recognize(ctx context.Context, imgBytes []byte) ([]Screen
 		return nil, nil
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.unavailable {
+		d.mu.Unlock()
 		return nil, nil
 	}
 	if d.cmd == nil || d.stdin == nil || d.stdout == nil {
-		ps, err := exec.LookPath("powershell.exe")
-		if err != nil {
-			d.unavailable = true
-			return nil, err
-		}
-		cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-Command", psWinRTOCRWorkerScript)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: winOCRNoWindow}
-		cmd.Stderr = io.Discard
-		inPipe, err := cmd.StdinPipe()
-		if err != nil {
-			return nil, err
-		}
-		outPipe, err := cmd.StdoutPipe()
-		if err != nil {
-			return nil, err
-		}
-		if err := cmd.Start(); err != nil {
-			return nil, err
-		}
-		rd := bufio.NewReaderSize(outPipe, 128*1024)
-		readyCh := make(chan string, 1)
-		go func() {
-			line, rerr := rd.ReadString('\n')
-			if rerr != nil {
-				readyCh <- "NONE"
-				return
-			}
-			readyCh <- strings.TrimSpace(line)
-		}()
-		select {
-		case <-ctx.Done():
-			_ = inPipe.Close()
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			}
-			return nil, ctx.Err()
-		case <-time.After(5 * time.Second):
-			_ = inPipe.Close()
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			}
-			return nil, errors.New("WinRT screen OCR startup timed out")
-		case st := <-readyCh:
-			if st != "READY" {
-				_ = inPipe.Close()
-				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
-					_ = cmd.Wait()
-				}
-				d.unavailable = true
-				return nil, nil
+		waitCh := d.kickStartLocked()
+		d.mu.Unlock()
+		if waitCh != nil {
+			select {
+			case <-waitCh:
+			case <-ctx.Done():
+				// Do NOT kill the booting OCR daemon on a short per-request deadline!
+				return nil, ctx.Err()
 			}
 		}
-		d.cmd = cmd
-		d.stdin = inPipe
-		d.stdout = rd
+		d.mu.Lock()
 	}
+	if d.unavailable || d.cmd == nil || d.stdin == nil || d.stdout == nil {
+		d.mu.Unlock()
+		return nil, errors.New("WinRT screen OCR daemon not ready")
+	}
+	defer d.mu.Unlock()
 
 	reqLine := base64.StdEncoding.EncodeToString(imgBytes) + "\n"
 	if _, err := io.WriteString(d.stdin, reqLine); err != nil {
@@ -277,9 +360,17 @@ func (d *winOCRDaemon) recognize(ctx context.Context, imgBytes []byte) ([]Screen
 
 	select {
 	case <-ctx.Done():
-		d.resetLocked()
+		// Give the warm worker brief grace to finish writing its line cleanly so we don't kill it on tight deadlines.
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				d.resetLocked()
+			}
+		case <-time.After(350 * time.Millisecond):
+			d.resetLocked()
+		}
 		return nil, ctx.Err()
-	case <-time.After(3 * time.Second):
+	case <-time.After(3500 * time.Millisecond):
 		d.resetLocked()
 		return nil, errors.New("WinRT screen OCR recognition timed out")
 	case r := <-ch:
@@ -383,7 +474,7 @@ func extractBridgeScreenTextFromFrameBase64(imgB64 string, scaleX, scaleY, offX,
 	if err != nil || len(imgBytes) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
 	defer cancel()
 	return extractScreenTextItems(ctx, imgBytes, scaleX, scaleY, offX, offY)
 }
@@ -448,7 +539,7 @@ func enrichResultWithBridgeScreenText(res core.ToolResult, args map[string]any, 
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
 	items := extractScreenTextItems(ctx, imgBytes, scaleX, scaleY, offX, offY)
 	cancel()
 	if len(items) == 0 {

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -300,6 +301,12 @@ func NewManager(artifactDir string, settingsFn func() Settings, privacy *Privacy
 	if m.currentSettings().HUD {
 		m.InitDesktopHUD()
 	}
+	if flag.Lookup("test.v") == nil {
+		go func() {
+			cfg := m.currentSettings()
+			_ = m.cachedMagpieDetected(context.Background(), cfg.BaseURL, cfg.APIKey)
+		}()
+	}
 	return m
 }
 
@@ -487,13 +494,13 @@ func (m *Manager) cachedMicHealth(force bool) MicHardwareHealth {
 }
 
 var fastMagpieProbeClient = &http.Client{
-	Timeout: 350 * time.Millisecond,
+	Timeout: 2500 * time.Millisecond,
 	Transport: &http.Transport{
 		Proxy: nil,
 		DialContext: (&net.Dialer{
-			Timeout: 120 * time.Millisecond,
+			Timeout: 150 * time.Millisecond,
 		}).DialContext,
-		ResponseHeaderTimeout: 220 * time.Millisecond,
+		ResponseHeaderTimeout: 2000 * time.Millisecond,
 		DisableKeepAlives:     true,
 	},
 }
@@ -526,7 +533,7 @@ func (m *Manager) cachedMagpieDetected(_ context.Context, baseURL, apiKey string
 			key = "magpie"
 		}
 		go func() {
-			pctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			pctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
 			defer cancel()
 			reachable := false
 			if req, err := http.NewRequestWithContext(pctx, http.MethodGet, v1+"/models", nil); err == nil {

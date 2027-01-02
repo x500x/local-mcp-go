@@ -10,6 +10,8 @@ func sherpaRuntimeProbe(_ string) (dllPath, version string, loaded bool) {
 	return "", "", false
 }
 
+func sherpaIsLoading() bool { return false }
+
 func ensureSherpaLoaded() error {
 	return errors.New("built-in Sherpa-ONNX C-API dynamic loader is only enabled on windows/amd64")
 }

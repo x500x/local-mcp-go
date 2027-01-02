@@ -49,6 +49,7 @@ type LocalNeuralASRStatus struct {
 	SileroVADInstalled    bool   `json:"sileroVadInstalled"`
 	SpeakerModelInstalled bool   `json:"speakerModelInstalled"`
 	Loaded                bool   `json:"loaded"`
+	Loading               bool   `json:"loading,omitempty"`
 	ActiveMode          string `json:"activeMode"` // "dual_streaming_sensevoice" | "streaming_zipformer" | "sensevoice_int8" | "not_installed"
 	ActiveLabel         string `json:"activeLabel"`
 	Installing          bool   `json:"installing"`
@@ -198,6 +199,7 @@ func GetLocalNeuralASRStatus() LocalNeuralASRStatus {
 		SileroVADInstalled:    vadOK,
 		SpeakerModelInstalled: spkOK,
 		Loaded:                loaded,
+		Loading:               sherpaIsLoading(),
 		ActiveMode:            mode,
 		ActiveLabel:           label,
 		Installing:            installing,

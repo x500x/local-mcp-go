@@ -124,3 +124,47 @@ func TestCompactDesktopViewDiffAndSemanticElementActions(t *testing.T) {
 		t.Fatalf("unexpected fill_element output: %+v", fillOut)
 	}
 }
+
+func TestBuildErgonomicInkCommandsAndHandsPolicy(t *testing.T) {
+	// Text-only ink without w/h must default to computer.label (not platter which requires w/h).
+	cmds, err := buildErgonomicInkCommands(map[string]any{
+		"x":    100,
+		"y":    200,
+		"text": "点击这里",
+	})
+	if err != nil || len(cmds) != 1 {
+		t.Fatalf("expected 1 label command, got len=%d err=%v", len(cmds), err)
+	}
+	var labelObj map[string]any
+	if err := json.Unmarshal(cmds[0], &labelObj); err != nil {
+		t.Fatalf("unmarshal label cmd: %v", err)
+	}
+	if labelObj["type"] != "computer.label" || labelObj["text"] != "点击这里" {
+		t.Fatalf("unexpected label command: %+v", labelObj)
+	}
+
+	// Rect with w/h + text must default to computer.rect and preserve text + x1/y1/x2/y2.
+	rectCmds, err := buildErgonomicInkCommands(map[string]any{
+		"x": 140, "y": 110, "w": 520, "h": 220, "text": "高亮区域",
+	})
+	if err != nil || len(rectCmds) != 1 {
+		t.Fatalf("expected 1 rect command, got len=%d err=%v", len(rectCmds), err)
+	}
+	var rectObj map[string]any
+	if err := json.Unmarshal(rectCmds[0], &rectObj); err != nil {
+		t.Fatalf("unmarshal rect cmd: %v", err)
+	}
+	if rectObj["type"] != "computer.rect" || rectObj["text"] != "高亮区域" || rectObj["x2"] != float64(660) || rectObj["y2"] != float64(330) {
+		t.Fatalf("unexpected rect command: %+v", rectObj)
+	}
+
+	// Keyboard/window semantic actions must not be blocked by mouse micro-nudges (OnKeys only).
+	for _, act := range []string{"fill_element", "focus_window", "close_window"} {
+		if got := computerHandsForAction(act); got != skydive.OnKeys {
+			t.Errorf("computerHandsForAction(%q) = %v, want OnKeys", act, got)
+		}
+	}
+	if got := computerHandsForAction("click_element"); got != (skydive.OnMouse | skydive.OnKeys) {
+		t.Errorf("computerHandsForAction(click_element) = %v, want OnMouse|OnKeys", got)
+	}
+}

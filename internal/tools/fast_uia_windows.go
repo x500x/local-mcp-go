@@ -24,13 +24,7 @@ import (
 
 const winUIANoWindow = 0x08000000
 
-const psFastUIAWorkerScript = `
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-try {
-  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-  $cs = @'
-using System;
+const csFastUIAEngineSource = `using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -696,8 +690,62 @@ public class LmcpFastUIAEngine {
         return sb.ToString();
     }
 }
-'@
-  Add-Type -TypeDefinition $cs -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase
+`
+
+const csFastUIAMainEntry = `
+public static class LmcpFastUIAWorkerMain {
+    [STAThread]
+    public static void Main() {
+        Console.InputEncoding = Encoding.UTF8;
+        Console.OutputEncoding = Encoding.UTF8;
+        try {
+            var _ = AutomationElement.RootElement;
+            Console.Out.WriteLine("READY");
+            Console.Out.Flush();
+        } catch (Exception ex) {
+            Console.Out.WriteLine("NONE:" + ex.Message);
+            Console.Out.Flush();
+            return;
+        }
+        string line;
+        while ((line = Console.In.ReadLine()) != null) {
+            if (line.Length == 0) continue;
+            try {
+                string[] parts = line.Split('\t');
+                string op = parts.Length > 0 ? parts[0] : "";
+                if (op == "INSPECT" && parts.Length >= 5) {
+                    long hwnd = long.Parse(parts[1]);
+                    int maxEl = int.Parse(parts[2]);
+                    int maxDepth = int.Parse(parts[3]);
+                    int budgetMs = int.Parse(parts[4]);
+                    Console.Out.WriteLine(LmcpFastUIAEngine.Inspect(hwnd, maxEl, maxDepth, budgetMs));
+                } else if (op == "ACT" && parts.Length >= 8) {
+                    string act = parts[1];
+                    string eid = parts[2];
+                    long hwnd = long.Parse(parts[3]);
+                    string q = parts[4].Length > 0 ? Encoding.UTF8.GetString(Convert.FromBase64String(parts[4])) : "";
+                    string role = parts[5];
+                    string val = parts[6].Length > 0 ? Encoding.UTF8.GetString(Convert.FromBase64String(parts[6])) : "";
+                    bool clr = (parts[7] == "1");
+                    Console.Out.WriteLine(LmcpFastUIAEngine.Act(act, eid, hwnd, q, role, val, clr));
+                } else {
+                    Console.Out.WriteLine("{\"ok\":false,\"error\":\"unknown op\"}");
+                }
+                Console.Out.Flush();
+            } catch {
+                Console.Out.WriteLine("{\"ok\":false,\"needsFallback\":true,\"error\":\"worker exception\"}");
+                Console.Out.Flush();
+            }
+        }
+    }
+}
+`
+
+var psFastUIAWorkerScript = "\n[Console]::InputEncoding = [System.Text.Encoding]::UTF8\n" +
+	"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n" +
+	"try {\n" +
+	"  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes\n" +
+	"  $cs = @'\n" + csFastUIAEngineSource + "\n'@\n" + `  Add-Type -TypeDefinition $cs -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase
   [Console]::Out.WriteLine('READY')
   [Console]::Out.Flush()
 } catch {
@@ -802,6 +850,130 @@ func (d *winUIADaemon) resetLocked() {
 	d.readyCh = nil
 }
 
+func findNetFrameworkCscAndWPF() (cscPath, wpfDir string, ok bool) {
+	winDir := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if winDir == "" {
+		winDir = `C:\Windows`
+	}
+	for _, archDir := range []string{"Framework64", "Framework"} {
+		base := filepath.Join(winDir, "Microsoft.NET", archDir, "v4.0.30319")
+		csc := filepath.Join(base, "csc.exe")
+		wpf := filepath.Join(base, "WPF")
+		if _, err := os.Stat(csc); err != nil {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(wpf, "UIAutomationClient.dll")); err != nil {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(wpf, "UIAutomationTypes.dll")); err != nil {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(wpf, "WindowsBase.dll")); err != nil {
+			continue
+		}
+		return csc, wpf, true
+	}
+	return "", "", false
+}
+
+// ensureCompiledFastUIAHelper compiles the standalone .NET Framework UIA STA worker executable once
+// into %TEMP% (keyed by source hash) so restarts boot in ~400ms instead of ~3.5s PowerShell Add-Type JIT.
+func ensureCompiledFastUIAHelper() (string, error) {
+	fullSrc := csFastUIAEngineSource + csFastUIAMainEntry
+	sum := sha256.Sum256([]byte(fullSrc))
+	hashHex := hex.EncodeToString(sum[:8])
+	exePath := filepath.Join(os.TempDir(), "localmcp-fast-uia-"+hashHex+".exe")
+	if st, err := os.Stat(exePath); err == nil && st.Size() > 4096 {
+		return exePath, nil
+	}
+	csc, wpf, ok := findNetFrameworkCscAndWPF()
+	if !ok {
+		return "", errors.New("csc.exe or WPF UIAutomation assemblies not found")
+	}
+	csPath := filepath.Join(os.TempDir(), fmt.Sprintf("localmcp-fast-uia-%s-%d.cs", hashHex, time.Now().UnixNano()))
+	tmpExe := filepath.Join(os.TempDir(), fmt.Sprintf("localmcp-fast-uia-%s-%d.tmp.exe", hashHex, time.Now().UnixNano()))
+	if err := os.WriteFile(csPath, []byte(fullSrc), 0o600); err != nil {
+		return "", err
+	}
+	defer os.Remove(csPath)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, csc,
+		"/nologo",
+		"/optimize+",
+		"/target:exe",
+		"/out:"+tmpExe,
+		"/r:"+filepath.Join(wpf, "UIAutomationClient.dll"),
+		"/r:"+filepath.Join(wpf, "UIAutomationTypes.dll"),
+		"/r:"+filepath.Join(wpf, "WindowsBase.dll"),
+		csPath,
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: winUIANoWindow}
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		_ = os.Remove(tmpExe)
+		return "", err
+	}
+	if err := os.Rename(tmpExe, exePath); err != nil {
+		if st, serr := os.Stat(exePath); serr == nil && st.Size() > 4096 {
+			_ = os.Remove(tmpExe)
+			return exePath, nil
+		}
+		_ = os.Remove(tmpExe)
+		return "", err
+	}
+	return exePath, nil
+}
+
+func startFastUIACmd(cmd *exec.Cmd, readyTimeout time.Duration) (io.WriteCloser, *bufio.Reader, string, error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: winUIANoWindow}
+	cmd.Stderr = io.Discard
+	inPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, "", err
+	}
+	outPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = inPipe.Close()
+		return nil, nil, "", err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = inPipe.Close()
+		return nil, nil, "", err
+	}
+	rd := bufio.NewReaderSize(outPipe, 256*1024)
+	readyLineCh := make(chan string, 1)
+	go func() {
+		line, rerr := rd.ReadString('\n')
+		if rerr != nil {
+			readyLineCh <- "NONE:eof"
+			return
+		}
+		readyLineCh <- strings.TrimSpace(line)
+	}()
+	select {
+	case <-time.After(readyTimeout):
+		_ = inPipe.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+		return nil, nil, "", errors.New("fast UIA worker startup timed out")
+	case st := <-readyLineCh:
+		if st != "READY" {
+			_ = inPipe.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+			}
+			return nil, nil, st, fmt.Errorf("fast UIA worker init failed: %s", st)
+		}
+		return inPipe, rd, st, nil
+	}
+}
+
 func materializeFastUIAWorkerScript() (string, error) {
 	sum := sha256.Sum256([]byte(psFastUIAWorkerScript))
 	name := "localmcp-fast-uia-" + hex.EncodeToString(sum[:8]) + ".ps1"
@@ -816,7 +988,8 @@ func materializeFastUIAWorkerScript() (string, error) {
 }
 
 // kickStartLocked starts one background boot goroutine (decoupled from short per-request contexts
-// so a 450ms caller timeout NEVER kills a daemon mid-JIT compilation!).
+// so a tight caller timeout NEVER kills a daemon mid-startup!).
+// Prefers a cached standalone .NET Framework helper (~400ms cold boot) and falls back to PowerShell -STA.
 func (d *winUIADaemon) kickStartLocked() chan struct{} {
 	if d.unavailable || (d.cmd != nil && d.stdin != nil && d.stdout != nil) {
 		return nil
@@ -829,6 +1002,22 @@ func (d *winUIADaemon) kickStartLocked() chan struct{} {
 	d.readyCh = ch
 	go func() {
 		defer close(ch)
+
+		// 1. Fast path: cached standalone .NET Framework STA executable (~400ms startup vs ~3.5s PowerShell Add-Type).
+		if helperExe, err := ensureCompiledFastUIAHelper(); err == nil && helperExe != "" {
+			cmd := exec.Command(helperExe)
+			if inPipe, rd, _, serr := startFastUIACmd(cmd, 8*time.Second); serr == nil {
+				d.mu.Lock()
+				d.cmd = cmd
+				d.stdin = inPipe
+				d.stdout = rd
+				d.starting = false
+				d.mu.Unlock()
+				return
+			}
+		}
+
+		// 2. Fallback: PowerShell -STA worker script (works even when csc.exe or %TEMP% exe execution is blocked).
 		ps, err := exec.LookPath("powershell.exe")
 		if err != nil {
 			d.mu.Lock()
@@ -845,70 +1034,22 @@ func (d *winUIADaemon) kickStartLocked() chan struct{} {
 			return
 		}
 		cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-STA", "-File", scriptPath)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: winUIANoWindow}
-		cmd.Stderr = io.Discard
-		inPipe, err := cmd.StdinPipe()
-		if err != nil {
+		inPipe, rd, st, serr := startFastUIACmd(cmd, 15*time.Second)
+		if serr != nil {
 			d.mu.Lock()
-			d.starting = false
-			d.mu.Unlock()
-			return
-		}
-		outPipe, err := cmd.StdoutPipe()
-		if err != nil {
-			_ = inPipe.Close()
-			d.mu.Lock()
-			d.starting = false
-			d.mu.Unlock()
-			return
-		}
-		if err := cmd.Start(); err != nil {
-			_ = inPipe.Close()
-			d.mu.Lock()
-			d.starting = false
-			d.mu.Unlock()
-			return
-		}
-		rd := bufio.NewReaderSize(outPipe, 256*1024)
-		readyLineCh := make(chan string, 1)
-		go func() {
-			line, rerr := rd.ReadString('\n')
-			if rerr != nil {
-				readyLineCh <- "NONE:eof"
-				return
-			}
-			readyLineCh <- strings.TrimSpace(line)
-		}()
-		select {
-		case <-time.After(15 * time.Second):
-			_ = inPipe.Close()
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-				_, _ = cmd.Process.Wait()
-			}
-			d.mu.Lock()
-			d.starting = false
-			d.mu.Unlock()
-		case st := <-readyLineCh:
-			if st != "READY" {
-				_ = inPipe.Close()
-				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
-					_, _ = cmd.Process.Wait()
-				}
-				d.mu.Lock()
+			if strings.HasPrefix(st, "NONE:") && st != "NONE:eof" {
 				d.unavailable = true
-				d.starting = false
-				d.mu.Unlock()
-				return
 			}
-			d.mu.Lock()
-			d.cmd = cmd
-			d.stdin = inPipe
-			d.stdout = rd
 			d.starting = false
 			d.mu.Unlock()
+			return
 		}
+		d.mu.Lock()
+		d.cmd = cmd
+		d.stdin = inPipe
+		d.stdout = rd
+		d.starting = false
+		d.mu.Unlock()
 	}()
 	return ch
 }

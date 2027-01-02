@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -238,6 +239,7 @@ type sherpaCAPITable struct {
 type sherpaNativeEngine struct {
 	loadMu     sync.Mutex   // serializes cold DLL/ONNX model initialization without blocking Status() probes
 	mu         sync.RWMutex // held only for <1us pointer reads/writes
+	loading    atomic.Bool  // true while models are actively initializing into memory
 	api        *sherpaCAPITable
 	onlineRec  uintptr
 	offlineRec uintptr
@@ -245,6 +247,10 @@ type sherpaNativeEngine struct {
 	speakerDim int
 	decodeMu   sync.Mutex // serializes offline SenseVoice decode across concurrent callers
 	speakerMu  sync.Mutex // serializes 3D-Speaker CAM++ embedding extraction across concurrent callers
+}
+
+func sherpaIsLoading() bool {
+	return globalSherpa.loading.Load()
 }
 
 var globalSherpa sherpaNativeEngine
@@ -494,6 +500,13 @@ func ensureSherpaLoaded() error {
 	curOff := globalSherpa.offlineRec
 	globalSherpa.mu.RUnlock()
 
+	if api != nil && (!stOK || curOn != 0) && (!svOK || curOff != 0) {
+		return nil
+	}
+
+	globalSherpa.loading.Store(true)
+	defer globalSherpa.loading.Store(false)
+
 	if api == nil {
 		dllPath := discoverSherpaCAPIDLL(root)
 		if dllPath == "" {
@@ -510,8 +523,10 @@ func ensureSherpaLoaded() error {
 	}
 
 	threads := optimalSherpaThreads()
+	needOn := stOK && curOn == 0
+	needOff := svOK && curOff == 0
 
-	if stOK && curOn == 0 {
+	loadOnline := func() (uintptr, error) {
 		var arena cStringArena
 		var cfg cSherpaOnlineRecognizerConfig
 		cfg.FeatConfig.SampleRate = 16000
@@ -536,16 +551,16 @@ func ensureSherpaLoaded() error {
 		runtime.KeepAlive(arena)
 		runtime.KeepAlive(&cfg)
 		if rec == 0 {
-			return errors.New("SherpaOnnxCreateOnlineRecognizer returned NULL")
+			return 0, errors.New("SherpaOnnxCreateOnlineRecognizer returned NULL")
 		}
-		curOn = rec
 		_, _ = decodeOnlineWholeBuffer(api, rec, make([]float32, 3200), 16000)
 		globalSherpa.mu.Lock()
 		globalSherpa.onlineRec = rec
 		globalSherpa.mu.Unlock()
+		return rec, nil
 	}
 
-	if svOK && curOff == 0 {
+	loadOffline := func() (uintptr, error) {
 		var arena cStringArena
 		var cfg cSherpaOfflineRecognizerConfig
 		cfg.FeatConfig.SampleRate = 16000
@@ -562,15 +577,49 @@ func ensureSherpaLoaded() error {
 		runtime.KeepAlive(arena)
 		runtime.KeepAlive(&cfg)
 		if rec == 0 {
-			return errors.New("SherpaOnnxCreateOfflineRecognizer(SenseVoiceSmall) returned NULL")
+			return 0, errors.New("SherpaOnnxCreateOfflineRecognizer(SenseVoiceSmall) returned NULL")
 		}
-		curOff = rec
 		_ = decodeSenseVoiceOfflineLocked(api, rec, make([]float32, 3200), 16000)
 		globalSherpa.mu.Lock()
 		globalSherpa.offlineRec = rec
 		globalSherpa.mu.Unlock()
+		return rec, nil
 	}
 
+	var errOn, errOff error
+	if needOn && needOff {
+		// Load Streaming Zipformer + SenseVoiceSmall INT8 concurrently to cut cold ONNX session build time.
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			var r uintptr
+			r, errOn = loadOnline()
+			if r != 0 {
+				curOn = r
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			var r uintptr
+			r, errOff = loadOffline()
+			if r != 0 {
+				curOff = r
+			}
+		}()
+		wg.Wait()
+	} else if needOn {
+		curOn, errOn = loadOnline()
+	} else if needOff {
+		curOff, errOff = loadOffline()
+	}
+
+	if errOn != nil && curOff == 0 {
+		return errOn
+	}
+	if errOff != nil && curOn == 0 {
+		return errOff
+	}
 	if curOn == 0 && curOff == 0 {
 		return errors.New("no Sherpa-ONNX recognizer initialized")
 	}

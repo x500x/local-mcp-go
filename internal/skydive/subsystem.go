@@ -583,8 +583,15 @@ func (m *Manager) PrewarmScreen(displayID uint32, includeStrip *bool, nativeDesk
 	_ = m.ensureWarmScreenDirectLocked(host, sh, sh.thumbs(sh.frame))
 }
 
-// DrawInk renders 1..32 transparent click-through screen annotation commands onto the target display.
+// DrawInk renders 1..32 transparent click-through screen annotation commands onto the target display
+// using 1:1 native desktop coordinates (matching screenshot & uiContext).
 func (m *Manager) DrawInk(ctx context.Context, rawCommands []json.RawMessage, displayID uint32) (InkResult, error) {
+	return m.DrawInkInCoordSpace(ctx, rawCommands, displayID, "desktop")
+}
+
+// DrawInkInCoordSpace renders 1..32 transparent click-through screen annotation commands onto the target display
+// in the requested coordinate space ("desktop" 1:1 pixels, "frame" scaled Skydive frame, or "normalized_1000").
+func (m *Manager) DrawInkInCoordSpace(ctx context.Context, rawCommands []json.RawMessage, displayID uint32, coordSpace string) (InkResult, error) {
 	if m == nil {
 		return InkResult{}, errors.New("skydive subsystem not initialized")
 	}
@@ -609,6 +616,21 @@ func (m *Manager) DrawInk(ctx context.Context, rawCommands []json.RawMessage, di
 	if !ok {
 		return InkResult{}, errors.New("no display detected")
 	}
+	cs := strings.ToLower(strings.TrimSpace(coordSpace))
+	drawFrame := sh.frame
+	switch cs {
+	case "frame", "image":
+		// Keep scaled Skydive frame coordinates (e.g. 1280x720)
+	case "normalized_1000", "norm1000", "normalized":
+		drawFrame = Frame{W: 1000, H: 1000, Display: sh.Rect}
+	default:
+		// Default "desktop": 1:1 display pixel coordinates matching native screenshot & uiContext
+		drawFrame = Frame{
+			W:       max(1, int(sh.Rect.W+0.5)),
+			H:       max(1, int(sh.Rect.H+0.5)),
+			Display: sh.Rect,
+		}
+	}
 
 	drawnCount := 0
 	cleared := false
@@ -627,7 +649,7 @@ func (m *Manager) DrawInk(ctx context.Context, rawCommands []json.RawMessage, di
 		if !IsDrawing(cmd) {
 			return InkResult{}, fmt.Errorf("ink command[%d]: %q is not a drawing command", i, cmd.Type)
 		}
-		if err := host.Draw(cmd, sh.frame); err != nil {
+		if err := host.Draw(cmd, drawFrame); err != nil {
 			return InkResult{}, fmt.Errorf("ink command[%d]: %w", i, err)
 		}
 		drawnCount++
@@ -646,8 +668,8 @@ func (m *Manager) DrawInk(ctx context.Context, rawCommands []json.RawMessage, di
 	return InkResult{
 		OK:            true,
 		Display:       sh.ID,
-		FrameWidth:    sh.frame.W,
-		FrameHeight:   sh.frame.H,
+		FrameWidth:    drawFrame.W,
+		FrameHeight:   drawFrame.H,
 		DrawnCount:    drawnCount,
 		ShowsDrawings: shows,
 	}, nil

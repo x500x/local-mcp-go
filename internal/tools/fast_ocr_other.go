@@ -22,6 +22,9 @@ type ScreenTextItem struct {
 // SetScreenOCRHookForTest is a cross-platform stub for deterministic OCR tests.
 func SetScreenOCRHookForTest(_ func(ctx context.Context, imgBytes []byte) []ScreenTextItem) {}
 
+// PrewarmScreenOCR is a cross-platform stub.
+func PrewarmScreenOCR() {}
+
 // CloseScreenOCR is a cross-platform stub.
 func CloseScreenOCR() {}
 
