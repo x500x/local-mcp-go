@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -503,6 +504,91 @@ func TestASRPreprocessLanguageHomophonesAndNotepadMatch(t *testing.T) {
 	}
 	if !isIncompletePartialPhrase("关闭这个") {
 		t.Fatalf("expected '关闭这个' to be treated as incomplete partial phrase")
+	}
+	if !isIncompletePartialPhrase("这样子来，我们试一下，你打开一下") {
+		t.Fatalf("expected trailing '打开一下' to be treated as incomplete partial phrase")
+	}
+	if got := normalizeDesktopASRTranscript("所以你的私信在哪里？"); got != "所以你的实时性在哪里？" {
+		t.Fatalf("normalizeDesktopASRTranscript homophone fix = %q", got)
+	}
+}
+
+func TestSherpaSileroVADExactABIAndLiveDetection(t *testing.T) {
+	if got := unsafe.Sizeof(cSherpaSileroVadModelConfig{}); got != 32 {
+		t.Fatalf("sizeof(cSherpaSileroVadModelConfig) = %d, want 32", got)
+	}
+	var vcfg cSherpaVadModelConfig
+	if got := unsafe.Offsetof(vcfg.SampleRate); got != 32 {
+		t.Fatalf("cSherpaVadModelConfig.SampleRate offset = %d, want 32", got)
+	}
+	if got := unsafe.Offsetof(vcfg.NumThreads); got != 36 {
+		t.Fatalf("cSherpaVadModelConfig.NumThreads offset = %d, want 36", got)
+	}
+	if got := unsafe.Offsetof(vcfg.Provider); got != 40 {
+		t.Fatalf("cSherpaVadModelConfig.Provider offset = %d, want 40", got)
+	}
+	if got := unsafe.Offsetof(vcfg.Debug); got != 48 {
+		t.Fatalf("cSherpaVadModelConfig.Debug offset = %d, want 48", got)
+	}
+
+	st := GetLocalNeuralASRStatus()
+	if !st.RuntimeReady || !st.SileroVADInstalled {
+		t.Skipf("Silero VAD model or Sherpa runtime not installed (%+v)", st)
+	}
+	if err := ensureSherpaLoaded(); err != nil {
+		t.Fatalf("ensureSherpaLoaded: %v", err)
+	}
+	globalSherpa.mu.RLock()
+	api := globalSherpa.api
+	globalSherpa.mu.RUnlock()
+
+	h := createSileroVADHandle(api)
+	if h == 0 {
+		t.Fatal("createSileroVADHandle returned NULL (check Win64 ABI float32 trampoline & Silero config)")
+	}
+	defer func() {
+		_, _, _ = syscall.SyscallN(api.pDestroyVAD, h)
+	}()
+
+	// Pure 60Hz hum / high-freq click noise MUST NOT trigger Silero VAD speech detection
+	noise := make([]float32, 512*12)
+	for i := range noise {
+		noise[i] = float32(0.12*math.Sin(2*math.Pi*60*float64(i)/16000.0) + 0.08*math.Sin(2*math.Pi*3100*float64(i)/16000.0))
+	}
+	noiseDetected := 0
+	for off := 0; off+512 <= len(noise); off += 512 {
+		_, _, _ = syscall.SyscallN(api.pVADAcceptWaveform, h, uintptr(unsafe.Pointer(&noise[off])), 512)
+		det, _, _ := syscall.SyscallN(api.pVADDetected, h)
+		if int32(det) != 0 {
+			noiseDetected++
+		}
+	}
+	if noiseDetected > 0 {
+		t.Fatalf("expected 0 Silero speech detections on steady hum/tone noise, got %d", noiseDetected)
+	}
+
+	// Real speech WAV (bench_sample.wav if present) MUST trigger Silero VAD speech detection
+	samplePath := filepath.Join(ResolveLocalASRRoot(), "bench_sample.wav")
+	rawWav, err := os.ReadFile(samplePath)
+	if err != nil {
+		t.Skipf("bench_sample.wav not present (%v)", err)
+	}
+	pcm, sr, _, _, err := parseWAVPCM16(rawWav)
+	if err != nil || sr != 16000 || len(pcm) < 6400 {
+		t.Skipf("invalid bench_sample.wav")
+	}
+	samples := pcm16LEToFloat32(pcm, nil)
+	speechDetected := 0
+	for off := 0; off+512 <= len(samples); off += 512 {
+		_, _, _ = syscall.SyscallN(api.pVADAcceptWaveform, h, uintptr(unsafe.Pointer(&samples[off])), 512)
+		det, _, _ := syscall.SyscallN(api.pVADDetected, h)
+		if int32(det) != 0 {
+			speechDetected++
+		}
+	}
+	t.Logf("Silero VAD live verification: noiseWindows=%d speechWindows=%d/%d", noiseDetected, speechDetected, len(samples)/512)
+	if speechDetected < 5 {
+		t.Fatalf("expected Silero VAD to detect real speech windows (>=5), got %d", speechDetected)
 	}
 }
 

@@ -33,6 +33,7 @@ var readonlyComputerActions = map[string]struct{}{
 	"screenshot":   {},
 	"displays":     {},
 	"wait_still":   {},
+	"wait_until":   {},
 	"listen":       {},
 	"cursor":       {},
 	"wait":         {},
@@ -47,12 +48,13 @@ var computerInspectActionMap = map[string]string{
 }
 
 var computerCoreFields = []string{
-	"pid", "window_id", "app", "target", "background",
+	"pid", "window_id", "app", "target", "title", "background",
+	"element_id", "query", "role", "press_enter", "timeout_ms", "launch", "clicks", "local_reflex",
 	"x", "y", "x2", "y2", "dx", "dy", "w", "h", "radius", "button", "coord_space",
 	"text", "clear", "keys", "key", "holdMs",
 	"restoreClipboard", "tool", "wait_ms",
-	"includeImage", "includeAudio", "includeBase64", "includeUiTree", "include_ui_context", "maxWidth", "savePath",
-	"voice", "muted", "after_seq", "keep_listening", "transcribe", "silence_ms", "listen_next_ms", "speak_text",
+	"includeImage", "includeAudio", "includeBase64", "includeUiTree", "include_ui_context", "include_ocr", "maxWidth", "savePath",
+	"voice", "muted", "after_seq", "keep_listening", "transcribe", "silence_ms", "listen_next_ms", "speak_text", "tts",
 	"hud_text", "hud_visible", "hud_status",
 	"display", "include_strip", "wait_still", "still_quiet_ms", "still_timeout_ms", "capture", "capture_still", "capture_after",
 	"shape", "points", "color", "stroke", "fill", "line_width", "commands",
@@ -71,7 +73,7 @@ func computerHandsForAction(action string) skydive.Hands {
 		return skydive.OnMouse
 	case "type", "key":
 		return skydive.OnKeys
-	case "cua_act", "exec":
+	case "cua_act", "exec", "click_element", "fill_element", "focus_window", "close_window":
 		return skydive.OnMouse | skydive.OnKeys
 	default:
 		return 0
@@ -380,6 +382,17 @@ func runDirectVoiceListenToolCall(
 		transcribePtr = &v
 		autoBridgeTranscribe = true
 	}
+	var localReflexPtr *bool
+	if _, hasLR := args["local_reflex"]; hasLR {
+		v := boolArg(args, "local_reflex", true)
+		localReflexPtr = &v
+	} else if authCtx.IsCloudTextBridge {
+		// On Web MCP connectors (e.g. Gemini Web), enable Hybrid <300ms Local Reflex by default so deterministic
+		// commands execute instantaneously on the host while complex/creative/Q&A utterances wake Gemini Web.
+		v := true
+		localReflexPtr = &v
+	}
+	_, explicitIncludeAudio := args["includeAudio"]
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+8*time.Second)
 	defer cancel()
@@ -389,18 +402,20 @@ func runDirectVoiceListenToolCall(
 		KeepListening: keepListening,
 		Transcribe:    transcribePtr,
 		SilenceMs:     silenceMs,
+		LocalReflex:   localReflexPtr,
 	})
 	if err != nil {
 		return core.ErrorResult(err)
 	}
 	if !res.Heard || res.Utterance == nil {
 		if spoken != "" {
-			return core.JSONResult(map[string]any{
+			out := map[string]any{
 				"ok":                   res.OK,
 				"heard":                false,
 				"timedOut":             res.TimedOut,
 				"listening":            res.Listening,
 				"localEventLoopActive": res.LocalEventLoopActive,
+				"hybridLocalReflex":    res.HybridLocalReflex,
 				"muted":                res.Muted,
 				"spoken":               spoken,
 				"audioPrimary":         res.AudioPrimary,
@@ -411,7 +426,11 @@ func runDirectVoiceListenToolCall(
 				"recentMicPeak":        res.RecentMicPeak,
 				"micStreamHealthy":     res.MicStreamHealthy,
 				"note":                 res.Note,
-			})
+			}
+			if len(res.RecentLocalActions) > 0 {
+				out["recentLocalActions"] = res.RecentLocalActions
+			}
+			return core.JSONResult(out)
 		}
 		return core.JSONResult(res)
 	}
@@ -434,6 +453,7 @@ func runDirectVoiceListenToolCall(
 		"action":               "listen",
 		"heard":                true,
 		"listening":            res.Listening,
+		"hybridLocalReflex":    res.HybridLocalReflex,
 		"latestUtteranceSeq":   res.LatestSeq,
 		"queuedUtterances":     res.QueuedUtterances,
 		"utteranceSeq":         utt.Seq,
@@ -448,6 +468,9 @@ func runDirectVoiceListenToolCall(
 		"voiceLockActive":      utt.VoiceLockActive,
 		"voiceprintVerified":   utt.VoiceprintVerified,
 		"voiceprintSimilarity": utt.VoiceprintSimilarity,
+	}
+	if len(res.RecentLocalActions) > 0 {
+		meta["recentLocalActions"] = res.RecentLocalActions
 	}
 	if autoBridgeTranscribe {
 		meta["transcribeAutoBridge"] = true
@@ -475,7 +498,26 @@ func runDirectVoiceListenToolCall(
 		meta["dataBase64"] = wavB64
 	}
 
+	// Capture warm UIA element tree concurrently with screenshot so total perception stays ~45ms!
+	var uiCtx *FastUIContext
+	var uiaCh chan *FastUIASnapshot
+	if includeUI {
+		uiCtx = captureFastDesktopUIContext()
+		uiaCh = make(chan *FastUIASnapshot, 1)
+		var fgHWND int64
+		_, _, _, _, aw, _, _ := extractWindowBoundsFromUI(uiCtx)
+		if aw != nil {
+			fgHWND = aw.HWND
+		}
+		go func(h int64) {
+			uCtx, uCancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+			uiaCh <- CaptureFastUIAWindow(uCtx, h, 68)
+			uCancel()
+		}(fgHWND)
+	}
+
 	var extraMedia []core.ContentItem
+	var rawOCR []ScreenTextItem
 	if captureStill {
 		// Use instant warm-tap frame by default (WaitStill=false, ~15ms) so listen returns with 0 stillness stall
 		// unless caller explicitly asked for wait_still=true.
@@ -500,18 +542,35 @@ func runDirectVoiceListenToolCall(
 					Data:     rawFrameB64,
 				})
 			} else if ocrItems := extractBridgeScreenTextFromFrameBase64(rawFrameB64, frame.ScaleToDesktopX, frame.ScaleToDesktopY, frame.DesktopRect.X, frame.DesktopRect.Y, args, authCtx); len(ocrItems) > 0 {
+				rawOCR = ocrItems
 				meta["screenText"] = ocrItems
 			}
 		}
 	}
+
+	var uiaSnap *FastUIASnapshot
+	if uiaCh != nil {
+		uiaSnap = <-uiaCh
+	}
 	if includeUI {
-		if uiCtx := captureFastDesktopUIContext(); uiCtx != nil {
-			meta["uiContext"] = uiCtx
+		hasUIA := uiaSnap != nil && uiaSnap.OK && len(uiaSnap.Elements) > 0
+		if dView := buildCompactDesktopView(uiCtx, uiaSnap, rawOCR, res.RecentLocalActions); dView != nil {
+			meta["desktopView"] = dView
+		}
+		if uiCtx != nil {
+			if authCtx.IsCloudTextBridge {
+				meta["uiContext"] = compactUIContextForCloudBridge(uiCtx, hasUIA)
+			} else {
+				meta["uiContext"] = uiCtx
+			}
 		}
 	}
 
 	metaBytes, _ := json.Marshal(meta)
-	hasWAV := includeAudio && len(utt.WAVBytes) > 44
+	// On text-only cloud MCP bridges (e.g. Gemini Web), skip dead-weight base64 audio/wav when transcript is already
+	// present (unless caller explicitly requested includeAudio=true), cutting 150-300KB of wasted FRP payload per turn.
+	dropBridgeWAV := authCtx.IsCloudTextBridge && !explicitIncludeAudio && utt.Transcript != ""
+	hasWAV := includeAudio && !dropBridgeWAV && len(utt.WAVBytes) > 44
 	if !hasWAV && len(extraMedia) == 0 {
 		return core.TextResult(string(metaBytes))
 	}
@@ -745,11 +804,68 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 		switch action {
 		case "fast_ui":
 			uiCtx := captureFastDesktopUIContext()
-			return core.JSONResult(map[string]any{
+			var fgHWND int64
+			_, _, _, _, aw, _, _ := extractWindowBoundsFromUI(uiCtx)
+			if aw != nil {
+				fgHWND = aw.HWND
+			}
+			uCtx, uCancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+			uiaSnap := CaptureFastUIAWindow(uCtx, fgHWND, 72)
+			uCancel()
+			var recent []skydive.LocalReflexRecord
+			if getSkydive != nil {
+				if mgr := getSkydive(); mgr != nil {
+					recent = mgr.DrainRecentLocalActions()
+				}
+			}
+			out := map[string]any{
 				"ok":        true,
 				"action":    "fast_ui",
 				"uiContext": uiCtx,
-			})
+			}
+			if dView := buildCompactDesktopView(uiCtx, uiaSnap, nil, recent); dView != nil {
+				out["desktopView"] = dView
+			}
+			return core.JSONResult(out)
+
+		case "click_element":
+			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+				return core.ErrorResult(err)
+			}
+			var mgr *skydive.Manager
+			if getSkydive != nil {
+				mgr = getSkydive()
+			}
+			return executeSemanticClickElement(cfg, mgr, callLegacy, withPin, merged)
+
+		case "fill_element":
+			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+				return core.ErrorResult(err)
+			}
+			return executeSemanticFillElement(cfg, callLegacy, withPin, merged)
+
+		case "focus_window":
+			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+				return core.ErrorResult(err)
+			}
+			var mgr *skydive.Manager
+			if getSkydive != nil {
+				mgr = getSkydive()
+			}
+			return executeSemanticFocusWindow(cfg, mgr, merged)
+
+		case "close_window":
+			if err := auth.VerifyControlPin(authCtx, controlPin); err != nil {
+				return core.ErrorResult(err)
+			}
+			var mgr *skydive.Manager
+			if getSkydive != nil {
+				mgr = getSkydive()
+			}
+			return executeSemanticCloseWindow(cfg, mgr, merged)
+
+		case "wait_until":
+			return executeSemanticWaitUntil(merged)
 
 		case "displays":
 			mgr, err := requireDesktopSubsystem()
@@ -1339,7 +1455,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 
 	return ToolDef{
 		Name:        "computer",
-		Description: "Unified desktop/mobile computer-use tool powered by the Skydive subsystem (authentic OpenAI Skydive silent action-first mode — NO voice TTS readout by default): top-center Liquid-Glass floating bar ('Talk or type', Ctrl+Shift+Space), zero-config live voice & typed input listening with enrolled voiceprint speaker lock & anti-echo guard (listen / voice / mute / hud), 1:1 multi-display vision with stillness waiting & automatic Win32 UI + WinRT OCR coordinates (displays / screenshot / wait_still), transparent on-screen ink callouts (ink / clear_ink), human-takeover yield & Esc-Esc circuit-breaker safety (yield_on_human), keyboard/mouse/drag/scroll/exec/CUA/batch actions, and optional local VLM sub-loop delegation (delegate).",
+		Description: "Unified desktop/mobile computer-use tool powered by the Skydive subsystem (hybrid <300ms local reflex + high-accuracy semantic UIA execution): provides live <45ms Windows UIA element trees (desktopView with IDs e1..eN covering Chrome/Edge/Electron/WinUI3/WeChat/Win32), semantic self-verifying actions (click_element, fill_element, focus_window, close_window, wait_until), atomic batch steps[], active-window-prioritized OCR + 1:1 screenshots, transparent screen ink callouts (ink / clear_ink), and hybrid live voice listening (listen / voice / mute / hud).",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -1348,7 +1464,8 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					"type": "string",
 					"enum": []string{
 						"windows", "list_apps", "window_state", "ui_tree", "fast_ui", "cua_tools", "cua_act",
-						"displays", "screenshot", "wait_still", "cursor", "open",
+						"displays", "screenshot", "wait_still", "wait_until", "cursor", "open",
+						"click_element", "fill_element", "focus_window", "close_window",
 						"listen", "speak", "hush", "voice", "mute", "hud",
 						"click", "right_click", "double_click", "middle_click",
 						"move", "drag", "scroll", "type", "key",
@@ -1359,6 +1476,15 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				"window_id":          map[string]any{"type": "integer", "minimum": 1},
 				"app":                map[string]any{"type": "string", "minLength": 1},
 				"target":             map[string]any{"type": "string", "minLength": 1},
+				"title":              map[string]any{"type": "string", "minLength": 1},
+				"element_id":         map[string]any{"type": "string", "description": "Short UIA element ID from desktopView.elements (e.g. 'e4') for zero-guess click_element or fill_element."},
+				"query":              map[string]any{"type": "string", "description": "Semantic label/name query for click_element, fill_element, or wait_until."},
+				"role":               map[string]any{"type": "string", "description": "Optional UIA role filter (button, edit, link, tab, menuitem, checkbox, combobox, listitem) for click_element, fill_element, or wait_until."},
+				"press_enter":        map[string]any{"type": "boolean", "description": "Press Enter immediately after writing text in action=fill_element."},
+				"timeout_ms":         map[string]any{"type": "integer", "minimum": 100, "maximum": maxComputerWaitMs, "description": "Wait timeout in ms for action=wait_until (default 4000)."},
+				"launch":             map[string]any{"type": "boolean", "description": "Launch app if no matching window is open in action=focus_window (default true)."},
+				"clicks":             map[string]any{"type": "integer", "minimum": 1, "maximum": 3, "description": "Click count (1 or 2) for action=click_element."},
+				"local_reflex":       map[string]any{"type": "boolean", "description": "Enable hybrid <300ms local execution of deterministic single-step voice commands while waiting in listen/listen_next_ms (auto-enabled on Web MCP clients)."},
 				"background":         map[string]any{"type": "boolean"},
 				"x":                  map[string]any{"type": "integer"},
 				"y":                  map[string]any{"type": "integer"},
@@ -1632,7 +1758,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 			wantUI := false
 			if _, explicitUI := topMerged["include_ui_context"]; explicitUI {
 				wantUI = boolArg(topMerged, "include_ui_context", false)
-			} else if wantCaptureAfter && cfg.State().AllowGui && androidBridgeURL() == "" {
+			} else if (wantCaptureAfter || (action == "screenshot" && authCtx.IsCloudTextBridge)) && cfg.State().AllowGui && androidBridgeURL() == "" {
 				wantUI = true
 			}
 			listenNextMs := intArg(topMerged, "listen_next_ms", 0)
@@ -1702,13 +1828,38 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				}
 			}
 
+			captureUIAndDesktopView := func(recentLocal []skydive.LocalReflexRecord) {
+				uiCtx := captureFastDesktopUIContext()
+				var fgHWND int64
+				_, _, _, _, aw, _, _ := extractWindowBoundsFromUI(uiCtx)
+				if aw != nil {
+					fgHWND = aw.HWND
+				}
+				uCtx, uCancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+				uiaSnap := CaptureFastUIAWindow(uCtx, fgHWND, 68)
+				uCancel()
+				hasUIA := uiaSnap != nil && uiaSnap.OK && len(uiaSnap.Elements) > 0
+				if dView := buildCompactDesktopView(uiCtx, uiaSnap, nil, recentLocal); dView != nil {
+					metaMap["desktopView"] = dView
+				}
+				if uiCtx != nil {
+					if authCtx.IsCloudTextBridge {
+						metaMap["uiContext"] = compactUIContextForCloudBridge(uiCtx, hasUIA)
+					} else {
+						metaMap["uiContext"] = uiCtx
+					}
+				}
+			}
+
 			if wantCaptureAfter {
 				capturePostFrame(boolArg(topMerged, "wait_still", true))
 			}
 			if wantUI {
-				if uiCtx := captureFastDesktopUIContext(); uiCtx != nil {
-					metaMap["uiContext"] = uiCtx
+				var drained []skydive.LocalReflexRecord
+				if mgr != nil && listenNextMs <= 0 {
+					drained = mgr.DrainRecentLocalActions()
 				}
+				captureUIAndDesktopView(drained)
 			}
 
 			if listenNextMs > 0 && mgr != nil {
@@ -1720,6 +1871,15 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					v := true
 					trPtr = &v
 				}
+				var lrPtr *bool
+				if _, hasLR := topMerged["local_reflex"]; hasLR {
+					v := boolArg(topMerged, "local_reflex", true)
+					lrPtr = &v
+				} else if authCtx.IsCloudTextBridge {
+					v := true
+					lrPtr = &v
+				}
+				_, explicitIncAudio := topMerged["includeAudio"]
 				dur := time.Duration(listenNextMs) * time.Millisecond
 				lctx, lcancel := context.WithTimeout(context.Background(), dur+3*time.Second)
 				lres, lerr := mgr.ListenDirectVoice(lctx, skydive.DirectListenOptions{
@@ -1728,12 +1888,14 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					KeepListening: boolArg(topMerged, "keep_listening", true),
 					Transcribe:    trPtr,
 					SilenceMs:     max(0, intArg(topMerged, "silence_ms", 0)),
+					LocalReflex:   lrPtr,
 				})
 				lcancel()
 				if lerr == nil {
 					metaMap["listenNext"] = lres
 					if lres.Heard && lres.Utterance != nil {
-						if boolArg(topMerged, "includeAudio", true) && len(lres.Utterance.WAVBytes) > 44 {
+						dropWAV := authCtx.IsCloudTextBridge && !explicitIncAudio && lres.Utterance.Transcript != ""
+						if boolArg(topMerged, "includeAudio", true) && !dropWAV && len(lres.Utterance.WAVBytes) > 44 {
 							wavB64 := base64.StdEncoding.EncodeToString(lres.Utterance.WAVBytes)
 							mediaBlocks = append([]core.ContentItem{{
 								Type:     "audio",
@@ -1741,15 +1903,13 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 								Data:     wavB64,
 							}}, mediaBlocks...)
 						}
-						// Refresh instant warm frame & UI context right at utterance end so model sees current screen
+						// Refresh instant warm frame & UIA desktopView right at utterance end so model sees current screen
 						autoSnap := wantCaptureAfter || (cfg.State().AllowGui && cfg.State().AllowScreenshot && androidBridgeURL() == "" && boolArg(topMerged, "capture_after", true))
 						if autoSnap {
 							capturePostFrame(false)
 						}
 						if wantUI || (cfg.State().AllowGui && androidBridgeURL() == "" && boolArg(topMerged, "include_ui_context", true)) {
-							if uiCtx := captureFastDesktopUIContext(); uiCtx != nil {
-								metaMap["uiContext"] = uiCtx
-							}
+							captureUIAndDesktopView(lres.RecentLocalActions)
 						}
 					}
 				}

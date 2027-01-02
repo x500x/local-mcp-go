@@ -161,7 +161,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         $tb64Last = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($txtLast))
         $outParts.Add(([int][Math]::Round($gx0)).ToString() + '|' + ([int][Math]::Round($gy0)).ToString() + '|' + ([int][Math]::Max(1, [Math]::Round($gx1 - $gx0))).ToString() + '|' + ([int][Math]::Max(1, [Math]::Round($gy1 - $gy0))).ToString() + '|' + $tb64Last)
       }
-      if ($outParts.Count -ge 90) { break }
+      if ($outParts.Count -ge 180) { break }
     }
     if ($outParts.Count -eq 0) {
       [Console]::Out.WriteLine('EMPTY')
@@ -292,9 +292,9 @@ func (d *winOCRDaemon) recognize(ctx context.Context, imgBytes []byte) ([]Screen
 			return nil, nil
 		}
 		chunks := strings.Split(payload, "\t")
-		items := make([]ScreenTextItem, 0, min(80, len(chunks)))
+		items := make([]ScreenTextItem, 0, min(160, len(chunks)))
 		for _, ck := range chunks {
-			if len(items) >= 80 {
+			if len(items) >= 160 {
 				break
 			}
 			parts := strings.SplitN(ck, "|", 5)
@@ -454,6 +454,32 @@ func enrichResultWithBridgeScreenText(res core.ToolResult, args map[string]any, 
 	if len(items) == 0 {
 		return res
 	}
+	// Prioritize active-window OCR items first so background windows/taskbar never starve the active app,
+	// and also populate compact deduplicated desktopView.extraOCR when desktopView is present.
+	var ax, ay, aw, ah int
+	if dv, ok := meta["desktopView"].(map[string]any); ok {
+		if awMap, ok := dv["activeWindow"].(map[string]any); ok {
+			if bArr, ok := awMap["bounds"].([]any); ok && len(bArr) == 4 {
+				ax, _ = toIntLoose(bArr[0])
+				ay, _ = toIntLoose(bArr[1])
+				aw, _ = toIntLoose(bArr[2])
+				ah, _ = toIntLoose(bArr[3])
+			}
+		}
+		var uiaElems []FastUIAElement
+		if snap := GetLastFastUIASnapshot(); snap != nil && snap.OK {
+			uiaElems = snap.Elements
+		}
+		dedup := PrioritizeAndDedupScreenText(items, ax, ay, aw, ah, uiaElems, 45)
+		if len(dedup) > 0 {
+			extra := make([]string, 0, len(dedup))
+			for _, it := range dedup {
+				extra = append(extra, cleanPipeField(it.Text, 48)+" @"+strconv.Itoa(it.ClickX)+","+strconv.Itoa(it.ClickY))
+			}
+			dv["extraOCR"] = extra
+		}
+		items = PrioritizeAndDedupScreenText(items, ax, ay, aw, ah, nil, 90)
+	}
 	meta["screenText"] = items
 	if b, merr := json.Marshal(meta); merr == nil {
 		cp := make([]core.ContentItem, len(res.Content))
@@ -462,4 +488,17 @@ func enrichResultWithBridgeScreenText(res core.ToolResult, args map[string]any, 
 		res.Content = cp
 	}
 	return res
+}
+
+func toIntLoose(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	default:
+		return 0, false
+	}
 }

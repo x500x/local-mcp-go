@@ -250,9 +250,11 @@ type Manager struct {
 	hudSpeaking      bool
 	hudReply         string
 	hudCustomStatus  string
-	hudUpdatedAt     time.Time
-	hudLastLevelPush time.Time
-	lastMCPListenAt  time.Time
+	hudUpdatedAt       time.Time
+	hudLastLevelPush   time.Time
+	lastMCPListenAt    time.Time
+	mcpHybridReflex    bool
+	recentLocalActions []LocalReflexRecord
 
 	semanticMu            sync.Mutex
 	semanticWG            sync.WaitGroup

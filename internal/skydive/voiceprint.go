@@ -1292,7 +1292,7 @@ func (g *AudioGuard) VerifyUtterancePCM16K(pcm16k []byte) (allowed bool, similar
 		return true, 0, ""
 	}
 
-	sim, ok := g.store.MatchPCM16K(pcm16k)
+	sim, _, voicedSec, engine, _, ok := g.store.MatchPCM16KDetailed(pcm16k)
 	if !ok {
 		if cfg.VoiceLock {
 			return false, 0, "语音片段有效人声过短，已忽略"
@@ -1305,6 +1305,14 @@ func (g *AudioGuard) VerifyUtterancePCM16K(pcm16k []byte) (allowed bool, similar
 	extActive := cfg.SystemAudioGuard && !g.recentExtBleed.IsZero() && time.Since(g.recentExtBleed) < 1500*time.Millisecond
 	if extActive {
 		effThreshold = min(0.92, effThreshold+0.03)
+	} else if engine == SpeakerEngineCAMPlusPlus {
+		// Short 0.4s-1.35s spoken commands have higher statistical-pooling variance in CAM++ embeddings
+		// while impostors stay below ~54%; gently relax the threshold so enrolled short commands aren't falsely dropped.
+		if voicedSec > 0 && voicedSec < 0.85 {
+			effThreshold = max(0.70, effThreshold-0.06)
+		} else if voicedSec > 0 && voicedSec < 1.35 {
+			effThreshold = max(0.72, effThreshold-0.04)
+		}
 	}
 	passed := !cfg.VoiceLock || sim >= effThreshold
 	g.lastSim = sim

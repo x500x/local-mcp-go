@@ -21,10 +21,9 @@ const (
 	ephemeralMediaTTL           = 10 * time.Minute
 	ephemeralMediaMaxDownloads  = 12
 
-	// TextOnlyMediaBridgeHint guides text-only MCP bridges (such as cloud connectors that drop
-	// ContentItem{Type:"image"|"audio"|"resource"} and forward only text blocks) to fetch the
-	// post-masking ephemeral mediaUrl and open it with their native file/image viewer tool.
-	TextOnlyMediaBridgeHint = "If your MCP connector stripped the native image/audio block and only delivered text metadata, download mediaUrl into your sandbox using mediaFileName's extension (e.g. curl -sSL -A 'Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)' '<mediaUrl>' -o /tmp/<mediaFileName>) and open /tmp/<mediaFileName> with your image/file viewer tool (such as view_file) to inspect the actual visual/audio content directly."
+	// TextOnlyMediaBridgeHint guides text-only MCP bridges (such as Gemini Web) to inspect mediaUrl on demand
+	// only when pixel-level visuals (charts, images, icons, canvas) are needed beyond desktopView/screenText.
+	TextOnlyMediaBridgeHint = "Use desktopView/screenText directly for UI actions; only curl mediaUrl (User-Agent Google-Agent) to /tmp/<mediaFileName> + view_file when pixel-level visual inspection is needed."
 )
 
 type ephemeralMediaEntry struct {

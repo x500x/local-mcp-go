@@ -21,9 +21,21 @@ const (
 	directVoiceIdleTimeout = 12 * time.Hour
 	mcpBrainLeaseTTL       = 45 * time.Second
 
-	// MCPDirectModeHint guides upstream MCP models to respect Skydive's single-brain voice loop without dual-brain collisions.
-	MCPDirectModeHint = "Single-brain event-driven Skydive mode ready (authentic OpenAI Skydive behavior — NO voice TTS playback, ZERO listen timeout): Call skydive(action='voice', voice=true) once to activate the persistent top-center Liquid-Glass capsule — LocalMCP handles BOTH <250ms Tier-1 reflexes ('打开记事本', '往下滚', '你可以停了') AND open-ended Tier-2 tasks ('往里面随便写点小说', '把计算器关掉') autonomously on the host while keeping 192-dim CAM++ Speaker Lock active. CRITICAL SINGLE-BRAIN RULE: Never inject unsolicited demo/test desktop actions while voice=true is active; either let the user speak directly to Skydive, or pass listen_after=true / action='listen' to wait passively for the user's spoken instruction first."
+	// MCPDirectModeHint guides upstream MCP models to collaborate cleanly with Skydive's Hybrid Co-Pilot voice loop.
+	MCPDirectModeHint = "Hybrid Skydive Co-Pilot ready (real-time <300ms local reflexes + high-intelligence Web MCP brain): Call skydive(action='voice', voice=true, listen_after=true, wait_ms=25000, transcribe=true, include_ocr=true, include_ui_context=true) to listen. Deterministic single-step commands ('打开记事本', '往下滚', '点击设置', '关闭计算器', '你可以停了') execute locally in <300ms with zero cloud delay and are reported back via recentLocalActions; complex, creative, multi-step, or Q&A utterances wake your MCP listen call immediately with a compact desktopView (live UIA element IDs e1..eN + active-window OCR + diff). Act in 1 batched round-trip using semantic actions (click_element, fill_element, focus_window, close_window, wait_until) and never inject unsolicited demo actions."
 )
+
+// LocalReflexRecord summarizes a deterministic single-step desktop command executed locally in <300ms
+// while an upstream Web MCP brain (e.g. Gemini Web) owns complex/semantic reasoning.
+type LocalReflexRecord struct {
+	Seq       int64  `json:"seq"`
+	Timestamp string `json:"timestamp"`
+	Heard     string `json:"heard"`
+	Action    string `json:"action"`
+	Target    string `json:"target,omitempty"`
+	Summary   string `json:"summary"`
+	ElapsedMs int64  `json:"elapsedMs"`
+}
 
 // DirectUtterance represents one VAD-segmented, anti-echo-filtered, voiceprint-verified spoken (or HUD-typed) utterance
 // captured for an upstream MCP model in Zero-Config MCP Direct mode.
@@ -52,25 +64,28 @@ type DirectListenOptions struct {
 	KeepListening bool
 	Transcribe    *bool
 	SilenceMs     int
+	LocalReflex   *bool
 }
 
 // DirectListenResult summarizes the outcome of ListenDirectVoice.
 type DirectListenResult struct {
-	OK                   bool             `json:"ok"`
-	Heard                bool             `json:"heard"`
-	TimedOut             bool             `json:"timedOut,omitempty"`
-	Listening            bool             `json:"listening"`
-	LocalEventLoopActive bool             `json:"localEventLoopActive"`
-	Muted                bool             `json:"muted,omitempty"`
-	AudioPrimary         bool             `json:"audioPrimary"`
-	TranscribeEnabled    bool             `json:"transcribeEnabled"`
-	LatestSeq            int64            `json:"latestUtteranceSeq"`
-	QueuedUtterances     int              `json:"queuedUtterances"`
-	MicLevel             float64          `json:"micLevel"`
-	RecentMicPeak        float64          `json:"recentMicPeak,omitempty"`
-	MicStreamHealthy     bool             `json:"micStreamHealthy"`
-	Note                 string           `json:"note,omitempty"`
-	Utterance            *DirectUtterance `json:"utterance,omitempty"`
+	OK                   bool                `json:"ok"`
+	Heard                bool                `json:"heard"`
+	TimedOut             bool                `json:"timedOut,omitempty"`
+	Listening            bool                `json:"listening"`
+	LocalEventLoopActive bool                `json:"localEventLoopActive"`
+	HybridLocalReflex    bool                `json:"hybridLocalReflex,omitempty"`
+	Muted                bool                `json:"muted,omitempty"`
+	AudioPrimary         bool                `json:"audioPrimary"`
+	TranscribeEnabled    bool                `json:"transcribeEnabled"`
+	LatestSeq            int64               `json:"latestUtteranceSeq"`
+	QueuedUtterances     int                 `json:"queuedUtterances"`
+	MicLevel             float64             `json:"micLevel"`
+	RecentMicPeak        float64             `json:"recentMicPeak,omitempty"`
+	MicStreamHealthy     bool                `json:"micStreamHealthy"`
+	Note                 string              `json:"note,omitempty"`
+	RecentLocalActions   []LocalReflexRecord `json:"recentLocalActions,omitempty"`
+	Utterance            *DirectUtterance    `json:"utterance,omitempty"`
 }
 
 // IsSubloopActive reports lock-freely whether an optional local VLM sub-loop session is currently active.
@@ -92,8 +107,8 @@ func (m *Manager) hasActiveMCPBrainLeaseLocked() bool {
 	return len(m.waiters) > 0 || (!m.lastMCPListenAt.IsZero() && time.Since(m.lastMCPListenAt) < mcpBrainLeaseTTL)
 }
 
-// TouchMCPBrainLease renews the upstream MCP model's single-brain ownership window during active Direct Voice sessions
-// so inter-call cloud thinking gaps never trigger local Tier-1/Tier-2 background hijacking or utterance swallowing.
+// TouchMCPBrainLease renews the upstream MCP model's ownership window during active Direct Voice sessions
+// so inter-call cloud thinking gaps never trigger local Tier-2 background hijacking or utterance swallowing.
 func (m *Manager) TouchMCPBrainLease() {
 	if m == nil {
 		return
@@ -102,8 +117,43 @@ func (m *Manager) TouchMCPBrainLease() {
 	m.mu.Lock()
 	if m.directVoice {
 		m.lastMCPListenAt = time.Now()
+		if strings.HasPrefix(m.hudCustomStatus, "✦ 已收到") {
+			m.hudCustomStatus = ""
+		}
 	}
 	m.mu.Unlock()
+}
+
+// DrainRecentLocalActions returns and clears deterministic <300ms local reflex actions executed
+// since the upstream MCP brain's last observation, keeping cloud conversation memory 100% in sync.
+func (m *Manager) DrainRecentLocalActions() []LocalReflexRecord {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.recentLocalActions) == 0 {
+		return nil
+	}
+	out := slices.Clone(m.recentLocalActions)
+	m.recentLocalActions = nil
+	return out
+}
+
+func (m *Manager) recordLocalReflexLocked(seq int64, heard string, res ReflexResult) {
+	rec := LocalReflexRecord{
+		Seq:       seq,
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		Heard:     heard,
+		Action:    res.Action,
+		Target:    res.Target,
+		Summary:   res.Summary,
+		ElapsedMs: res.ElapsedMs,
+	}
+	m.recentLocalActions = append(m.recentLocalActions, rec)
+	if len(m.recentLocalActions) > 8 {
+		m.recentLocalActions = slices.Clone(m.recentLocalActions[len(m.recentLocalActions)-8:])
+	}
 }
 
 func (m *Manager) setTransientHUDStatus(status string, hold time.Duration) {
@@ -170,6 +220,8 @@ func (m *Manager) SetDirectVoice(on bool) (Snapshot, error) {
 		m.directVoicePersistent = false
 		m.directMuted = false
 		m.lastMCPListenAt = time.Time{}
+		m.mcpHybridReflex = false
+		m.recentLocalActions = nil
 		if m.directVoiceTimer != nil {
 			m.directVoiceTimer.Stop()
 			m.directVoiceTimer = nil
@@ -290,6 +342,8 @@ func (m *Manager) stopDirectVoiceAndHush() {
 	m.directVoicePersistent = false
 	m.directMuted = false
 	m.lastMCPListenAt = time.Time{}
+	m.mcpHybridReflex = false
+	m.recentLocalActions = nil
 	if m.directVoiceTimer != nil {
 		m.directVoiceTimer.Stop()
 		m.directVoiceTimer = nil
@@ -353,8 +407,14 @@ func (m *Manager) onDirectSherpaFastReflex(pcm16k []byte, onlineText, engine str
 	}
 	m.mu.Lock()
 	hasMCPBrain := m.hasActiveMCPBrainLeaseLocked()
+	hybridReflex := m.mcpHybridReflex
 	m.mu.Unlock()
-	if hasMCPBrain {
+	if hasMCPBrain && !hybridReflex {
+		return false
+	}
+	// In hybrid Web-MCP co-pilot mode, let spoken stop commands fall through to commitDirectUtteranceInternal
+	// so the active MCP listen() waiter also wakes with listening=false cleanly in 0ms!
+	if hasMCPBrain && isStopListeningReflexCommand(clean, trimCommandPolitePrefix(clean), m.IsSemanticTaskActive() || m.IsSubloopActive()) {
 		return false
 	}
 
@@ -382,6 +442,10 @@ func (m *Manager) onDirectSherpaFastReflex(pcm16k []byte, onlineText, engine str
 		clean = m.privacy.MaskText(clean)
 	}
 	durMs := int64(len(pcm16k)/2) * 1000 / vadSampleRate
+	statusStamp := res.Summary
+	if hasMCPBrain {
+		statusStamp = "⚡ " + strings.TrimSpace(strings.TrimPrefix(res.Summary, "✓"))
+	}
 	m.mu.Lock()
 	m.livePartial = ""
 	m.directUtteranceSeq++
@@ -390,14 +454,17 @@ func (m *Manager) onDirectSherpaFastReflex(pcm16k []byte, onlineText, engine str
 	m.prompt = clean
 	m.lastReflexAction = res.Summary
 	m.lastReflexMs = res.ElapsedMs
-	m.hudCustomStatus = res.Summary
-	m.hudReply = ""
-	statusStamp := res.Summary
+	m.hudCustomStatus = statusStamp
+	if !hasMCPBrain {
+		m.hudReply = ""
+	} else {
+		m.recordLocalReflexLocked(seq, clean, res)
+	}
 	m.notifyLocked()
 	m.mu.Unlock()
 	m.syncHUD(false)
-	m.record.Add("Skydive streaming-pass reflex #%d executed (%d ms, audio=%d ms, engine=%s, conf=%.2f): %s [heard=%q]",
-		seq, res.ElapsedMs, durMs, engine, conf, res.Action, clean)
+	m.record.Add("Skydive streaming-pass reflex #%d executed (%d ms, audio=%d ms, hybrid=%v, engine=%s, conf=%.2f): %s [heard=%q]",
+		seq, res.ElapsedMs, durMs, hasMCPBrain, engine, conf, res.Action, clean)
 
 	time.AfterFunc(2200*time.Millisecond, func() {
 		m.mu.Lock()
@@ -673,6 +740,43 @@ func (m *Manager) SubmitHUDText(raw string) {
 
 	m.mu.Lock()
 	hasMCPBrain := m.hasActiveMCPBrainLeaseLocked()
+	hybridHUD := hasMCPBrain && m.mcpHybridReflex && autoLocal && !isStopListeningReflexCommand(clean, trimCommandPolitePrefix(clean), m.IsSemanticTaskActive() || m.IsSubloopActive())
+	if hybridHUD {
+		m.mu.Unlock()
+		rctx, rcancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+		res := m.ExecuteLocalReflex(rctx, clean)
+		rcancel()
+		if res.Handled {
+			statusStamp := "⚡ " + strings.TrimSpace(strings.TrimPrefix(res.Summary, "✓"))
+			m.mu.Lock()
+			m.directUtteranceSeq++
+			seq := m.directUtteranceSeq
+			m.lastHeard = clean
+			m.prompt = clean
+			m.lastReflexAction = res.Summary
+			m.lastReflexMs = res.ElapsedMs
+			m.hudCustomStatus = statusStamp
+			m.recordLocalReflexLocked(seq, clean, res)
+			m.notifyLocked()
+			m.mu.Unlock()
+			m.syncHUD(false)
+			time.AfterFunc(2200*time.Millisecond, func() {
+				m.mu.Lock()
+				changed := false
+				if m.hudCustomStatus == statusStamp {
+					m.hudCustomStatus = ""
+					changed = true
+				}
+				m.mu.Unlock()
+				if changed {
+					m.syncHUD(false)
+				}
+			})
+			return
+		}
+		m.mu.Lock()
+		hasMCPBrain = m.hasActiveMCPBrainLeaseLocked()
+	}
 	if hasMCPBrain || !autoLocal {
 		if hasMCPBrain || !subloopReady {
 			m.directUtteranceSeq++
@@ -692,7 +796,11 @@ func (m *Manager) SubmitHUDText(raw string) {
 			}
 			m.lastHeard = clean
 			m.prompt = clean
-			m.hudReply = ""
+			if hasMCPBrain {
+				m.hudCustomStatus = "✦ 已收到，云端思考中: " + truncateRunes(clean, 14)
+			} else {
+				m.hudReply = ""
+			}
 			m.errText = ""
 			m.notifyLocked()
 			m.mu.Unlock()
@@ -863,6 +971,49 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 		m.HushDirectVoice()
 	}
 
+	// Hybrid Web-MCP Co-Pilot Pass-2 Reflex: when an upstream Web MCP brain (e.g. Gemini Web) is active
+	// with hybrid local reflex enabled, execute deterministic single-step desktop actions locally (<50ms)
+	// and record them in recentLocalActions instead of stalling on a 10-second cloud HTTP round-trip!
+	m.mu.Lock()
+	hybridAllowed := !spokenStopCmd && transcript != "" && !hasOfflineTranscribeHookForTest() &&
+		m.hasActiveMCPBrainLeaseLocked() && m.mcpHybridReflex && m.canAutoActLocally()
+	m.mu.Unlock()
+	if hybridAllowed {
+		rctx, rcancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+		res := m.ExecuteLocalReflex(rctx, transcript)
+		rcancel()
+		if res.Handled {
+			statusStamp := "⚡ " + strings.TrimSpace(strings.TrimPrefix(res.Summary, "✓"))
+			m.mu.Lock()
+			m.livePartial = ""
+			m.directUtteranceSeq++
+			seq := m.directUtteranceSeq
+			m.lastHeard = transcript
+			m.prompt = transcript
+			m.lastReflexAction = res.Summary
+			m.lastReflexMs = res.ElapsedMs
+			m.hudCustomStatus = statusStamp
+			m.recordLocalReflexLocked(seq, transcript, res)
+			m.notifyLocked()
+			m.mu.Unlock()
+			m.syncHUD(false)
+			m.record.Add("Skydive hybrid local reflex #%d executed (%d ms): %s [heard=%q]", seq, res.ElapsedMs, res.Action, transcript)
+			time.AfterFunc(2200*time.Millisecond, func() {
+				m.mu.Lock()
+				changed := false
+				if m.hudCustomStatus == statusStamp {
+					m.hudCustomStatus = ""
+					changed = true
+				}
+				m.mu.Unlock()
+				if changed {
+					m.syncHUD(false)
+				}
+			})
+			return
+		}
+	}
+
 	m.mu.Lock()
 	m.livePartial = ""
 	m.directUtteranceSeq++
@@ -893,22 +1044,42 @@ func (m *Manager) commitDirectUtteranceInternal(pcm16k []byte, preText, preEngin
 	} else {
 		m.lastHeard = fmt.Sprintf("语音 %.1f秒", float64(durMs)/1000.0)
 	}
+	hasMCPBrain := m.hasActiveMCPBrainLeaseLocked()
+	var cloudHandoffStamp string
 	if spokenStopCmd {
 		// Cut off directVoice immediately in 0ms even when an upstream MCP listen() waiter is active
 		// so trailing side remarks are never recorded while the cloud response is in flight.
 		m.directVoice = false
 		m.directVoicePersistent = false
 		m.lastMCPListenAt = time.Time{}
+		m.mcpHybridReflex = false
 		m.hudCustomStatus = ""
 		m.hudReply = "✓ 已按语音指令停止监听"
 		m.hudCompact = false
+	} else if hasMCPBrain && transcript != "" {
+		// Give instant 0ms visual confirmation on the top capsule when handing a complex utterance to Web MCP!
+		cloudHandoffStamp = "✦ 已收到，云端思考中: " + truncateRunes(transcript, 14)
+		m.hudCustomStatus = cloudHandoffStamp
 	}
 	m.notifyLocked()
-	hasMCPBrain := m.hasActiveMCPBrainLeaseLocked()
 	autoAct := !spokenStopCmd && !hasMCPBrain && transcript != "" && !hasOfflineTranscribeHookForTest() && m.canAutoActLocally()
 	uttSeq := utt.Seq
 	m.mu.Unlock()
 	m.syncHUD(false)
+	if cloudHandoffStamp != "" {
+		time.AfterFunc(14*time.Second, func() {
+			m.mu.Lock()
+			changed := false
+			if m.hudCustomStatus == cloudHandoffStamp {
+				m.hudCustomStatus = ""
+				changed = true
+			}
+			m.mu.Unlock()
+			if changed {
+				m.syncHUD(false)
+			}
+		})
+	}
 
 	m.record.Add("MCP direct voice utterance #%d captured (%d ms, verified=%v, audioPrimary=%v, transcript=%v)", utt.Seq, durMs, verified, utt.AudioPrimary, transcript != "")
 	if spokenStopCmd {
@@ -1023,12 +1194,18 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 				note = "No utterance committed during this MCP pull window. When keep_listening=true, LocalMCP's event-driven desktop Skydive loop remains active in the background without timeout."
 			}
 		}
+		var drainedLocal []LocalReflexRecord
+		if len(m.recentLocalActions) > 0 {
+			drainedLocal = slices.Clone(m.recentLocalActions)
+			m.recentLocalActions = nil
+		}
 		return DirectListenResult{
 			OK:                   true,
 			Heard:                heard,
 			TimedOut:             timedOut,
 			Listening:            m.directVoice,
 			LocalEventLoopActive: m.directVoice && localAuto,
+			HybridLocalReflex:    m.mcpHybridReflex,
 			Muted:                m.directMuted,
 			AudioPrimary:         !wantTranscribe,
 			TranscribeEnabled:    wantTranscribe,
@@ -1038,12 +1215,16 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 			RecentMicPeak:        m.recentMicPeak,
 			MicStreamHealthy:     healthy,
 			Note:                 note,
+			RecentLocalActions:   drainedLocal,
 		}
 	}
 
 	m.CancelActiveSemanticTask()
 	m.mu.Lock()
 	m.lastMCPListenAt = time.Now()
+	if opts.LocalReflex != nil {
+		m.mcpHybridReflex = *opts.LocalReflex
+	}
 	if utt, ok := m.popNextDirectUtteranceLocked(opts.AfterSeq); ok {
 		if m.directVoice {
 			m.lastMCPListenAt = time.Now()

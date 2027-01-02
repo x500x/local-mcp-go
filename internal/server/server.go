@@ -109,6 +109,9 @@ func New(cfg *core.RuntimeConfig) *Server {
 	})
 	s.Hub.SetHideWindowsResolver(s.Skydive.EffectiveHideWindows)
 	s.Skydive.SetScreenPerception(tools.BuildSkydiveScreenPerception(cfg, s.Skydive))
+	if cfg.State().AllowGui {
+		tools.PrewarmFastUIA()
+	}
 	s.Hub.SetSkydiveRunner(func(ctx context.Context, prompt, model, folder string, newSession bool, onChunk func(string)) (string, string, error) {
 		snap, err := s.Skydive.Start(ctx, skydive.StartRequest{
 			Prompt:     prompt,
@@ -199,6 +202,7 @@ func (s *Server) Close() {
 		s.Skydive.Close()
 	}
 	tools.CloseScreenOCR()
+	tools.CloseFastUIA()
 	if s.UIRouter != nil {
 		s.UIRouter.Close()
 	}

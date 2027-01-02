@@ -491,7 +491,8 @@ func isStopListeningReflexCommand(raw, clean string, hasActiveTask bool) bool {
 	}
 	for _, s := range []string{lowRaw, strings.ToLower(strings.TrimSpace(clean))} {
 		for _, kw := range []string{
-			"你可以停了", "可以停了", "先停了吧", "停下来吧", "停止监听", "结束监听", "关闭监听", "退出监听",
+			"你可以停了", "可以停了", "先停了吧", "停下来吧", "算了停了", "算了停了吧", "停了停了吧",
+			"停止监听", "结束监听", "关闭监听", "退出监听",
 			"关闭语音", "退出语音", "停止语音", "关掉语音", "结束语音",
 			"关闭麦克风", "关掉麦克风", "停止录音", "关闭录音",
 			"关闭skydive", "关掉skydive", "退出skydive",
@@ -940,6 +941,28 @@ func (m *Manager) ExecuteLocalReflex(ctx context.Context, rawTranscript string) 
 	}
 
 	return ReflexResult{}
+}
+
+// FocusWindowByQuery brings an already-open desktop window matching query to foreground without launching a new instance.
+func (m *Manager) FocusWindowByQuery(ctx context.Context, query string) (string, bool) {
+	if m == nil || strings.TrimSpace(query) == "" {
+		return "", false
+	}
+	ui, _ := m.getPerceptionSnapshot(ctx, false)
+	if title, ok := reflexActivateMatchingWindow(ui.TopWindows, query); ok {
+		m.noteOpenedApp(title)
+		return title, true
+	}
+	return "", false
+}
+
+// CloseWindowByQuery closes an open desktop window matching query (supports Win11 XAML/UWP windows cleanly).
+func (m *Manager) CloseWindowByQuery(ctx context.Context, query string) (string, bool) {
+	if m == nil || strings.TrimSpace(query) == "" {
+		return "", false
+	}
+	ui, _ := m.getPerceptionSnapshot(ctx, false)
+	return reflexCloseMatchingWindow(ui.TopWindows, query)
 }
 
 func truncateRunes(s string, limit int) string {

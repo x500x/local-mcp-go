@@ -166,6 +166,29 @@ type cSherpaSpeakerEmbeddingExtractorConfig struct {
 	Provider   *byte // offset 16 (8B) -> total 24B
 }
 
+// Exact 64-bit Windows C-ABI structs for SherpaOnnxVoiceActivityDetector (sherpa-onnx v1.13.x c-api.h).
+type cSherpaSileroVadModelConfig struct {
+	Model              *byte   // offset 0  (8B)
+	Threshold          float32 // offset 8  (4B)
+	MinSilenceDuration float32 // offset 12 (4B)
+	MinSpeechDuration  float32 // offset 16 (4B)
+	WindowSize         int32   // offset 20 (4B)
+	MaxSpeechDuration  float32 // offset 24 (4B)
+	_                  int32   // pad to 32B
+}
+
+type cSherpaVadModelConfig struct {
+	SileroVad     cSherpaSileroVadModelConfig // offset 0  (32B)
+	SampleRate    int32                       // offset 32 (4B)
+	NumThreads    int32                       // offset 36 (4B)
+	Provider      *byte                       // offset 40 (8B)
+	Debug         int32                       // offset 48 (4B)
+	_             int32                       // pad to 56B
+	TailSafetyPad [128]byte                   // zero-initialized ten_vad / fire_red_vad forward-compat pad
+}
+
+func callPtrFloat32TrampolineAddr() uintptr
+
 type sherpaCAPITable struct {
 	dllPath string
 	version string
@@ -200,6 +223,16 @@ type sherpaCAPITable struct {
 	pSpeakerExtractorIsReady         uintptr
 	pSpeakerExtractorCompute         uintptr
 	pSpeakerExtractorDestroyEmbed    uintptr
+
+	pCreateVAD         uintptr
+	pDestroyVAD        uintptr
+	pVADAcceptWaveform uintptr
+	pVADDetected       uintptr
+	pVADEmpty          uintptr
+	pVADPop            uintptr
+	pVADClear          uintptr
+	pVADReset          uintptr
+	pVADFlush          uintptr
 }
 
 type sherpaNativeEngine struct {
@@ -386,7 +419,7 @@ func loadSherpaCAPITable(dllPath string) (*sherpaCAPITable, error) {
 			return nil, err
 		}
 	}
-	// Optional 3D-Speaker / WeSpeaker C-API symbols (present in sherpa-onnx v1.13.x+)
+	// Optional 3D-Speaker / WeSpeaker & Silero VAD C-API symbols (present in sherpa-onnx v1.13.x+)
 	for _, opt := range []struct {
 		name string
 		dst  *uintptr
@@ -398,6 +431,15 @@ func loadSherpaCAPITable(dllPath string) (*sherpaCAPITable, error) {
 		{"SherpaOnnxSpeakerEmbeddingExtractorIsReady", &t.pSpeakerExtractorIsReady},
 		{"SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding", &t.pSpeakerExtractorCompute},
 		{"SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding", &t.pSpeakerExtractorDestroyEmbed},
+		{"SherpaOnnxCreateVoiceActivityDetector", &t.pCreateVAD},
+		{"SherpaOnnxDestroyVoiceActivityDetector", &t.pDestroyVAD},
+		{"SherpaOnnxVoiceActivityDetectorAcceptWaveform", &t.pVADAcceptWaveform},
+		{"SherpaOnnxVoiceActivityDetectorDetected", &t.pVADDetected},
+		{"SherpaOnnxVoiceActivityDetectorEmpty", &t.pVADEmpty},
+		{"SherpaOnnxVoiceActivityDetectorPop", &t.pVADPop},
+		{"SherpaOnnxVoiceActivityDetectorClear", &t.pVADClear},
+		{"SherpaOnnxVoiceActivityDetectorReset", &t.pVADReset},
+		{"SherpaOnnxVoiceActivityDetectorFlush", &t.pVADFlush},
 	} {
 		_ = resolve(opt.name, opt.dst)
 	}
@@ -853,8 +895,89 @@ func normalizeDesktopASRTranscript(text string) string {
 		"计蒜器", "计算器",
 		"流览器", "浏览器",
 		"资元管理器", "资源管理器",
+		"没有私信", "没有实时性",
+		"你的私信在哪里", "你的实时性在哪里",
+		"私信在哪里", "实时性在哪里",
+		"什么私信", "什么实时性",
+		"打开微新", "打开微信",
+		"打开飞输", "打开飞书",
+		"打开舍置", "打开设置",
+		"打开射置", "打开设置",
 	)
 	return replacer.Replace(s)
+}
+
+func createSileroVADHandle(api *sherpaCAPITable) uintptr {
+	if api == nil || api.pCreateVAD == 0 || api.pDestroyVAD == 0 || api.pVADAcceptWaveform == 0 || api.pVADDetected == 0 {
+		return 0
+	}
+	vadPath, ok := checkSileroVADFile(ResolveLocalASRRoot())
+	if !ok {
+		return 0
+	}
+	var arena cStringArena
+	var cfg cSherpaVadModelConfig
+	cfg.SileroVad.Model = arena.ptr(vadPath)
+	cfg.SileroVad.Threshold = 0.45
+	cfg.SileroVad.MinSilenceDuration = 0.12
+	cfg.SileroVad.MinSpeechDuration = 0.10
+	cfg.SileroVad.WindowSize = 512
+	cfg.SileroVad.MaxSpeechDuration = 20.0
+	cfg.SampleRate = 16000
+	cfg.NumThreads = 1
+	cfg.Provider = arena.ptr("cpu")
+	cfg.Debug = 0
+
+	// Call SherpaOnnxCreateVoiceActivityDetector(&cfg, 15.0f) via our g0 Win64 ABI trampoline (RCX + XMM1).
+	h, _, _ := syscall.SyscallN(
+		callPtrFloat32TrampolineAddr(),
+		api.pCreateVAD,
+		uintptr(unsafe.Pointer(&cfg)),
+		uintptr(math.Float32bits(15.0)),
+	)
+	runtime.KeepAlive(arena)
+	runtime.KeepAlive(&cfg)
+	return h
+}
+
+type streamingHPFilter struct {
+	prevX float64
+	prevY float64
+}
+
+func (f *streamingHPFilter) processInPlace(samples []float32) {
+	const alpha = 0.968 // ~80Hz 1st-order high-pass filter @ 16 kHz to suppress laptop fan rumble
+	for i, s := range samples {
+		x := float64(s)
+		y := x - f.prevX + alpha*f.prevY
+		f.prevX = x
+		f.prevY = y
+		if y > 0.98 {
+			y = 0.98
+		} else if y < -0.98 {
+			y = -0.98
+		}
+		samples[i] = float32(y)
+	}
+}
+
+func isCompleteQuickCommandPartial(s string) bool {
+	clean := trimCommandPolitePrefix(s)
+	if clean == "" || isIncompletePartialPhrase(clean) {
+		return false
+	}
+	norm := stripPunctAndSpace(clean)
+	// Keep only terminal single-step reflexes here (exclude "打开浏览器"/"打开记事本" etc. because users
+	// frequently chain them after a ~250ms comma pause: "打开浏览器，点击右上角设置按钮" / "打开记事本，写篇小说").
+	switch norm {
+	case "往下滚", "向下滚", "往下滑", "向下滑", "下一页", "往上滚", "向上滚", "往上滑", "向上滑", "上一页",
+		"滚到底", "回到顶部", "返回", "后退", "前进", "刷新", "刷新页面",
+		"复制", "粘贴", "全选", "撤销", "重做", "保存", "回车", "确认", "取消",
+		"新建标签页", "关闭标签页", "关闭窗口", "最小化", "最大化", "显示桌面", "切换窗口",
+		"停", "停下", "停一下", "别写了", "可以停了", "你可以停了", "停止监听", "关闭语音", "退出语音":
+		return true
+	}
+	return false
 }
 
 func decodeSenseVoiceOfflineLocked(api *sherpaCAPITable, offlineRec uintptr, samples []float32, sampleRate int) string {
@@ -1156,12 +1279,22 @@ func (s *sherpaStreamSession) loop(
 	defer destroyStream()
 
 	stream = newStream()
+	sileroVAD := createSileroVADHandle(api)
+	defer func() {
+		if sileroVAD != 0 && api.pDestroyVAD != 0 {
+			_, _, _ = syscall.SyscallN(api.pDestroyVAD, sileroVAD)
+		}
+	}()
 
 	var (
 		floatScratch        []float32
+		vadScratch          []float32
+		vadAccum            = make([]float32, 0, 1024)
+		sileroSpeech        bool
+		hpFilter            streamingHPFilter
 		tailZeros           = make([]float32, 10560) // 660ms official Zipformer chunk + right-context flush pad (prevents swallowing trailing syllable!)
 		preRoll             [][]byte
-		uttBuf       bytes.Buffer
+		uttBuf              bytes.Buffer
 		uttActive           bool
 		uttFrames           int
 		quietFrames         int
@@ -1175,6 +1308,39 @@ func (s *sherpaStreamSession) loop(
 		fallbackVAD         = newFastDirectUtteranceVAD()
 		lastRollAt          time.Time
 	)
+
+	feedSileroFrame := func(pcm []byte) (usedNeural bool, speaking bool) {
+		if sileroVAD == 0 {
+			return false, false
+		}
+		vadScratch = pcm16LEToFloat32(pcm, vadScratch)
+		vadAccum = append(vadAccum, vadScratch...)
+		const win = 512 // 32ms @ 16 kHz (Silero VAD native frame)
+		for len(vadAccum) >= win {
+			_, _, _ = syscall.SyscallN(
+				api.pVADAcceptWaveform,
+				sileroVAD,
+				uintptr(unsafe.Pointer(&vadAccum[0])),
+				uintptr(int32(win)),
+			)
+			runtime.KeepAlive(vadAccum)
+			rem := copy(vadAccum, vadAccum[win:])
+			vadAccum = vadAccum[:rem]
+			det, _, _ := syscall.SyscallN(api.pVADDetected, sileroVAD)
+			sileroSpeech = int32(det) != 0
+			// Drain finished internal VAD segments so long-lived sessions never fill the 15s internal ring buffer.
+			if api.pVADEmpty != 0 && api.pVADPop != 0 {
+				for {
+					emp, _, _ := syscall.SyscallN(api.pVADEmpty, sileroVAD)
+					if int32(emp) != 0 {
+						break
+					}
+					_, _, _ = syscall.SyscallN(api.pVADPop, sileroVAD)
+				}
+			}
+		}
+		return true, sileroSpeech
+	}
 
 	emitPartial := func(txt string) {
 		if txt == lastPartial {
@@ -1198,7 +1364,13 @@ func (s *sherpaStreamSession) loop(
 		stablePartialFrames = 0
 		uttPeakRMS = 0
 		onsetFrames = 0
+		hpFilter = streamingHPFilter{}
 		emitPartial("")
+		if sileroVAD != 0 && api.pVADReset != 0 {
+			_, _, _ = syscall.SyscallN(api.pVADReset, sileroVAD)
+			vadAccum = vadAccum[:0]
+			sileroSpeech = false
+		}
 		if stream != 0 {
 			if recreateOnline {
 				destroyStream()
@@ -1327,8 +1499,10 @@ func (s *sherpaStreamSession) loop(
 				}
 
 				// Dual-pass or pure Streaming Zipformer mode:
-				// Only run continuous neural decoder while active OR when ambient energy suggests possible voice,
-				// keeping idle CPU usage at literally 0.0% during quiet hours!
+				// Feed Silero neural VAD (when installed) for fan-noise/keyboard immunity and crisp speech boundaries,
+				// falling back gracefully to adaptive RMS tracking when silero_vad.onnx is absent.
+				useNeuralVAD, neuralSpeech := feedSileroFrame(cmd.pcm16k)
+
 				if !uttActive && !noiseSeeded && cmd.rms < 0.050 {
 					noiseRMS = max(0.002, cmd.rms)
 					noiseSeeded = true
@@ -1341,62 +1515,68 @@ func (s *sherpaStreamSession) loop(
 					if len(preRoll) > 22 { // 440ms pre-roll cushion so initial consonant is never clipped
 						preRoll = slices.Clone(preRoll[len(preRoll)-22:])
 					}
-					if cmd.rms >= startThresh {
+					voiceStart := false
+					if useNeuralVAD {
+						if neuralSpeech && cmd.rms >= 0.0035 {
+							voiceStart = true
+						}
+					} else if cmd.rms >= startThresh {
 						onsetFrames++
 						if onsetFrames >= 3 { // 60ms voice onset
-							uttActive = true
-							uttFrames = 0
-							quietFrames = 0
-							relQuietFrames = 0
-							stablePartialFrames = 0
-							uttPeakRMS = cmd.rms
-							uttBuf.Reset()
-							if stream == 0 {
-								stream = newStream()
-							}
-							for _, pr := range preRoll {
-								_, _ = uttBuf.Write(pr)
-								uttFrames++
-								floatScratch = pcm16LEToFloat32(pr, floatScratch)
-								_, _, _ = syscall.SyscallN(
-									api.pOnlineStreamAcceptWaveform,
-									stream,
-									16000,
-									uintptr(unsafe.Pointer(&floatScratch[0])),
-									uintptr(int32(len(floatScratch))),
-								)
-								runtime.KeepAlive(floatScratch)
-							}
-							preRoll = nil
-							for {
-								rdy, _, _ := syscall.SyscallN(api.pIsOnlineStreamReady, onRec, stream)
-								if int32(rdy) == 0 {
-									break
-								}
-								_, _, _ = syscall.SyscallN(api.pDecodeOnlineStream, onRec, stream)
-							}
-							if cur := getOnlineStreamText(api, onRec, stream); cur != "" {
-								emitPartial(cur)
-							}
+							voiceStart = true
 						}
 					} else {
 						onsetFrames = 0
+					}
+					if voiceStart {
+						uttActive = true
+						uttFrames = 0
+						quietFrames = 0
+						relQuietFrames = 0
+						stablePartialFrames = 0
+						uttPeakRMS = cmd.rms
+						hpFilter = streamingHPFilter{}
+						uttBuf.Reset()
+						if stream == 0 {
+							stream = newStream()
+						}
+						for _, pr := range preRoll {
+							_, _ = uttBuf.Write(pr)
+							uttFrames++
+							floatScratch = pcm16LEToFloat32(pr, floatScratch)
+							hpFilter.processInPlace(floatScratch)
+							_, _, _ = syscall.SyscallN(
+								api.pOnlineStreamAcceptWaveform,
+								stream,
+								16000,
+								uintptr(unsafe.Pointer(&floatScratch[0])),
+								uintptr(int32(len(floatScratch))),
+							)
+							runtime.KeepAlive(floatScratch)
+						}
+						preRoll = nil
+						for {
+							rdy, _, _ := syscall.SyscallN(api.pIsOnlineStreamReady, onRec, stream)
+							if int32(rdy) == 0 {
+								break
+							}
+							_, _, _ = syscall.SyscallN(api.pDecodeOnlineStream, onRec, stream)
+						}
+						if cur := getOnlineStreamText(api, onRec, stream); cur != "" {
+							emitPartial(cur)
+						}
+					} else {
 						// Track real laptop AGC / cooling-fan room floor up to 0.050 so fan noise never blocks silence detection!
 						noiseRMS = max(0.001, min(0.050, noiseRMS*0.92+cmd.rms*0.08))
 					}
 					continue
 				}
 
-				// Active utterance: feed 20ms frame immediately into Streaming Zipformer
+				// Active utterance: feed 20ms frame immediately into Streaming Zipformer (with 80Hz fan-rumble high-pass filter)
 				_, _ = uttBuf.Write(cmd.pcm16k)
 				uttFrames++
 				if cmd.rms > uttPeakRMS {
 					uttPeakRMS = cmd.rms
-				}
-				if cmd.rms >= keepThresh {
-					quietFrames = 0
-				} else {
-					quietFrames++
 				}
 				relQuietCeil := keepThresh
 				if uttPeakRMS >= 0.08 {
@@ -1407,8 +1587,25 @@ func (s *sherpaStreamSession) loop(
 				} else {
 					relQuietFrames = 0
 				}
+				if useNeuralVAD {
+					// Require both Silero speech probability AND energy above the calibrated steady fan/room floor,
+					// so continuous harmonic fan whine (e.g. 190Hz+1730Hz laptop blower) cannot latch Silero forever
+					// once the user's voice drops back to ambient noise level.
+					if neuralSpeech && cmd.rms >= keepThresh {
+						quietFrames = 0
+					} else {
+						quietFrames++
+					}
+				} else {
+					if cmd.rms >= keepThresh {
+						quietFrames = 0
+					} else {
+						quietFrames++
+					}
+				}
 
 				floatScratch = pcm16LEToFloat32(cmd.pcm16k, floatScratch)
+				hpFilter.processInPlace(floatScratch)
 				_, _, _ = syscall.SyscallN(
 					api.pOnlineStreamAcceptWaveform,
 					stream,
@@ -1443,15 +1640,44 @@ func (s *sherpaStreamSession) loop(
 				ep, _, _ := syscall.SyscallN(api.pOnlineStreamIsEndpoint, onRec, stream)
 				isEndpoint := int32(ep) != 0
 				incomplete := isIncompletePartialPhrase(lastPartial)
-				needQuiet := 26         // 520ms trailing silence prevents mid-sentence breath pauses from chopping commands into garbled fragments
-				needEndpointQuiet := 20 // 400ms when neural acoustic endpoint also confirmed non-speech blanks
-				needNeuralHold := 28    // 560ms neural endpoint + stable tokens fallback
-				if incomplete {
-					needQuiet = 34         // 680ms bridge across conversational lead-in commas or incomplete noun stems
-					needEndpointQuiet = 26 // 520ms
-					needNeuralHold = 36    // 720ms
+				quickCmd := !incomplete && isCompleteQuickCommandPartial(lastPartial)
+
+				// Silero VAD + ambient floor gating gives crisp speech boundaries while preserving ~250-300ms
+				// natural Chinese comma pauses ("打开浏览器，点击右上角设置按钮") without premature mid-sentence chopping.
+				needQuiet := 24         // 480ms fallback without Silero
+				needEndpointQuiet := 18 // 360ms fallback without Silero
+				needNeuralHold := 26
+				if useNeuralVAD {
+					needQuiet = 16         // 320ms post-speech drop (bridges ~250ms comma pauses while committing <450ms!)
+					needEndpointQuiet = 13 // 260ms with Zipformer acoustic endpoint confirmation
+					needNeuralHold = 18
 				}
-				neuralQuietFallback := isEndpoint && (relQuietFrames >= needEndpointQuiet || (stablePartialFrames >= needNeuralHold && cmd.rms < uttPeakRMS*0.35))
+				if quickCmd {
+					if useNeuralVAD {
+						needQuiet = 11        // 220ms for terminal reflexes ("往下滚", "刷新", "你可以停了")
+						needEndpointQuiet = 9 // 180ms
+					} else {
+						needQuiet = 18
+						needEndpointQuiet = 14
+					}
+				} else if incomplete {
+					if useNeuralVAD {
+						needQuiet = 30         // 600ms bridge across incomplete stems ("打开一下...", "帮我...")
+						needEndpointQuiet = 24 // 480ms
+						needNeuralHold = 32
+					} else {
+						needQuiet = 38
+						needEndpointQuiet = 30
+						needNeuralHold = 40
+					}
+				}
+				// When harmonic laptop-fan whine latches Silero's RNN state after speech drops back to room floor,
+				// allow Zipformer's acoustic endpoint + relative quiet / stable partial tokens to release cleanly.
+				rmsQuietNeed := needEndpointQuiet
+				if useNeuralVAD {
+					rmsQuietNeed = max(14, needEndpointQuiet+6)
+				}
+				neuralQuietFallback := isEndpoint && (relQuietFrames >= rmsQuietNeed || (stablePartialFrames >= needNeuralHold && cmd.rms < uttPeakRMS*0.35))
 				shouldCommit := lastPartial != "" && (
 					(isEndpoint && quietFrames >= needEndpointQuiet) ||
 						quietFrames >= needQuiet ||
@@ -1483,7 +1709,7 @@ func isIncompletePartialPhrase(s string) bool {
 		return true
 	}
 	for _, suf := range []string{
-		"把", "将", "在", "到", "的", "和", "与", "打开", "关闭", "关掉", "启动", "运行", "点击", "点一下", "双击", "右键", "输入", "打字", "搜索", "查找", "切换到",
+		"把", "将", "在", "到", "的", "和", "与", "打开", "打开一下", "关闭", "关闭一下", "关掉", "关掉一下", "启动", "运行", "点击", "点击一下", "点一下", "双击", "右键", "输入", "打字", "搜索", "查找", "切换到",
 		"这个", "那个", "但是", "不过", "因为", "所以", "然后", "接着", "如果", "就是", "觉得", "发现",
 		"这样子来", "这样子", "我们试一下", "试一下", "试试看", "先试一下", "那我们", "我们来", "帮我", "请帮我", "麻烦帮我",
 		"计算", "记事", "浏览", "资源", "任务", "任务管理", "控制面", "系统设", "右上", "左上", "右下", "左下",

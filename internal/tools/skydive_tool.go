@@ -52,7 +52,7 @@ func parseSkydiveSpeed(raw string) (skydive.Speed, error) {
 func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr func() *skydive.Manager) ToolDef {
 	return ToolDef{
 		Name:        "skydive",
-		Description: "Skydive desktop subsystem controller (single-brain event-driven <400ms local execution, ZERO listen timeout, NO voice TTS readout by default): call action='voice' (voice=true) once to activate the persistent top-center Liquid-Glass floating bar ('Talk or type', Ctrl+Shift+Space) and local voice loop — LocalMCP autonomously handles BOTH <250ms Tier-1 reflexes ('打开记事本', '往下滚', '关闭计算器', '你可以停了') AND open-ended Tier-2 tasks ('往里面随便写点小说', multi-step GUI operations, screen Q&A) while keeping 192-dim CAM++ Speaker Lock active. SINGLE-BRAIN RULE: Never inject unsolicited demo/test desktop actions while voice=true is active; either let the user speak directly to Skydive, or pass listen_after=true / action='listen' to wait passively for the user's spoken instruction first.",
+		Description: "Skydive desktop voice & co-pilot controller (Hybrid <300ms Local Reflex + High-Intelligence Web MCP Brain): call action='voice' (voice=true, listen_after=true, wait_ms=25000, transcribe=true, include_ocr=true, include_ui_context=true) to start listening. Deterministic single-step commands ('打开记事本', '往下滚', '点击设置', '关闭计算器', '你可以停了') execute locally in <300ms with zero cloud delay and are summarized in recentLocalActions; complex, creative, multi-step, or Q&A utterances wake your listen call immediately with a compact desktopView (live UIA element IDs e1..eN + active-window OCR + diff). Never inject unsolicited demo actions.",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -77,6 +77,7 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				"voice":              map[string]any{"type": "boolean", "description": "Enable or disable zero-config MCP direct live voice listening (or toggle voice on an active sub-loop)."},
 				"muted":              map[string]any{"type": "boolean", "description": "Mute or unmute microphone during active voice mode."},
 				"keep_listening":     map[string]any{"type": "boolean", "description": "Keep background VAD & voiceprint listener active across turns after action=listen (default true)."},
+				"local_reflex":       map[string]any{"type": "boolean", "description": "Enable hybrid <300ms local execution of deterministic single-step commands while waiting in listen/listen_after (auto-enabled on Web MCP connectors like Gemini Web)."},
 				"transcribe":         map[string]any{"type": "boolean", "description": "Run local/gateway ASR speech transcription on action=listen (auto-enabled on text-only cloud MCP connectors; defaults to SKYDIVE_VOICE_TRANSCRIBE on native audio clients)."},
 				"include_ocr":        map[string]any{"type": "boolean", "description": "Extract ~38ms local WinRT OCR visible text phrases with 1:1 desktop click coordinates into screenText (auto-enabled on text-only cloud MCP connectors)."},
 				"tts":                map[string]any{"type": "boolean", "description": "Explicitly force audible host speaker TTS on action=speak (default false; Skydive acts silently like OpenAI Skydive unless SKYDIVE_VOICE_SPEAK=1 or tts=true)."},

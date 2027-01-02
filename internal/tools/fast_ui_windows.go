@@ -569,6 +569,50 @@ func BuildSkydiveScreenPerception(cfg *core.RuntimeConfig, mgr *skydive.Manager)
 					snap.Controls[i] = toReflexCtrl(c)
 				}
 			}
+			// Fuse warm persistent Windows UIA interactive controls (~25-55ms) so local <300ms Reflex
+			// accurately sees Chrome/Edge/Electron/WinUI3/WeChat buttons & inputs instead of Win32 HWND blind spots.
+			if raw.ActiveWindow != nil && raw.ActiveWindow.HWND != 0 {
+				uCtx, uCancel := context.WithTimeout(context.Background(), 220*time.Millisecond)
+				uia := CaptureFastUIAWindow(uCtx, raw.ActiveWindow.HWND, 64)
+				uCancel()
+				if uia != nil && uia.OK {
+					if uia.Focused != nil && (snap.FocusedControl == nil || (snap.FocusedControl.TextLength == 0 && uia.Focused.ValueLen > 0)) {
+						snap.FocusedControl = &skydive.ReflexControl{
+							Role:         uia.Focused.Role,
+							ClassName:    uia.Focused.ClassName,
+							Text:         uia.Focused.Name,
+							TextLength:   uia.Focused.ValueLen,
+							ValuePreview: uia.Focused.Value,
+							Enabled:      true,
+							Bounds: skydive.ReflexBounds{
+								X: uia.Focused.X, Y: uia.Focused.Y, Width: uia.Focused.Width, Height: uia.Focused.Height,
+								ClickX: uia.Focused.ClickX, ClickY: uia.Focused.ClickY,
+							},
+						}
+					}
+					for _, el := range uia.Elements {
+						disabled := false
+						for _, st := range el.States {
+							if st == "disabled" {
+								disabled = true
+								break
+							}
+						}
+						snap.Controls = append(snap.Controls, skydive.ReflexControl{
+							Role:         el.Role,
+							ClassName:    el.ClassName,
+							Text:         el.Name,
+							TextLength:   el.ValueLen,
+							ValuePreview: el.Value,
+							Enabled:      !disabled,
+							Bounds: skydive.ReflexBounds{
+								X: el.X, Y: el.Y, Width: el.Width, Height: el.Height,
+								ClickX: el.ClickX, ClickY: el.ClickY,
+							},
+						})
+					}
+				}
+			}
 			if len(raw.TopWindows) > 0 {
 				snap.TopWindows = make([]skydive.ReflexWindow, len(raw.TopWindows))
 				for i, win := range raw.TopWindows {
