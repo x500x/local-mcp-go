@@ -132,17 +132,29 @@ func resolveAndroidDNSServers() []string {
 		}
 	}
 
-	// 4. Local router gateway from ip route (useful on Wi-Fi where router intercepts/serves DNS)
-	if ipBin, err := exec.LookPath("ip"); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
-		out, err := exec.CommandContext(ctx, ipBin, "route", "show", "table", "all").Output()
-		cancel()
-		if err == nil {
-			for _, line := range strings.Split(string(out), "\n") {
-				fields := strings.Fields(line)
-				if len(fields) >= 3 && fields[0] == "default" && fields[1] == "via" {
-					if ip := net.ParseIP(fields[2]); ip != nil && ip.To4() != nil {
-						add(ip.String())
+	// 4. Default router gateway (prefer Java-injected env on Android 11+ where `ip route`
+	// hits NETLINK_ROUTE permission denied; fall back to `ip route` on Termux/Linux).
+	haveGW := false
+	for _, key := range []string{"LOCALMCP_ANDROID_DEFAULT_GATEWAY", "LOCALMCP_ANDROID_DEFAULT_GW"} {
+		if gw := strings.TrimSpace(os.Getenv(key)); gw != "" {
+			if ip := net.ParseIP(gw); ip != nil && ip.To4() != nil {
+				add(ip.String())
+				haveGW = true
+			}
+		}
+	}
+	if !haveGW && strings.TrimSpace(os.Getenv("LOCALMCP_NATIVE_LIB_DIR")) == "" {
+		if ipBin, err := exec.LookPath("ip"); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+			out, err := exec.CommandContext(ctx, ipBin, "route", "show", "table", "all").Output()
+			cancel()
+			if err == nil {
+				for _, line := range strings.Split(string(out), "\n") {
+					fields := strings.Fields(line)
+					if len(fields) >= 3 && fields[0] == "default" && fields[1] == "via" {
+						if ip := net.ParseIP(fields[2]); ip != nil && ip.To4() != nil {
+							add(ip.String())
+						}
 					}
 				}
 			}

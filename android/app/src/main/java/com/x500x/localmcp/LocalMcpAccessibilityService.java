@@ -707,7 +707,16 @@ public class LocalMcpAccessibilityService extends AccessibilityService {
         if (root == null) {
             return new JSONObject().put("ok", false).put("error", "no active window");
         }
-        AccessibilityNodeInfo target = findMatchingNode(root, safeLower(name), safeLower(automationId), safeLower(controlType));
+        String nameF = safeLower(name);
+        String idF = safeLower(automationId);
+        String typeF = safeLower(controlType);
+        AccessibilityNodeInfo target = null;
+        if (("type".equals(act) || "set_value".equals(act)) && nameF.isEmpty() && idF.isEmpty() && typeF.isEmpty()) {
+            target = findFocusedEditableNode(root);
+        }
+        if (target == null) {
+            target = findMatchingNode(root, nameF, idF, typeF);
+        }
         if (target == null) {
             return new JSONObject().put("ok", false).put("error", "matching node not found");
         }

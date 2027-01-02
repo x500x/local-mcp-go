@@ -47,11 +47,21 @@ func NewHost(eng *Engine) Host {
 }
 
 func (h *androidHost) bridgeURL() string {
-	return strings.TrimRight(strings.TrimSpace(os.Getenv("LOCAL_MCP_ANDROID_BRIDGE_URL")), "/")
+	for _, k := range []string{"LOCALMCP_ANDROID_BRIDGE", "LOCAL_MCP_ANDROID_BRIDGE_URL"} {
+		if u := strings.TrimRight(strings.TrimSpace(os.Getenv(k)), "/"); u != "" {
+			return u
+		}
+	}
+	return ""
 }
 
 func (h *androidHost) bridgeToken() string {
-	return strings.TrimSpace(os.Getenv("LOCAL_MCP_ANDROID_BRIDGE_TOKEN"))
+	for _, k := range []string{"LOCALMCP_ANDROID_BRIDGE_TOKEN", "LOCAL_MCP_ANDROID_BRIDGE_TOKEN"} {
+		if tok := strings.TrimSpace(os.Getenv(k)); tok != "" {
+			return tok
+		}
+	}
+	return ""
 }
 
 func (h *androidHost) Permission(p Permission, _ bool) Grant {
@@ -80,22 +90,29 @@ func (h *androidHost) Displays() []Display {
 func (h *androidHost) captureRGBA(ctx context.Context) (*image.RGBA, error) {
 	if u := h.bridgeURL(); u != "" {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u+"/screenshot", nil)
-		if err == nil {
-			if tok := h.bridgeToken(); tok != "" {
-				req.Header.Set("X-LocalMCP-Bridge-Token", tok)
-			}
-			resp, err := http.DefaultClient.Do(req)
-			if err == nil {
-				data, rerr := io.ReadAll(resp.Body)
-				resp.Body.Close()
-				if rerr == nil && resp.StatusCode == http.StatusOK {
-					img, _, derr := image.Decode(bytes.NewReader(data))
-					if derr == nil {
-						return ImageToRGBA(img), nil
-					}
-				}
-			}
+		if err != nil {
+			return nil, err
 		}
+		if tok := h.bridgeToken(); tok != "" {
+			req.Header.Set("X-Bridge-Token", tok)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("android bridge screenshot request failed: %w", err)
+		}
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		resp.Body.Close()
+		if rerr != nil {
+			return nil, rerr
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("android bridge screenshot HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		}
+		img, _, derr := image.Decode(bytes.NewReader(data))
+		if derr != nil {
+			return nil, derr
+		}
+		return ImageToRGBA(img), nil
 	}
 	out, err := exec.CommandContext(ctx, "screencap", "-p").Output()
 	if err != nil {
@@ -178,7 +195,7 @@ func (h *androidHost) bridgeAct(payload map[string]any) error {
 		return errors.New("no android bridge")
 	}
 	b, _ := json.Marshal(payload)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u+"/act", bytes.NewReader(b))
 	if err != nil {
@@ -186,14 +203,19 @@ func (h *androidHost) bridgeAct(payload map[string]any) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if tok := h.bridgeToken(); tok != "" {
-		req.Header.Set("X-LocalMCP-Bridge-Token", tok)
+		req.Header.Set("X-Bridge-Token", tok)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(raw))
+		if msg != "" {
+			return fmt.Errorf("android bridge HTTP %d: %s", resp.StatusCode, msg)
+		}
 		return fmt.Errorf("android bridge HTTP %d", resp.StatusCode)
 	}
 	return nil
@@ -224,13 +246,13 @@ func (h *androidHost) Button(_ string, down bool, x, y float64, _ int, _ Mod) er
 	h.buttonDn = false
 	h.mu.Unlock()
 	if wasDn && math.Hypot(x-sx, y-sy) >= 12 {
-		if h.bridgeAct(map[string]any{"action": "swipe", "x1": int(sx), "y1": int(sy), "x2": int(x), "y2": int(y), "durationMs": 220}) == nil {
-			return nil
+		if h.bridgeURL() != "" {
+			return h.bridgeAct(map[string]any{"action": "swipe", "x": int(sx), "y": int(sy), "endX": int(x), "endY": int(y), "durationMs": 220})
 		}
 		return exec.Command("input", "swipe", strconv.Itoa(int(sx)), strconv.Itoa(int(sy)), strconv.Itoa(int(x)), strconv.Itoa(int(y)), "220").Run()
 	}
-	if h.bridgeAct(map[string]any{"action": "click", "x": int(x), "y": int(y)}) == nil {
-		return nil
+	if h.bridgeURL() != "" {
+		return h.bridgeAct(map[string]any{"action": "click", "x": int(x), "y": int(y)})
 	}
 	return exec.Command("input", "tap", strconv.Itoa(int(x)), strconv.Itoa(int(y))).Run()
 }
@@ -242,8 +264,8 @@ func (h *androidHost) Scroll(dx, dy float64, _ Mod) error {
 		x, y = d.W/2, d.H/2
 	}
 	x2, y2 := x-dx, y-dy
-	if h.bridgeAct(map[string]any{"action": "swipe", "x1": int(x), "y1": int(y), "x2": int(x2), "y2": int(y2), "durationMs": 250}) == nil {
-		return nil
+	if h.bridgeURL() != "" {
+		return h.bridgeAct(map[string]any{"action": "swipe", "x": int(x), "y": int(y), "endX": int(x2), "endY": int(y2), "durationMs": 250})
 	}
 	return exec.Command("input", "swipe", strconv.Itoa(int(x)), strconv.Itoa(int(y)), strconv.Itoa(int(x2)), strconv.Itoa(int(y2)), "250").Run()
 }
@@ -254,12 +276,20 @@ func (h *androidHost) Key(k Key, down bool, _ Mod) error {
 	}
 	switch k.Code {
 	case 36:
+		if h.bridgeURL() != "" {
+			return h.bridgeAct(map[string]any{"action": "keyevent", "value": "KEYCODE_ENTER"})
+		}
 		return exec.Command("input", "keyevent", "66").Run()
 	case 51:
+		if h.bridgeURL() != "" {
+			return h.bridgeAct(map[string]any{"action": "keyevent", "value": "KEYCODE_DEL"})
+		}
 		return exec.Command("input", "keyevent", "67").Run()
 	case 53:
-		_ = h.bridgeAct(map[string]any{"action": "back"})
-		return nil
+		if h.bridgeURL() != "" {
+			return h.bridgeAct(map[string]any{"action": "back"})
+		}
+		return exec.Command("input", "keyevent", "4").Run()
 	}
 	return nil
 }
@@ -272,8 +302,8 @@ func (h *androidHost) Press(k Key, _ Mod, text string) error {
 }
 
 func (h *androidHost) Type(text string) error {
-	if h.bridgeAct(map[string]any{"action": "type_text", "text": text}) == nil {
-		return nil
+	if h.bridgeURL() != "" {
+		return h.bridgeAct(map[string]any{"action": "type", "value": text})
 	}
 	return exec.Command("input", "text", text).Run()
 }

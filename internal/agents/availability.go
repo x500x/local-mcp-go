@@ -69,7 +69,13 @@ func fileExistsRegular(p string) bool {
 		return false
 	}
 	st, err := os.Stat(p)
-	return err == nil && !st.IsDir()
+	if err != nil || st.IsDir() {
+		return false
+	}
+	if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+		return false
+	}
+	return true
 }
 
 func isWindowsShimPath(p string) bool {
@@ -258,7 +264,7 @@ func FindOpenCodeBinary(home string, envLookup func(string) string, goos string)
 // findMimoBinary locates the Xiaomi MiMo CLI binary from MIMOCODE_BIN_PATH, PATH, or ~/.mimocode/bin.
 func findMimoBinary(home string) string {
 	if envBin := strings.TrimSpace(os.Getenv("MIMOCODE_BIN_PATH")); envBin != "" {
-		if st, err := os.Stat(envBin); err == nil && !st.IsDir() {
+		if fileExistsRegular(envBin) {
 			return envBin
 		}
 	}
@@ -282,7 +288,7 @@ func findMimoBinary(home string) string {
 		}
 	}
 	for _, cand := range candidates {
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+		if fileExistsRegular(cand) {
 			return cand
 		}
 	}

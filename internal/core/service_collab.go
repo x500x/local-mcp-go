@@ -274,6 +274,14 @@ func BuildWindowsPreLoginTaskXML(exePath, workDir string) string {
 
 // AutostartStatus reports whether the OS login or pre-login autostart entry is installed.
 func AutostartStatus() map[string]any {
+	if runtime.GOOS == "android" || isAndroidAppRuntime() {
+		return map[string]any{
+			"installed":         isAndroidAppRuntime(),
+			"preLoginInstalled": false,
+			"path":              "Android BootReceiver",
+			"platform":          "android",
+		}
+	}
 	p, err := autostartUnitPath()
 	if err != nil {
 		return map[string]any{"installed": false, "platform": runtime.GOOS}
@@ -304,6 +312,9 @@ func InstallAutostart(workDir string) (string, error) {
 
 // InstallAutostartWithOptions registers OS startup (login or pre-login headless boot).
 func InstallAutostartWithOptions(workDir string, opts AutostartOptions) (string, error) {
+	if runtime.GOOS == "android" || isAndroidAppRuntime() {
+		return "", fmt.Errorf("Android autostart is managed natively by the LocalMCP Android app (BootReceiver / KeepAlive); systemd is unsupported on Android")
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
@@ -438,6 +449,9 @@ func InstallAutostartWithOptions(workDir string, opts AutostartOptions) (string,
 
 // UninstallAutostart removes the OS login and pre-login autostart entries.
 func UninstallAutostart() (string, error) {
+	if runtime.GOOS == "android" || isAndroidAppRuntime() {
+		return "", fmt.Errorf("Android autostart is managed natively by the LocalMCP Android app (tap Stop in app to disable auto-start)")
+	}
 	p, err := autostartUnitPath()
 	if err != nil {
 		return "", err

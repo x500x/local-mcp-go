@@ -331,3 +331,19 @@ func TestDefaultSTUNServersAndUPnPHardening(t *testing.T) {
 	}
 }
 
+func TestParseAndroidEnvInterfaceIPs(t *testing.T) {
+	raw := `[
+		{"name":"lo","up":true,"loopback":true,"addrs":["127.0.0.1/8","::1/128"]},
+		{"name":"tun0","up":true,"loopback":false,"addrs":["198.18.0.1/16","10.99.0.2/24"]},
+		{"name":"wlan0","up":true,"loopback":false,"addrs":["fe80::1/64","2409:8a00::1/64","192.168.18.55/24"]},
+		{"name":"down0","up":false,"loopback":false,"addrs":["192.168.99.9/24"]}
+	]`
+	ips := parseAndroidEnvInterfaceIPs(raw)
+	if len(ips) != 3 {
+		t.Fatalf("expected 3 filtered IPs (physical v4, physical v6, virtual v4), got %v", ips)
+	}
+	if ips[0].String() != "192.168.18.55" || ips[1].String() != "2409:8a00::1" || ips[2].String() != "10.99.0.2" {
+		t.Fatalf("unexpected Android interface IP priority order: %v", ips)
+	}
+}
+

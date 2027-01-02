@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -414,32 +416,41 @@ func isVirtualInterfaceName(name string) bool {
 	return false
 }
 
-// LocalInterfaceIPs returns non-loopback, non-link-local, non-FakeIP unicast IPv4 and IPv6 addresses,
-// ordering physical LAN interfaces ahead of virtual adapters (VMware/VirtualBox/Hyper-V/WSL/Docker/VPN).
-func LocalInterfaceIPs() []net.IP {
-	ifaces, err := net.Interfaces()
-	if err != nil {
+type androidEnvInterfaceSpec struct {
+	Name     string   `json:"name"`
+	Up       bool     `json:"up"`
+	Loopback bool     `json:"loopback"`
+	Addrs    []string `json:"addrs"`
+}
+
+func parseAndroidEnvInterfaceIPs(rawJSON string) []net.IP {
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		return nil
+	}
+	var specs []androidEnvInterfaceSpec
+	if err := json.Unmarshal([]byte(trimmed), &specs); err != nil {
 		return nil
 	}
 	var physical, virtual []net.IP
 	seen := make(map[string]struct{})
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+	for _, spec := range specs {
+		if !spec.Up || spec.Loopback {
 			continue
 		}
-		isVirt := isVirtualInterfaceName(iface.Name)
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			var ip net.IP
-			switch v := a.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
+		isVirt := isVirtualInterfaceName(spec.Name)
+		for _, rawAddr := range spec.Addrs {
+			s := strings.TrimSpace(rawAddr)
+			if s == "" {
+				continue
 			}
+			if idx := strings.IndexByte(s, '/'); idx > 0 {
+				s = s[:idx]
+			}
+			if idx := strings.IndexByte(s, '%'); idx > 0 {
+				s = s[:idx]
+			}
+			ip := net.ParseIP(s)
 			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || IsFakeIP(ip) {
 				continue
 			}
@@ -466,4 +477,105 @@ func LocalInterfaceIPs() []net.IP {
 	sortIPv4First(physical)
 	sortIPv4First(virtual)
 	return append(physical, virtual...)
+}
+
+func probeOutboundLocalIPs() []net.IP {
+	var out []net.IP
+	seen := make(map[string]struct{})
+	for _, target := range []struct{ network, addr string }{
+		{"udp4", "8.8.8.8:53"},
+		{"udp4", "223.5.5.5:53"},
+		{"udp6", "[2001:4860:4860::8888]:53"},
+	} {
+		c, err := net.DialTimeout(target.network, target.addr, 500*time.Millisecond)
+		if err != nil {
+			continue
+		}
+		ua, ok := c.LocalAddr().(*net.UDPAddr)
+		_ = c.Close()
+		if !ok || ua.IP == nil {
+			continue
+		}
+		ip := ua.IP
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || IsFakeIP(ip) {
+			continue
+		}
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
+		key := ip.String()
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, ip)
+	}
+	return out
+}
+
+// LocalInterfaceIPs returns non-loopback, non-link-local, non-FakeIP unicast IPv4 and IPv6 addresses,
+// ordering physical LAN interfaces ahead of virtual adapters (VMware/VirtualBox/Hyper-V/WSL/Docker/VPN).
+// On Android 11+ where SELinux blocks net.Interfaces() (NETLINK_ROUTE), falls back to the
+// Android-injected interface snapshot (LOCALMCP_ANDROID_INTERFACES_JSON / LOCALMCP_ANDROID_INTERFACES)
+// and a kernel UDP route probe.
+func LocalInterfaceIPs() []net.IP {
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		var physical, virtual []net.IP
+		seen := make(map[string]struct{})
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			isVirt := isVirtualInterfaceName(iface.Name)
+			addrs, aerr := iface.Addrs()
+			if aerr != nil {
+				continue
+			}
+			for _, a := range addrs {
+				var ip net.IP
+				switch v := a.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || IsFakeIP(ip) {
+					continue
+				}
+				if v4 := ip.To4(); v4 != nil {
+					ip = v4
+				}
+				key := ip.String()
+				if _, ok := seen[key]; ok {
+					continue
+				}
+				seen[key] = struct{}{}
+				if isVirt {
+					virtual = append(virtual, ip)
+				} else {
+					physical = append(physical, ip)
+				}
+			}
+		}
+		sortIPv4First := func(ips []net.IP) {
+			sort.SliceStable(ips, func(i, j int) bool {
+				return (ips[i].To4() != nil) && (ips[j].To4() == nil)
+			})
+		}
+		sortIPv4First(physical)
+		sortIPv4First(virtual)
+		if merged := append(physical, virtual...); len(merged) > 0 {
+			return merged
+		}
+	}
+
+	rawJSON := strings.TrimSpace(os.Getenv("LOCALMCP_ANDROID_INTERFACES_JSON"))
+	if rawJSON == "" {
+		rawJSON = strings.TrimSpace(os.Getenv("LOCALMCP_ANDROID_INTERFACES"))
+	}
+	if envIPs := parseAndroidEnvInterfaceIPs(rawJSON); len(envIPs) > 0 {
+		return envIPs
+	}
+	return probeOutboundLocalIPs()
 }

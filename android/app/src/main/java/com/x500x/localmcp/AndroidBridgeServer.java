@@ -7,6 +7,7 @@ import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
+import android.os.Environment;
 import android.util.Base64;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -440,13 +441,39 @@ public class AndroidBridgeServer {
             argvList.add(cmdArr.optString(i, ""));
         }
         String[] argv = argvList.toArray(new String[0]);
-        String cwd = body.optString("cwd", "");
+        String cwd = sanitizeShizukuCwd(body.optString("cwd", ""));
         try {
             JSONObject res = ShizukuHelper.exec(argv, cwd, timeoutMs);
             writeJson(output, 200, res);
         } catch (Exception e) {
             writeJson(output, 500, new JSONObject().put("error", String.valueOf(e.getMessage())));
         }
+    }
+
+    // Non-root Shizuku (ADB shell uid 2000) cannot chdir into app-private data directories
+    // (/data/data/<pkg> or /data/user/<n>/<pkg>). Fall back to shared storage so shell commands
+    // do not fail immediately with chdir permission denied.
+    private String sanitizeShizukuCwd(String rawCwd) {
+        String cwd = rawCwd == null ? "" : rawCwd.trim();
+        if (cwd.isEmpty() || ShizukuHelper.getUid() == 0) {
+            return cwd;
+        }
+        try {
+            String canon = new File(cwd).getCanonicalPath();
+            String pkg = context.getPackageName();
+            String dataCanon = context.getApplicationInfo() != null && context.getApplicationInfo().dataDir != null
+                ? new File(context.getApplicationInfo().dataDir).getCanonicalPath()
+                : "";
+            boolean isPrivate = (!dataCanon.isEmpty() && (canon.equals(dataCanon) || canon.startsWith(dataCanon + File.separator)))
+                || canon.equals("/data/data/" + pkg)
+                || canon.startsWith("/data/data/" + pkg + File.separator)
+                || canon.contains("/data/user/") && (canon.endsWith("/" + pkg) || canon.contains("/" + pkg + File.separator));
+            if (isPrivate) {
+                File ext = Environment.getExternalStorageDirectory();
+                return ext != null ? ext.getAbsolutePath() : "";
+            }
+        } catch (Exception ignored) {}
+        return cwd;
     }
 
     private void handleInspect(OutputStream output, JSONObject body) throws Exception {
@@ -655,6 +682,18 @@ public class AndroidBridgeServer {
                 JSONObject shRes = ShizukuHelper.exec(new String[]{"input", "swipe", String.valueOf(x), String.valueOf(y), String.valueOf(endX), String.valueOf(endY), String.valueOf(dur)}, "", 10_000);
                 boolean ok = shRes.optInt("exitCode", -1) == 0;
                 return new ActOutcome(ok ? 200 : 500, new JSONObject().put("ok", ok).put("action", "swipe").put("x", x).put("y", y).put("endX", endX).put("endY", endY).put("via", "shizuku"));
+            }
+            if ("long_click".equals(action) && x >= 0 && y >= 0) {
+                int dur = durationMs > 0 ? Math.max(300, Math.min(3000, durationMs)) : 650;
+                JSONObject shRes = ShizukuHelper.exec(new String[]{"input", "swipe", String.valueOf(x), String.valueOf(y), String.valueOf(x), String.valueOf(y), String.valueOf(dur)}, "", 10_000);
+                boolean ok = shRes.optInt("exitCode", -1) == 0;
+                return new ActOutcome(ok ? 200 : 500, new JSONObject().put("ok", ok).put("action", "long_click").put("x", x).put("y", y).put("via", "shizuku"));
+            }
+            if (("type".equals(action) || "set_value".equals(action)) && !value.isEmpty()) {
+                String escaped = value.replace(" ", "%s");
+                JSONObject shRes = ShizukuHelper.exec(new String[]{"input", "text", escaped}, "", 10_000);
+                boolean ok = shRes.optInt("exitCode", -1) == 0;
+                return new ActOutcome(ok ? 200 : 500, new JSONObject().put("ok", ok).put("action", action).put("via", "shizuku"));
             }
             if ("back".equals(action) || "close".equals(action)) {
                 JSONObject shRes = ShizukuHelper.exec(new String[]{"input", "keyevent", "KEYCODE_BACK"}, "", 10_000);

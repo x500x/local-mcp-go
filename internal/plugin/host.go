@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -146,18 +148,43 @@ func lookupToolBinary(base string) string {
 		return p
 	}
 	home, _ := os.UserHomeDir()
-	candidates := []string{
-		filepath.Join(home, ".bun", "bin", base),
-		filepath.Join(home, ".volta", "bin", base),
-		filepath.Join(home, ".local", "share", "fnm", "aliases", "default", "bin", base),
-		filepath.Join("/opt/homebrew/bin", base),
-		filepath.Join("/usr/local/bin", base),
-		filepath.Join("/data/data/com.termux/files/usr/bin", base),
-		filepath.Join(`C:\Program Files\nodejs`, base+".exe"),
-		filepath.Join(`C:\Program Files\nodejs`, base+".cmd"),
+	inAndroidApp := strings.TrimSpace(os.Getenv("LOCALMCP_NATIVE_LIB_DIR")) != "" ||
+		strings.TrimSpace(os.Getenv("LOCALMCP_ANDROID_BRIDGE")) != ""
+	var candidates []string
+	if runtime.GOOS == "windows" {
+		if home != "" {
+			candidates = append(candidates,
+				filepath.Join(home, ".bun", "bin", base+".exe"),
+				filepath.Join(home, ".volta", "bin", base+".exe"),
+			)
+		}
+		candidates = append(candidates,
+			filepath.Join(`C:\Program Files\nodejs`, base+".exe"),
+			filepath.Join(`C:\Program Files\nodejs`, base+".cmd"),
+		)
+	} else {
+		if home != "" {
+			candidates = append(candidates,
+				filepath.Join(home, ".bun", "bin", base),
+				filepath.Join(home, ".volta", "bin", base),
+				filepath.Join(home, ".local", "share", "fnm", "aliases", "default", "bin", base),
+			)
+		}
+		candidates = append(candidates,
+			filepath.Join("/opt/homebrew/bin", base),
+			filepath.Join("/usr/local/bin", base),
+		)
+		// Only probe Termux's private prefix when running inside Termux itself;
+		// another Android app UID cannot execute /data/data/com.termux/... under SELinux.
+		if !inAndroidApp {
+			candidates = append(candidates, filepath.Join("/data/data/com.termux/files/usr/bin", base))
+		}
 	}
 	for _, c := range candidates {
 		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+				continue
+			}
 			return c
 		}
 	}

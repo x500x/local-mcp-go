@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -401,7 +402,33 @@ func managedBinDirs(artifactDir string) []string {
 }
 
 func isAndroidAppSandbox() bool {
-	return IsAndroidRuntime() && strings.TrimSpace(os.Getenv("LOCALMCP_NATIVE_LIB_DIR")) != ""
+	if strings.TrimSpace(os.Getenv("LOCALMCP_NATIVE_LIB_DIR")) != "" ||
+		strings.TrimSpace(os.Getenv("LOCALMCP_ANDROID_BRIDGE")) != "" {
+		return IsAndroidRuntime() || runtime.GOOS == "android"
+	}
+	if runtime.GOOS == "android" {
+		if exe, err := os.Executable(); err == nil && strings.HasPrefix(exe, "/data/app/") {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAndroidNativeLibDir() string {
+	if nativeDir := strings.TrimSpace(os.Getenv("LOCALMCP_NATIVE_LIB_DIR")); nativeDir != "" {
+		return nativeDir
+	}
+	if isAndroidAppSandbox() {
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil && resolved != "" {
+				exe = resolved
+			}
+			if dir := filepath.Dir(exe); dir != "" && dir != "." {
+				return dir
+			}
+		}
+	}
+	return ""
 }
 
 // ResolveTunnelBinary locates a tunnel client binary across managed artifact/upstream dirs,
@@ -409,7 +436,7 @@ func isAndroidAppSandbox() bool {
 func ResolveTunnelBinary(artifactDir, name string) string {
 	fileName := name + exeExt()
 	candidates := make([]string, 0, 16)
-	if nativeDir := strings.TrimSpace(os.Getenv("LOCALMCP_NATIVE_LIB_DIR")); nativeDir != "" {
+	if nativeDir := resolveAndroidNativeLibDir(); nativeDir != "" {
 		candidates = append(candidates,
 			filepath.Join(nativeDir, "lib"+name+".so"),
 			filepath.Join(nativeDir, fileName),
@@ -1215,7 +1242,20 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 		if err != nil {
 			return failStart(err)
 		}
-		toml, domain := BuildFRPCConfig(merged.FRPServer, merged.FRPPort, merged.FRPToken, merged.FRPDomain, st.Port)
+		frpServer := merged.FRPServer
+		frpTLSServerName := ""
+		frpDNSServer := ""
+		if IsAndroidRuntime() {
+			if resolvedIP, origHost := resolveFRPServerForAndroid(ctx, frpServer); resolvedIP != "" {
+				frpServer = resolvedIP
+				frpTLSServerName = origHost
+			}
+			frpDNSServer = pickAndroidDNSServerIP()
+		}
+		toml, domain := BuildFRPCConfig(frpServer, merged.FRPPort, merged.FRPToken, merged.FRPDomain, st.Port)
+		if frpTLSServerName != "" || frpDNSServer != "" {
+			toml = injectFRPCAndroidConfig(toml, frpTLSServerName, frpDNSServer)
+		}
 		tomlPath := filepath.Join(st.ArtifactDir, "frpc.toml")
 		_ = os.MkdirAll(filepath.Dir(tomlPath), 0o700)
 		if err := os.WriteFile(tomlPath, []byte(toml), 0o600); err != nil {
@@ -2167,6 +2207,65 @@ func BuildFRPCConfig(server string, port int, token, rawDomain string, localPort
 		server, port, token, proxyName, localPort, host, locationsLine,
 	)
 	return tomlContent, host + basePath
+}
+
+// resolveFRPServerForAndroid resolves a hostname FRP server via localmcp's Android-aware DNS
+// (with DoH fallback) so static linux-arm64 libfrpc.so does not fail on missing /etc/resolv.conf ([::1]:53).
+func resolveFRPServerForAndroid(ctx context.Context, rawServer string) (resolvedIP, origHost string) {
+	host := strings.TrimSpace(strings.Trim(rawServer, "[]"))
+	if host == "" || net.ParseIP(host) != nil {
+		return "", ""
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if addrs, err := net.DefaultResolver.LookupHost(rctx, host); err == nil {
+		for _, a := range addrs {
+			if ip := net.ParseIP(strings.TrimSpace(a)); ip != nil && !IsFakeIPAddress(a) {
+				if v4 := ip.To4(); v4 != nil {
+					return v4.String(), host
+				}
+			}
+		}
+		for _, a := range addrs {
+			if ip := net.ParseIP(strings.TrimSpace(a)); ip != nil && !IsFakeIPAddress(a) {
+				return ip.String(), host
+			}
+		}
+	}
+	if dohIPs, err := ResolvePublicIPv4ViaDoH(rctx, host); err == nil && len(dohIPs) > 0 {
+		return dohIPs[0], host
+	}
+	return "", ""
+}
+
+func pickAndroidDNSServerIP() string {
+	for _, srv := range resolveAndroidDNSServers() {
+		host, _, err := net.SplitHostPort(srv)
+		if err != nil {
+			host = srv
+		}
+		if ip := net.ParseIP(strings.Trim(strings.TrimSpace(host), "[]")); ip != nil && ip.To4() != nil {
+			return ip.To4().String()
+		}
+	}
+	return ""
+}
+
+func injectFRPCAndroidConfig(tomlContent, tlsServerName, dnsServerIP string) string {
+	var extra strings.Builder
+	if strings.TrimSpace(dnsServerIP) != "" {
+		fmt.Fprintf(&extra, "dnsServer = %q\n", strings.TrimSpace(dnsServerIP))
+	}
+	if strings.TrimSpace(tlsServerName) != "" {
+		fmt.Fprintf(&extra, "transport.tls.serverName = %q\n", strings.TrimSpace(tlsServerName))
+	}
+	if extra.Len() == 0 {
+		return tomlContent
+	}
+	if idx := strings.Index(tomlContent, "\n[[proxies]]"); idx >= 0 {
+		return tomlContent[:idx+1] + extra.String() + tomlContent[idx+1:]
+	}
+	return extra.String() + tomlContent
 }
 
 // formatTsfunnelExitHint translates cryptic Tailscale Funnel / Android 11+ netlink errors

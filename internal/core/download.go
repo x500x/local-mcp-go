@@ -1372,6 +1372,9 @@ func DownloadAndExtractZipWithFallback(ctx context.Context, opts DownloadOptions
 				_ = os.Remove(tmpPath)
 				return DownloadResult{}, err
 			}
+			if opts.ExpectBinary && runtime.GOOS != "windows" {
+				_ = os.Chmod(opts.DestPath, 0o755)
+			}
 			if opts.ExtractCompanionDLLs {
 				targetDir := filepath.Dir(f.Name)
 				destDir := filepath.Dir(opts.DestPath)
@@ -1464,6 +1467,9 @@ func DownloadAndExtractTarGzWithFallback(ctx context.Context, opts DownloadOptio
 		if err != nil {
 			return DownloadResult{}, err
 		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
 		if strings.EqualFold(filepath.Base(hdr.Name), targetBase) {
 			tmpPath := randomTempPath(opts.DestPath)
 			out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
@@ -1485,6 +1491,9 @@ func DownloadAndExtractTarGzWithFallback(ctx context.Context, opts DownloadOptio
 			if err := os.Rename(tmpPath, opts.DestPath); err != nil {
 				_ = os.Remove(tmpPath)
 				return DownloadResult{}, err
+			}
+			if opts.ExpectBinary && runtime.GOOS != "windows" {
+				_ = os.Chmod(opts.DestPath, 0o755)
 			}
 			return DownloadResult{Source: res.Source, Bytes: n, SHA256: sumHex}, nil
 		}

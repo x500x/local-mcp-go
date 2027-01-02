@@ -350,6 +350,22 @@ func TestResolveTunnelBinaryPrefersNativeLibDirForTsfunnel(t *testing.T) {
 	if got := ResolveTunnelBinary(artDir, "localmcp-tsfunnel"); got != legacyBin {
 		t.Fatalf("expected native liblocalmcp-tsfunnel.so %q, got %q", legacyBin, got)
 	}
+
+	// ELF validation must apply on Android as well as Linux.
+	badELF := filepath.Join(artDir, "bad-elf")
+	if err := os.WriteFile(badELF, []byte("not-an-elf-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBinaryFileMagicForOS(badELF, "android"); err == nil {
+		t.Fatalf("expected ELF magic validation failure on android")
+	}
+	goodELF := filepath.Join(artDir, "good-elf")
+	if err := os.WriteFile(goodELF, []byte{0x7f, 'E', 'L', 'F', 2, 1, 1, 0}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBinaryFileMagicForOS(goodELF, "android"); err != nil {
+		t.Fatalf("expected valid ELF magic on android, got %v", err)
+	}
 }
 
 func TestDetectTunnelProvidersSSHAlwaysAvailable(t *testing.T) {

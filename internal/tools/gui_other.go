@@ -135,6 +135,59 @@ func parseHyprctlCursorPos(raw string) (int, int, bool) {
 	return 0, 0, false
 }
 
+func androidKeyActPayload(keys []string) (map[string]any, error) {
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("keys must be non-empty")
+	}
+	primary := ""
+	for _, k := range keys {
+		up := strings.ToUpper(strings.TrimSpace(k))
+		switch up {
+		case "CTRL", "CONTROL", "ALT", "OPTION", "SHIFT":
+			continue
+		default:
+			primary = up
+		}
+	}
+	if primary == "" {
+		primary = strings.ToUpper(strings.TrimSpace(keys[len(keys)-1]))
+	}
+	switch primary {
+	case "BACK", "ESC", "ESCAPE":
+		return map[string]any{"action": "back"}, nil
+	case "HOME", "META", "WIN", "CMD", "COMMAND", "SUPER":
+		return map[string]any{"action": "home"}, nil
+	case "RECENTS", "OVERVIEW", "APP_SWITCH":
+		return map[string]any{"action": "recents"}, nil
+	case "NOTIFICATIONS":
+		return map[string]any{"action": "notifications"}, nil
+	case "ENTER", "RETURN":
+		return map[string]any{"action": "keyevent", "value": "KEYCODE_ENTER"}, nil
+	case "BACKSPACE", "DEL":
+		return map[string]any{"action": "keyevent", "value": "KEYCODE_DEL"}, nil
+	case "DELETE":
+		return map[string]any{"action": "keyevent", "value": "KEYCODE_FORWARD_DEL"}, nil
+	case "TAB":
+		return map[string]any{"action": "keyevent", "value": "KEYCODE_TAB"}, nil
+	case "SPACE":
+		return map[string]any{"action": "keyevent", "value": "KEYCODE_SPACE"}, nil
+	case "UP":
+		return map[string]any{"action": "keyevent", "value": "KEYCODE_DPAD_UP"}, nil
+	case "DOWN":
+		return map[string]any{"action": "keyevent", "value": "KEYCODE_DPAD_DOWN"}, nil
+	case "LEFT":
+		return map[string]any{"action": "keyevent", "value": "KEYCODE_DPAD_LEFT"}, nil
+	case "RIGHT":
+		return map[string]any{"action": "keyevent", "value": "KEYCODE_DPAD_RIGHT"}, nil
+	default:
+		val := primary
+		if !strings.HasPrefix(val, "KEYCODE_") && len(val) == 1 && ((val[0] >= 'A' && val[0] <= 'Z') || (val[0] >= '0' && val[0] <= '9')) {
+			val = "KEYCODE_" + val
+		}
+		return map[string]any{"action": "keyevent", "value": val}, nil
+	}
+}
+
 func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []ToolDef {
 	return []ToolDef{
 		{
@@ -303,6 +356,27 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 				if clicks > 3 {
 					clicks = 3
 				}
+				if androidBridgeURL() != "" {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					var payload map[string]any
+					if btn == "right" {
+						payload = map[string]any{"action": "long_click", "x": x, "y": y}
+					} else if clicks > 1 {
+						steps := make([]map[string]any, 0, clicks)
+						for i := 0; i < clicks; i++ {
+							steps = append(steps, map[string]any{"action": "click", "x": x, "y": y})
+						}
+						payload = map[string]any{"steps": steps, "delay_ms": 80}
+					} else {
+						payload = map[string]any{"action": "click", "x": x, "y": y}
+					}
+					res, err := callAndroidBridgeJSON(ctx, "/act", payload)
+					if err != nil {
+						return core.ErrorResult(err)
+					}
+					return core.JSONResult(res)
+				}
 				switch runtime.GOOS {
 				case "darwin":
 					if err := RequireMacDesktop(); err != nil {
@@ -376,6 +450,19 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 				keys := strSliceArg(args, "keys")
 				if len(keys) == 0 {
 					return core.ErrorResult(fmt.Errorf("keys must be non-empty"))
+				}
+				if androidBridgeURL() != "" {
+					payload, perr := androidKeyActPayload(keys)
+					if perr != nil {
+						return core.ErrorResult(perr)
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					res, err := callAndroidBridgeJSON(ctx, "/act", payload)
+					if err != nil {
+						return core.ErrorResult(err)
+					}
+					return core.JSONResult(res)
 				}
 				switch runtime.GOOS {
 				case "darwin":
@@ -483,6 +570,18 @@ func buildWindowsGuiTools(cfg *core.RuntimeConfig, auth *core.AuthService) []Too
 					return core.ErrorResult(err)
 				}
 				text := strArg(args, "text")
+				if androidBridgeURL() != "" {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					res, err := callAndroidBridgeJSON(ctx, "/act", map[string]any{
+						"action": "type",
+						"value":  text,
+					})
+					if err != nil {
+						return core.ErrorResult(err)
+					}
+					return core.JSONResult(res)
+				}
 				switch runtime.GOOS {
 				case "darwin":
 					if err := RequireMacDesktop(); err != nil {

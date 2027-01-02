@@ -148,6 +148,15 @@ func TestTsfunnelCertReadyAndRetryDelay(t *testing.T) {
 	if !ok || evErr.Event != "error" || evErr.Code != "https_disabled" {
 		t.Fatalf("expected error event, got ok=%v ev=%+v", ok, evErr)
 	}
+
+	rawToml, _ := BuildFRPCConfig("1.2.3.4", 7000, "tok", "mcp.example.com", 8787)
+	injected := injectFRPCAndroidConfig(rawToml, "frp.example.com", "223.5.5.5")
+	if !strings.Contains(injected, `dnsServer = "223.5.5.5"`) || !strings.Contains(injected, `transport.tls.serverName = "frp.example.com"`) {
+		t.Fatalf("expected Android FRP DNS/TLS fields injected, got:\n%s", injected)
+	}
+	if strings.Index(injected, "dnsServer") > strings.Index(injected, "[[proxies]]") {
+		t.Fatalf("expected dnsServer placed in top-level TOML section before [[proxies]]:\n%s", injected)
+	}
 	if d := tunnelRetryDelay(0); d != 5*time.Second {
 		t.Fatalf("attempt 0 delay = %v, want 5s", d)
 	}

@@ -63,3 +63,21 @@ func TestResolveAndroidDNSServersPrefersEnvAndTermuxPrefix(t *testing.T) {
 		t.Fatalf("unexpected priority order: %v", got)
 	}
 }
+
+func TestResolveAndroidDNSServersReadsDefaultGatewayEnv(t *testing.T) {
+	t.Setenv("LOCALMCP_DNS_SERVERS", "")
+	t.Setenv("LOCALMCP_NATIVE_LIB_DIR", "/data/app/test/lib/arm64")
+	t.Setenv("LOCALMCP_ANDROID_DEFAULT_GATEWAY", "192.168.50.1")
+
+	got := resolveAndroidDNSServers()
+	found := false
+	for _, s := range got {
+		if s == "192.168.50.1:53" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected Android default gateway DNS 192.168.50.1:53 in %v", got)
+	}
+}

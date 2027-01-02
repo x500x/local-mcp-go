@@ -25,3 +25,17 @@ func TestBuildWindowsPreLoginTaskXML(t *testing.T) {
 		}
 	}
 }
+
+func TestAutostartAndroidDoesNotFallBackToSystemd(t *testing.T) {
+	t.Setenv("LOCALMCP_NATIVE_LIB_DIR", "/data/app/test/lib/arm64")
+	st := AutostartStatus()
+	if st["platform"] != "android" || st["path"] != "Android BootReceiver" {
+		t.Fatalf("unexpected Android autostart status: %+v", st)
+	}
+	if _, err := InstallAutostartWithOptions(t.TempDir(), AutostartOptions{}); err == nil || !strings.Contains(err.Error(), "Android") {
+		t.Fatalf("expected Android autostart guidance error, got %v", err)
+	}
+	if _, err := UninstallAutostart(); err == nil || !strings.Contains(err.Error(), "Android") {
+		t.Fatalf("expected Android uninstall guidance error, got %v", err)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -343,14 +344,27 @@ func soapRequest(ctx context.Context, ctrlURL, soapAction, body string) ([]byte,
 	return data, nil
 }
 
-// mapNATPMP implements RFC 6886 NAT-PMP UDP mapping against common /24 gateway (.1).
+// mapNATPMP implements RFC 6886 NAT-PMP UDP mapping against the detected default gateway
+// (preferring Android-injected default gateway env when available, falling back to /24 .1).
 func mapNATPMP(ctx context.Context, port int, lease int) (*PortMapping, error) {
-	localIPStr := pickPrimaryLANIPv4()
-	ip := net.ParseIP(localIPStr).To4()
-	if ip == nil {
-		return nil, errors.New("no LAN IPv4")
+	var gwIP net.IP
+	for _, key := range []string{"LOCALMCP_ANDROID_DEFAULT_GATEWAY", "LOCALMCP_ANDROID_DEFAULT_GW"} {
+		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+			if parsed := net.ParseIP(raw).To4(); parsed != nil && parsed.IsPrivate() {
+				gwIP = parsed
+				break
+			}
+		}
 	}
-	gw := &net.UDPAddr{IP: net.IPv4(ip[0], ip[1], ip[2], 1), Port: 5351}
+	if gwIP == nil {
+		localIPStr := pickPrimaryLANIPv4()
+		ip := net.ParseIP(localIPStr).To4()
+		if ip == nil {
+			return nil, errors.New("no LAN IPv4")
+		}
+		gwIP = net.IPv4(ip[0], ip[1], ip[2], 1)
+	}
+	gw := &net.UDPAddr{IP: gwIP, Port: 5351}
 	conn, err := net.DialUDP("udp4", nil, gw)
 	if err != nil {
 		return nil, err

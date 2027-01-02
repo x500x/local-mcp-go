@@ -79,7 +79,7 @@ func ResolveCommandPath(command string) (string, error) {
 	}
 	if cached, ok := resolvedCmdCache.Load(strings.ToLower(cmd)); ok {
 		if p, _ := cached.(string); p != "" {
-			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			if st, err := os.Stat(p); err == nil && !st.IsDir() && (runtime.GOOS == "windows" || st.Mode()&0o111 != 0) {
 				return p, nil
 			}
 		}
@@ -121,7 +121,7 @@ func ResolveCommandPath(command string) (string, error) {
 		)
 		for _, d := range dirs {
 			cand := filepath.Join(d, cmd)
-			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
 				resolvedCmdCache.Store(strings.ToLower(cmd), cand)
 				return cand, nil
 			}

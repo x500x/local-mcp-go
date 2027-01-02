@@ -62,10 +62,11 @@ func StartTunnel(parent context.Context, cfg TunnelConfig) (*TunnelHandle, error
 	if mode == "" || mode == "local" {
 		return &TunnelHandle{Mode: "local"}, nil
 	}
+	artifactDir := filepath.Join(cfg.WorkDir, ".mcp-artifacts")
 	if mode == "auto" {
-		if _, err := exec.LookPath("cloudflared"); err == nil {
+		if core.ResolveTunnelBinary(artifactDir, "cloudflared") != "" {
 			mode = "cloudflare_quick"
-		} else if _, err := exec.LookPath("ssh"); err == nil {
+		} else if core.ResolveTunnelBinary(artifactDir, "ssh") != "" {
 			mode = "localhost_run"
 		} else {
 			return &TunnelHandle{Mode: "local"}, nil
@@ -78,18 +79,18 @@ func StartTunnel(parent context.Context, cfg TunnelConfig) (*TunnelHandle, error
 
 	switch mode {
 	case "cloudflare_quick":
-		bin, err := exec.LookPath("cloudflared")
-		if err != nil {
+		bin := core.ResolveTunnelBinary(artifactDir, "cloudflared")
+		if bin == "" {
 			cancel()
-			return nil, fmt.Errorf("cloudflared not found in PATH")
+			return nil, fmt.Errorf("cloudflared not found in PATH or bundled native libs")
 		}
 		cmd = exec.CommandContext(ctx, bin, "tunnel", "--url", fmt.Sprintf("http://127.0.0.1:%d", cfg.LocalPort), "--no-autoupdate")
 
 	case "cloudflare_auth":
-		bin := core.ResolveTunnelBinary(filepath.Join(cfg.WorkDir, ".mcp-artifacts"), "cloudflared")
+		bin := core.ResolveTunnelBinary(artifactDir, "cloudflared")
 		if bin == "" {
 			cancel()
-			return nil, fmt.Errorf("cloudflared not found in PATH")
+			return nil, fmt.Errorf("cloudflared not found in PATH or bundled native libs")
 		}
 		token := core.NormalizeCloudflareToken(cfg.CFToken)
 		host := core.NormalizeCloudflareHostname(cfg.CFHostname)
@@ -102,17 +103,17 @@ func StartTunnel(parent context.Context, cfg TunnelConfig) (*TunnelHandle, error
 		fixedURL = "https://" + host
 
 	case "frp_custom":
-		bin, err := exec.LookPath("frpc")
-		if err != nil {
+		bin := core.ResolveTunnelBinary(artifactDir, "frpc")
+		if bin == "" {
 			cancel()
-			return nil, fmt.Errorf("frpc not found in PATH")
+			return nil, fmt.Errorf("frpc not found in PATH or bundled native libs")
 		}
 		if cfg.FRPServer == "" || cfg.FRPDomain == "" {
 			cancel()
 			return nil, fmt.Errorf("frp_custom requires --frp-server and --frp-domain")
 		}
 		ini, domain := core.BuildFRPCConfig(cfg.FRPServer, cfg.FRPPort, cfg.FRPToken, cfg.FRPDomain, cfg.LocalPort)
-		iniPath := filepath.Join(cfg.WorkDir, ".mcp-artifacts", "frpc.toml")
+		iniPath := filepath.Join(artifactDir, "frpc.toml")
 		_ = os.MkdirAll(filepath.Dir(iniPath), 0o700)
 		if err := os.WriteFile(iniPath, []byte(ini), 0o600); err != nil {
 			cancel()
@@ -122,28 +123,41 @@ func StartTunnel(parent context.Context, cfg TunnelConfig) (*TunnelHandle, error
 		fixedURL = "https://" + domain
 
 	case "tunnl_gg":
-		bin, err := exec.LookPath("ssh")
-		if err != nil {
+		bin := core.ResolveTunnelBinary(artifactDir, "ssh")
+		if bin == "" {
 			cancel()
 			return nil, fmt.Errorf("ssh not found in PATH")
 		}
 		cmd = exec.CommandContext(ctx, bin, "-o", "StrictHostKeyChecking=no", "-o", "ServerAliveInterval=30", "-R", fmt.Sprintf("80:127.0.0.1:%d", cfg.LocalPort), "proxy.tunnl.gg")
 
 	case "localhost_run":
-		bin, err := exec.LookPath("ssh")
-		if err != nil {
+		bin := core.ResolveTunnelBinary(artifactDir, "ssh")
+		if bin == "" {
 			cancel()
 			return nil, fmt.Errorf("ssh not found in PATH")
 		}
 		cmd = exec.CommandContext(ctx, bin, "-o", "StrictHostKeyChecking=no", "-o", "ServerAliveInterval=30", "-R", fmt.Sprintf("80:127.0.0.1:%d", cfg.LocalPort), "nokey@localhost.run")
 
 	case "tailscale_funnel":
-		bin, err := exec.LookPath("tailscale")
+		bin, isStandalone, err := core.EnsureTailscaleOrTsfunnel(ctx, artifactDir)
 		if err != nil {
 			cancel()
-			return nil, fmt.Errorf("tailscale not found in PATH")
+			return nil, err
 		}
-		cmd = exec.CommandContext(ctx, bin, "funnel", fmt.Sprintf("%d", cfg.LocalPort))
+		if isStandalone {
+			host := strings.TrimSpace(cfg.TSHostname)
+			if host == "" {
+				host = "localmcp"
+			}
+			stateDir := filepath.Join(artifactDir, "tsfunnel-state")
+			_ = os.MkdirAll(stateDir, 0o700)
+			cmd = exec.CommandContext(ctx, bin, "--hostname", host, "--state-dir", stateDir, "--target", fmt.Sprintf("http://127.0.0.1:%d", cfg.LocalPort), "--retry-interval", "3s")
+			if strings.TrimSpace(cfg.TSAuthKey) != "" {
+				cmd.Env = append(os.Environ(), "TS_AUTHKEY="+strings.TrimSpace(cfg.TSAuthKey))
+			}
+		} else {
+			cmd = exec.CommandContext(ctx, bin, "funnel", fmt.Sprintf("%d", cfg.LocalPort))
+		}
 
 	default:
 		cancel()

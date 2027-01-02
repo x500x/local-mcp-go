@@ -24,3 +24,18 @@ func TestBuildWtypeKeyArgsAndHyprctlCursorPos(t *testing.T) {
 		t.Fatalf("parseHyprctlCursorPos text = (%d, %d, %v)", x, y, ok)
 	}
 }
+
+func TestAndroidKeyActPayload(t *testing.T) {
+	back, err := androidKeyActPayload([]string{"ESC"})
+	if err != nil || back["action"] != "back" {
+		t.Fatalf("expected back action for ESC, got %+v err=%v", back, err)
+	}
+	enter, err := androidKeyActPayload([]string{"ENTER"})
+	if err != nil || enter["action"] != "keyevent" || enter["value"] != "KEYCODE_ENTER" {
+		t.Fatalf("expected KEYCODE_ENTER, got %+v err=%v", enter, err)
+	}
+	del, err := androidKeyActPayload([]string{"BACKSPACE"})
+	if err != nil || del["action"] != "keyevent" || del["value"] != "KEYCODE_DEL" {
+		t.Fatalf("expected KEYCODE_DEL, got %+v err=%v", del, err)
+	}
+}

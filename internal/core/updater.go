@@ -633,9 +633,9 @@ func validateBinaryMagic(data []byte) error {
 		if data[0] != 'M' || data[1] != 'Z' {
 			return fmt.Errorf("invalid Windows PE executable header")
 		}
-	case "linux":
+	case "linux", "android":
 		if data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' {
-			return fmt.Errorf("invalid Linux ELF executable header")
+			return fmt.Errorf("invalid Linux/Android ELF executable header")
 		}
 	case "darwin":
 		isMachO := (data[0] == 0xcf && data[1] == 0xfa && data[2] == 0xed && data[3] == 0xfe) ||
@@ -941,6 +941,9 @@ func extractZipArchive(ctx context.Context, zipPath, destDir string) error {
 		if closeErr != nil {
 			return closeErr
 		}
+		if runtime.GOOS != "windows" {
+			_ = os.Chmod(target, mode)
+		}
 	}
 	return nil
 }
@@ -1033,9 +1036,9 @@ func validateBinaryFileMagicForOS(binPath, goos string) error {
 		if data[0] != 'M' || data[1] != 'Z' {
 			return fmt.Errorf("invalid Windows PE executable header")
 		}
-	case "linux":
+	case "linux", "android":
 		if data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' {
-			return fmt.Errorf("invalid Linux ELF executable header")
+			return fmt.Errorf("invalid Linux/Android ELF executable header")
 		}
 	case "darwin":
 		isMachO := (data[0] == 0xcf && data[1] == 0xfa && data[2] == 0xed && data[3] == 0xfe) ||

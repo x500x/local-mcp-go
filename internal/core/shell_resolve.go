@@ -161,12 +161,12 @@ func ResolveShell(requested, defaultShell string) ShellChoice {
 		return ShellChoice{Name: "cmd", Executable: "cmd.exe", Available: true}
 	}
 
-	// Unix / macOS
+	// Unix / macOS / Android
 	order := []string{mode}
 	if mode == "auto" || mode == "gitbash" {
 		order = []string{"zsh", "bash", "sh"}
 		if sh := os.Getenv("SHELL"); sh != "" {
-			if st, err := os.Stat(sh); err == nil && !st.IsDir() {
+			if st, err := os.Stat(sh); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
 				return ShellChoice{Name: filepath.Base(sh), Executable: sh, Available: true}
 			}
 		}
@@ -176,8 +176,8 @@ func ResolveShell(requested, defaultShell string) ShellChoice {
 			return ShellChoice{Name: name, Executable: p, Available: true}
 		}
 	}
-	if _, err := os.Stat("/bin/sh"); err != nil {
-		if _, err2 := os.Stat("/system/bin/sh"); err2 == nil {
+	if st, err := os.Stat("/bin/sh"); err != nil || st.IsDir() || st.Mode()&0o111 == 0 {
+		if st2, err2 := os.Stat("/system/bin/sh"); err2 == nil && !st2.IsDir() && st2.Mode()&0o111 != 0 {
 			return ShellChoice{Name: "sh", Executable: "/system/bin/sh", Available: true}
 		}
 	}
