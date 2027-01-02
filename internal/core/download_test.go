@@ -304,6 +304,54 @@ func TestResolveTunnelBinaryPrefersNativeLibDirForFrpc(t *testing.T) {
 	}
 }
 
+func TestResolveTunnelBinaryPrefersNativeLibDirForTsfunnel(t *testing.T) {
+	nativeDir := t.TempDir()
+	artDir := t.TempDir()
+	t.Setenv("LOCALMCP_NATIVE_LIB_DIR", nativeDir)
+	t.Setenv("ANDROID_ROOT", "/system")
+
+	// Without bundled libtsfunnel.so, Android sandbox must fail with W^X guidance
+	// and must ignore binaries placed in writable artifactDir/bin.
+	artBin := filepath.Join(artDir, "bin", "localmcp-tsfunnel"+exeExt())
+	if err := os.MkdirAll(filepath.Dir(artBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artBin, fakePlatformBinary(2048), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveTunnelBinary(artDir, "localmcp-tsfunnel"); got != "" {
+		t.Fatalf("expected empty resolution in Android sandbox without bundled lib, got %q", got)
+	}
+	if _, _, err := EnsureTailscaleOrTsfunnel(context.Background(), artDir); err == nil {
+		t.Fatalf("expected Android W^X error when libtsfunnel.so is not bundled")
+	}
+
+	// Once libtsfunnel.so is bundled in nativeLibraryDir, resolver and ensure helper must pick it.
+	nativeBin := filepath.Join(nativeDir, "libtsfunnel.so")
+	if err := os.WriteFile(nativeBin, fakePlatformBinary(2048), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveTunnelBinary(artDir, "localmcp-tsfunnel"); got != nativeBin {
+		t.Fatalf("expected native libtsfunnel.so %q, got %q", nativeBin, got)
+	}
+	gotBin, isStandalone, err := EnsureTailscaleOrTsfunnel(context.Background(), artDir)
+	if err != nil {
+		t.Fatalf("EnsureTailscaleOrTsfunnel failed: %v", err)
+	}
+	if !isStandalone || gotBin != nativeBin {
+		t.Fatalf("expected standalone %q, got bin=%q standalone=%v", nativeBin, gotBin, isStandalone)
+	}
+
+	// Legacy liblocalmcp-tsfunnel.so name also takes precedence when present.
+	legacyBin := filepath.Join(nativeDir, "liblocalmcp-tsfunnel.so")
+	if err := os.WriteFile(legacyBin, fakePlatformBinary(2048), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveTunnelBinary(artDir, "localmcp-tsfunnel"); got != legacyBin {
+		t.Fatalf("expected native liblocalmcp-tsfunnel.so %q, got %q", legacyBin, got)
+	}
+}
+
 func TestDetectTunnelProvidersSSHAlwaysAvailable(t *testing.T) {
 	providers := DetectTunnelProviders(t.TempDir())
 	found := map[string]TunnelProviderInfo{}

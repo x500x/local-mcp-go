@@ -408,12 +408,18 @@ func isAndroidAppSandbox() bool {
 // standard OS install paths, and PATH.
 func ResolveTunnelBinary(artifactDir, name string) string {
 	fileName := name + exeExt()
-	candidates := make([]string, 0, 14)
+	candidates := make([]string, 0, 16)
 	if nativeDir := strings.TrimSpace(os.Getenv("LOCALMCP_NATIVE_LIB_DIR")); nativeDir != "" {
 		candidates = append(candidates,
 			filepath.Join(nativeDir, "lib"+name+".so"),
 			filepath.Join(nativeDir, fileName),
 		)
+		if name == "localmcp-tsfunnel" {
+			candidates = append(candidates,
+				filepath.Join(nativeDir, "libtsfunnel.so"),
+				filepath.Join(nativeDir, "tsfunnel"+exeExt()),
+			)
+		}
 	}
 	// On Android 10+ (API 29+), SELinux W^X blocks execve() from app data dirs
 	// (/data/data/<pkg>/files/...). Skip managedBinDirs inside the APK sandbox
@@ -454,6 +460,9 @@ func ResolveTunnelBinary(artifactDir, name string) string {
 	}
 	for _, c := range candidates {
 		if st, err := os.Stat(c); err == nil && !st.IsDir() && st.Size() >= 1024 {
+			if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+				continue
+			}
 			return c
 		}
 	}
@@ -599,14 +608,17 @@ func EnsureTailscaleOrTsfunnel(ctx context.Context, artifactDir string) (string,
 }
 
 func ensureTailscaleOrTsfunnel(ctx context.Context, artifactDir string, onProgress func(DownloadProgress)) (string, bool, error) {
+	if isAndroidAppSandbox() {
+		if p := ResolveTunnelBinary(artifactDir, "localmcp-tsfunnel"); p != "" {
+			return p, true, nil
+		}
+		return "", true, fmt.Errorf(i18n.T("tunnel.err.android_wx_not_bundled"), "localmcp-tsfunnel")
+	}
 	if p := ResolveTunnelBinary(artifactDir, "tailscale"); p != "" {
 		return p, false, nil
 	}
 	if p := ResolveTunnelBinary(artifactDir, "localmcp-tsfunnel"); p != "" {
 		return p, true, nil
-	}
-	if isAndroidAppSandbox() {
-		return "", true, fmt.Errorf(i18n.T("tunnel.err.android_wx_not_bundled"), "localmcp-tsfunnel")
 	}
 	a := "x64"
 	if runtime.GOARCH == "arm64" {
@@ -621,7 +633,7 @@ func ensureTailscaleOrTsfunnel(ctx context.Context, artifactDir string, onProgre
 	default:
 		asset = fmt.Sprintf("localmcp-tsfunnel-linux-%s", a)
 	}
-	u := "https://github.com/ssesweb/local-mcp/releases/latest/download/" + asset
+	u := "https://github.com/ssesweb/local-mcp/releases/download/tsfunnel-v1/" + asset
 	dest := targetBinPath(artifactDir, "localmcp-tsfunnel")
 	partPath := filepath.Join(filepath.Dir(dest), ".localmcp-tsfunnel.part")
 	if _, err := DownloadFileWithFallback(ctx, DownloadOptions{
@@ -712,9 +724,14 @@ func DetectTunnelProviders(artifactDir ...string) []TunnelProviderInfo {
 	cfPath := ResolveTunnelBinary(art, "cloudflared")
 	sshPath := ResolveTunnelBinary(art, "ssh")
 	frpPath := ResolveTunnelBinary(art, "frpc")
-	tsPath := ResolveTunnelBinary(art, "tailscale")
-	if tsPath == "" {
+	tsPath := ""
+	if isAndroidAppSandbox() {
 		tsPath = ResolveTunnelBinary(art, "localmcp-tsfunnel")
+	} else {
+		tsPath = ResolveTunnelBinary(art, "tailscale")
+		if tsPath == "" {
+			tsPath = ResolveTunnelBinary(art, "localmcp-tsfunnel")
+		}
 	}
 
 	sshAutoDownload := sshPath == "" && runtime.GOOS == "windows" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64")
@@ -1359,7 +1376,44 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 		}
 		record(line)
 		LogDebug("tunnel:"+resolved, "%s", line)
-		if isTsfunnelCertReadyEvent(line) {
+		if resolved == "tailscale_funnel" {
+			if ev, ok := parseTsfunnelEvent(line); ok {
+				switch ev.Event {
+				case "cert_ready":
+					m.mu.Lock()
+					if m.certReadyCh != nil {
+						select {
+						case <-m.certReadyCh:
+						default:
+							close(m.certReadyCh)
+						}
+					}
+					m.mu.Unlock()
+				case "auth_url":
+					if ev.URL != "" {
+						m.setActiveWarningForGen(myGen, "Tailscale auth required: "+ev.URL)
+					}
+				case "error":
+					if ev.Code == "https_disabled" || ev.Code == "funnel_disabled" {
+						msg := strings.TrimSpace(ev.Message)
+						if hint := formatTsfunnelExitHint(msg); hint != "" {
+							if msg != "" {
+								msg += " | " + hint
+							} else {
+								msg = hint
+							}
+						}
+						if msg != "" {
+							m.setActiveWarningForGen(myGen, msg)
+						}
+					}
+				case "cert_error":
+					if strings.TrimSpace(ev.Message) != "" {
+						m.setActiveWarningForGen(myGen, "Tailscale TLS cert error: "+strings.TrimSpace(ev.Message))
+					}
+				}
+			}
+		} else if isTsfunnelCertReadyEvent(line) {
 			m.mu.Lock()
 			if m.certReadyCh != nil {
 				select {
@@ -1586,7 +1640,11 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 				}
 				timeoutErr = fmt.Errorf("%s", m.lastError)
 			} else {
-				m.lastError = i18n.T("tunnel.err.timeout")
+				if resolved == "tailscale_funnel" && m.warning != "" {
+					m.lastError = m.warning
+				} else {
+					m.lastError = i18n.T("tunnel.err.timeout")
+				}
 				if mode == "auto" {
 					m.stopLocked()
 					m.status = "error"
@@ -1909,6 +1967,19 @@ func (m *TunnelManager) setWarningForGen(gen uint64, msg string) {
 	m.mu.Lock()
 	applied := false
 	if m.gen == gen && m.status == "connected" && m.warning != msg {
+		m.warning = msg
+		applied = true
+	}
+	m.mu.Unlock()
+	if applied && msg != "" {
+		LogWarn("tunnel", "%s", msg)
+	}
+}
+
+func (m *TunnelManager) setActiveWarningForGen(gen uint64, msg string) {
+	m.mu.Lock()
+	applied := false
+	if m.gen == gen && (m.status == "connecting" || m.status == "connected") && m.warning != msg {
 		m.warning = msg
 		applied = true
 	}

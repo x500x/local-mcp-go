@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -1012,6 +1013,9 @@ func DownloadFileWithFallback(ctx context.Context, opts DownloadOptions) (Downlo
 		if err := os.Rename(partPath, opts.DestPath); err != nil {
 			_ = os.Remove(partPath)
 			return DownloadResult{}, false, err
+		}
+		if opts.ExpectBinary && runtime.GOOS != "windows" {
+			_ = os.Chmod(opts.DestPath, 0o755)
 		}
 		if cand.URL != "" {
 			rememberDownloadSource(cand)

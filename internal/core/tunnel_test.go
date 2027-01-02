@@ -140,6 +140,14 @@ func TestTsfunnelCertReadyAndRetryDelay(t *testing.T) {
 	if isTsfunnelCertReadyEvent(`{"event":"ready","url":"https://demo.tail123.ts.net"}`) {
 		t.Fatalf("non cert_ready event should not match")
 	}
+	ev, ok := parseTsfunnelEvent(`{"event":"auth_url","url":"https://login.tailscale.com/a/abc123"}`)
+	if !ok || ev.Event != "auth_url" || ev.URL != "https://login.tailscale.com/a/abc123" {
+		t.Fatalf("expected auth_url event, got ok=%v ev=%+v", ok, ev)
+	}
+	evErr, ok := parseTsfunnelEvent(`{"event":"error","code":"https_disabled","message":"MagicDNS must be enabled"}`)
+	if !ok || evErr.Event != "error" || evErr.Code != "https_disabled" {
+		t.Fatalf("expected error event, got ok=%v ev=%+v", ok, evErr)
+	}
 	if d := tunnelRetryDelay(0); d != 5*time.Second {
 		t.Fatalf("attempt 0 delay = %v, want 5s", d)
 	}

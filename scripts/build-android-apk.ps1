@@ -39,15 +39,26 @@ function Download-WithMirrorFallback {
     throw "Failed to download $Url from all direct and mirror sources"
 }
 
-Write-Host "1/4 Building Go core for android/arm64 (zero CGo)..."
+Write-Host "1/5 Building Go core for android/arm64 (zero CGo)..."
 $env:CGO_ENABLED = "0"
 $env:GOOS = "android"
 $env:GOARCH = "arm64"
 New-Item -ItemType Directory -Force -Path dist | Out-Null
 go build -trimpath -ldflags="-s -w" -o dist\localmcp-android-arm64 ./cmd/localmcp
-Remove-Item Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
+if ($LASTEXITCODE -ne 0) { throw "Go core android/arm64 build failed with exit code $LASTEXITCODE" }
 
-Write-Host "2/4 Preparing bundled cloudflared & frpc (linux-arm64) for Android W^X..."
+Write-Host "2/5 Building bundled tsfunnel (android/arm64, zero CGo) for Android W^X & API 30+ netlink..."
+$tsfunnelOut = Join-Path $repoRoot "dist\localmcp-tsfunnel-android-arm64"
+Push-Location (Join-Path $repoRoot "tools\tsfunnel")
+try {
+    go build -trimpath -ldflags="-s -w" -o $tsfunnelOut .
+    if ($LASTEXITCODE -ne 0) { throw "tsfunnel android/arm64 build failed with exit code $LASTEXITCODE" }
+} finally {
+    Pop-Location
+    Remove-Item Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
+}
+
+Write-Host "3/5 Preparing bundled cloudflared & frpc (linux-arm64) for Android W^X..."
 $cfCache = Join-Path $repoRoot "dist\cloudflared-linux-arm64"
 if (-not (Test-Path $cfCache) -or ((Get-Item $cfCache).Length -lt 1048576)) {
     Download-WithMirrorFallback `
@@ -73,18 +84,19 @@ if (-not (Test-Path $frpcCache) -or ((Get-Item $frpcCache).Length -lt 1048576)) 
     Remove-Item -Recurse -Force $frpTmpDir, $frpTgz -ErrorAction SilentlyContinue
 }
 
-Write-Host "3/4 Copying Go core, cloudflared, frpc & launcher icon into Android project..."
+Write-Host "4/5 Copying Go core, tsfunnel, cloudflared, frpc & launcher icon into Android project..."
 $jniDir = Join-Path $repoRoot "android\app\src\main\jniLibs\arm64-v8a"
 $iconDir = Join-Path $repoRoot "android\app\src\main\res\mipmap-xxhdpi"
 New-Item -ItemType Directory -Force -Path $jniDir, $iconDir | Out-Null
 Copy-Item -Force (Join-Path $repoRoot "dist\localmcp-android-arm64") (Join-Path $jniDir "liblocalmcp.so")
+Copy-Item -Force $tsfunnelOut (Join-Path $jniDir "libtsfunnel.so")
 Copy-Item -Force $cfCache (Join-Path $jniDir "libcloudflared.so")
 Copy-Item -Force $frpcCache (Join-Path $jniDir "libfrpc.so")
 if (Test-Path (Join-Path $repoRoot "internal\ui\public\favicon.png")) {
     Copy-Item -Force (Join-Path $repoRoot "internal\ui\public\favicon.png") (Join-Path $iconDir "ic_launcher.png")
 }
 
-Write-Host "4/4 Building Android APK with Gradle..."
+Write-Host "5/5 Building Android APK with Gradle..."
 $gradleBat = Get-ChildItem "$env:USERPROFILE\.gradle\wrapper\dists\gradle-8.14.5-bin" -Recurse -Filter "gradle.bat" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
 if (-not $gradleBat) {
     $gradleCmd = Get-Command gradle -ErrorAction SilentlyContinue

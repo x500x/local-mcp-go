@@ -264,16 +264,29 @@ func ProbePublicHealth(ctx context.Context, publicURL string) (*HealthProbeResul
 	return res, nil
 }
 
+// tsfunnelEvent represents a structured JSON line emitted by standalone localmcp-tsfunnel.
+type tsfunnelEvent struct {
+	Event   string `json:"event"`
+	URL     string `json:"url,omitempty"`
+	FQDN    string `json:"fqdn,omitempty"`
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+func parseTsfunnelEvent(line string) (tsfunnelEvent, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "{") || !strings.Contains(trimmed, `"event"`) {
+		return tsfunnelEvent{}, false
+	}
+	var ev tsfunnelEvent
+	if err := json.Unmarshal([]byte(trimmed), &ev); err != nil || ev.Event == "" {
+		return tsfunnelEvent{}, false
+	}
+	return ev, true
+}
+
 // isTsfunnelCertReadyEvent detects `{"event":"cert_ready",...}` lines emitted by tsfunnel.
 func isTsfunnelCertReadyEvent(line string) bool {
-	if !strings.Contains(line, `"cert_ready"`) {
-		return false
-	}
-	var ev struct {
-		Event string `json:"event"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &ev); err != nil {
-		return false
-	}
-	return ev.Event == "cert_ready"
+	ev, ok := parseTsfunnelEvent(line)
+	return ok && ev.Event == "cert_ready"
 }

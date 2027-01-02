@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.ProxyInfo;
@@ -441,14 +442,17 @@ public class LocalMcpService extends Service {
                 String defaultIface = collectDefaultRouteInterface();
                 if (!defaultIface.isEmpty()) {
                     env.put("LOCALMCP_ANDROID_DEFAULT_IFACE", defaultIface);
+                    env.put("LOCALMCP_ANDROID_DEFAULT_ROUTE_IF", defaultIface);
                 }
                 String defaultGw = collectDefaultGateway();
                 if (!defaultGw.isEmpty()) {
                     env.put("LOCALMCP_ANDROID_DEFAULT_GW", defaultGw);
+                    env.put("LOCALMCP_ANDROID_DEFAULT_GATEWAY", defaultGw);
                 }
                 String ifacesJson = collectAndroidInterfacesJson();
                 if (!ifacesJson.isEmpty()) {
                     env.put("LOCALMCP_ANDROID_INTERFACES", ifacesJson);
+                    env.put("LOCALMCP_ANDROID_INTERFACES_JSON", ifacesJson);
                 }
                 String activeProxy = detectActiveHttpProxy();
                 if (!activeProxy.isEmpty()) {
@@ -629,6 +633,41 @@ public class LocalMcpService extends Service {
                 arr.put(obj);
             }
         } catch (Exception ignored) {}
+        if (arr.length() == 0) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    Network active = cm.getActiveNetwork();
+                    if (active != null) {
+                        LinkProperties lp = cm.getLinkProperties(active);
+                        if (lp != null && lp.getInterfaceName() != null && !lp.getInterfaceName().trim().isEmpty()) {
+                            JSONArray addrs = new JSONArray();
+                            for (LinkAddress la : lp.getLinkAddresses()) {
+                                if (la != null && la.getAddress() != null && la.getAddress().getHostAddress() != null) {
+                                    String host = la.getAddress().getHostAddress();
+                                    int zoneIdx = host.indexOf('%');
+                                    if (zoneIdx >= 0) {
+                                        host = host.substring(0, zoneIdx);
+                                    }
+                                    addrs.put(host + "/" + la.getPrefixLength());
+                                }
+                            }
+                            JSONObject obj = new JSONObject();
+                            obj.put("name", lp.getInterfaceName().trim());
+                            obj.put("index", 2);
+                            obj.put("mtu", Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ? lp.getMtu() : 1500);
+                            obj.put("up", true);
+                            obj.put("loopback", false);
+                            obj.put("broadcast", true);
+                            obj.put("multicast", true);
+                            obj.put("pointToPoint", false);
+                            obj.put("addrs", addrs);
+                            arr.put(obj);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
         return arr.length() > 0 ? arr.toString() : "";
     }
 
