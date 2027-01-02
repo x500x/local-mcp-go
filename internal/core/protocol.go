@@ -10,12 +10,41 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
 	MaxRPCBodyBytes        = 16 * 1024 * 1024
 	DefaultProtocolVersion = "2025-03-26"
 )
+
+// Tunable Streamable HTTP POST /mcp adaptive SSE upgrade & keepalive timings.
+// Fast tool calls (< sseUpgradeDelay) stay plain application/json; long-waiting calls
+// (such as skydive listen / listen_next_ms) automatically upgrade to text/event-stream
+// with periodic keepalive / notifications/progress frames when the client accepts SSE.
+var (
+	sseUpgradeDelay      = 1500 * time.Millisecond
+	sseKeepaliveInterval = 8 * time.Second
+)
+
+func extractProgressToken(params json.RawMessage) json.RawMessage {
+	if len(params) == 0 {
+		return nil
+	}
+	var p struct {
+		Meta struct {
+			ProgressToken json.RawMessage `json:"progressToken"`
+		} `json:"_meta"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil
+	}
+	tok := bytes.TrimSpace(p.Meta.ProgressToken)
+	if len(tok) == 0 || bytes.Equal(tok, []byte("null")) {
+		return nil
+	}
+	return tok
+}
 
 // EmbeddedResource represents an MCP embedded resource payload (text or base64 blob).
 type EmbeddedResource struct {
@@ -269,11 +298,133 @@ func HandleMCPRPCWithMedia(w http.ResponseWriter, r *http.Request, handler MCPHa
 	}
 	authCtx.IsCloudTextBridge = isGeminiCloudClient(authCtx.ClientName, authCtx.UserAgent) ||
 		(reqSessionID == "" && auth != nil && auth.HasRecentGeminiCloudSession())
+	authCtx.Ctx = r.Context()
 	baseMcpEndpoint := ""
 	if media != nil && auth != nil && auth.config != nil {
 		st := auth.config.State()
 		baseMcpEndpoint = strings.TrimRight(auth.PublicOrigin(r), "/") + st.PublicBasePath() + st.McpPath
 	}
+
+	// Adaptive Streamable HTTP SSE streaming for long-running single tools/call requests
+	// (e.g. skydive listen / computer listen_next_ms) when the client accepts text/event-stream.
+	if !isBatch && len(reqs) == 1 && reqs[0].Method == "tools/call" &&
+		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") {
+		if flusher, hasFlusher := w.(http.Flusher); hasFlusher {
+			type dispatchOut struct {
+				resp           RPCResponse
+				isNotification bool
+				sessionID      string
+			}
+			req := reqs[0]
+			progressToken := extractProgressToken(req.Params)
+			doneCh := make(chan dispatchOut, 1)
+			go func() {
+				resp, isNotif, sid := dispatchSingleRPCWithMedia(req, handler, auth, authCtx, reqProto, reqUA, media, baseMcpEndpoint)
+				doneCh <- dispatchOut{resp: resp, isNotification: isNotif, sessionID: sid}
+			}()
+
+			upgradeDelay := sseUpgradeDelay
+			if upgradeDelay <= 0 {
+				upgradeDelay = time.Millisecond
+			}
+			upgradeTimer := time.NewTimer(upgradeDelay)
+			select {
+			case out := <-doneCh:
+				upgradeTimer.Stop()
+				if out.sessionID != "" {
+					headers["Mcp-Session-Id"] = out.sessionID
+				} else if reqSessionID != "" {
+					headers["Mcp-Session-Id"] = reqSessionID
+				}
+				if out.isNotification {
+					for k, v := range headers {
+						w.Header().Set(k, v)
+					}
+					w.WriteHeader(http.StatusAccepted)
+					return
+				}
+				SendJSON(w, http.StatusOK, out.resp, headers)
+				return
+			case <-r.Context().Done():
+				upgradeTimer.Stop()
+				return
+			case <-upgradeTimer.C:
+			}
+
+			// Still running: upgrade to Streamable HTTP SSE with periodic keepalive/progress frames.
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Time{})
+			for k, v := range headers {
+				w.Header().Set(k, v)
+			}
+			if reqSessionID != "" {
+				w.Header().Set("Mcp-Session-Id", reqSessionID)
+			}
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+
+			emitKeepalive := func(step int) bool {
+				if len(progressToken) > 0 {
+					notif := map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "notifications/progress",
+						"params": map[string]any{
+							"progressToken": progressToken,
+							"progress":      step,
+							"message":       "waiting",
+						},
+					}
+					if b, err := json.Marshal(notif); err == nil {
+						if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", b); err != nil {
+							return false
+						}
+						flusher.Flush()
+						return true
+					}
+				}
+				if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+					return false
+				}
+				flusher.Flush()
+				return true
+			}
+
+			step := 1
+			if !emitKeepalive(step) {
+				return
+			}
+			interval := sseKeepaliveInterval
+			if interval <= 0 {
+				interval = 8 * time.Second
+			}
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+
+			for {
+				select {
+				case out := <-doneCh:
+					if !out.isNotification {
+						if b, err := json.Marshal(out.resp); err == nil {
+							_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", b)
+							flusher.Flush()
+						}
+					}
+					return
+				case <-r.Context().Done():
+					return
+				case <-ticker.C:
+					step++
+					if !emitKeepalive(step) {
+						return
+					}
+				}
+			}
+		}
+	}
+
 	responses := make([]RPCResponse, 0, len(reqs))
 	hasInitialize := false
 	for _, req := range reqs {
@@ -308,6 +459,7 @@ func HandleMCPRPCWithMedia(w http.ResponseWriter, r *http.Request, handler MCPHa
 
 // ServeStdio runs a standard MCP JSON-RPC 2.0 server over line-delimited stdin/stdout.
 func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, handler MCPHandler, auth *AuthService, authCtx AuthContext, notifyCh <-chan string) error {
+	authCtx.Ctx = ctx
 	var writeMu sync.Mutex
 	writeLine := func(b []byte) error {
 		writeMu.Lock()

@@ -4,48 +4,48 @@ description: Operate the user's live desktop and voice loop like OpenAI ChatGPT 
 ---
 # skydive
 
-Drive the user's live desktop and voice capsule as a high-intelligence, real-time Hybrid Skydive Co-Pilot: LocalMCP executes deterministic single-step spoken commands locally in <300ms (with Silero neural VAD + 192-dim CAM++ Speaker Lock) and streams compact `<45ms` Windows UIA element trees (`desktopView` with `e1..eN` IDs), active-window OCR, and semantic diffs straight to you so you can plan and execute complex, creative, multi-step, and Q&A desktop tasks in 1 verified round-trip.
+Drive the user's live desktop and voice capsule as an **Audio-First, Zero-Magpie Continuous Skydive Co-Pilot**: LocalMCP runs Silero neural VAD + 192-dim CAM++ Speaker Lock + system-audio anti-echo on the host and streams lossless 16 kHz `audio/wav` blocks directly to you (`0ms` ASR stall, zero ASR mishearing) alongside `<45ms` Windows UIA element trees (`desktopView` with `e1..eN` IDs), active-window OCR, and semantic diffs so you hear the user's exact voice and act in 1 verified round-trip.
 
 ## Core Operating Modes
 
-### Mode 1: Live Voice + Screen Co-Pilot (Hands-Free Hybrid Loop)
+### Mode 1: Audio-First Live Voice + Screen Co-Pilot (Continuous Single-Turn Loop)
 
-When the user asks to start or test Skydive voice control (e.g. "开启 Skydive", "语音控制桌面", "再来试试"):
+When the user asks to start or test Skydive voice control (e.g. "开启 Skydive", "语音控制桌面", "继续监听"):
 
-1. **Enter hybrid listening immediately — never walk away and never inject unrequested demo actions.**
+1. **Start Audio-First listening immediately — never output chat text and never inject unrequested demo actions.**
    Call:
-   `skydive(action="voice", voice=true, listen_after=true, wait_ms=25000, transcribe=true, local_reflex=true, include_ocr=true, include_ui_context=true, speak_text="Listening...")`
-   - Keep `wait_ms=25000` (and `listen_next_ms=25000` on follow-ups) to stay comfortably inside Web MCP HTTP timeouts.
-   - Do NOT end your assistant turn right after `voice=true`, and NEVER launch unrequested demo apps on your own.
+   `skydive(action="voice", voice=true, listen_after=true, wait_ms=45000, includeAudio=true, include_ui_context=true)`
+   - Do **NOT** pass `transcribe=true` or `local_reflex=true` unless explicitly requested: you hear the attached `audio/wav` block natively with zero ASR delay and zero homophone errors.
+   - Do **NOT** pass `speak_text="Listening..."` (stay silent on startup like OpenAI Skydive).
+   - `POST /mcp` streams SSE keepalives / `notifications/progress` automatically for long waits (up to `180000ms`; default `45000ms` stays safely inside strict proxy/connector timeouts while cutting quiet polls in half).
 
-2. **Understand Hybrid Local Reflex (`recentLocalActions`) vs Cloud Brain turns.**
-   - Deterministic single-step spoken commands (`打开记事本`, `关闭计算器`, `往下滚`, `刷新`, `点击设置`, `复制`, `粘贴`, `最小化`) execute **locally on the host in <300ms** without stalling on a cloud round-trip.
-   - When the user speaks a complex, creative, multi-step, or Q&A instruction, your `listen` call wakes immediately with:
-     - `transcript`: the user's spoken instruction.
-     - `recentLocalActions`: deterministic commands LocalMCP already executed since your last turn (use this for seamless context!).
-     - `desktopView`: compact high-density snapshot containing:
-       - `activeWindow`: foreground process, title, bounds `[x,y,w,h]`.
-       - `focused`: currently focused control (`id`, `role`, `name`, live `value`, `len`).
-       - `elements`: live Windows UIA interactive elements across Chrome, Edge, Electron (VS Code/Cursor/Feishu), WeChat, WinUI3, Settings, Notepad, formatted `"e<N>|<role>|<name>|<clickX>,<clickY>[|states][|val=...]"`.
-       - `extraOCR`: active-window-prioritized OCR text not already covered by `elements`.
-       - `diff`: exact state changes (`windowChanged`, `focusChanged`, `valueChanged`, `addedElements`) since the previous step.
-   - **Web MCP speed rule**: For normal UI interactions, reading text, filling forms, and clicking buttons/links/tabs, act directly from `desktopView` + `screenText` **without** burning an extra sandbox `curl mediaUrl` + `view_file` round-trip. Only fetch `mediaUrl` when pixel-level visual inspection of non-text media (images, diagrams, charts, videos, icon-only canvases) is genuinely required.
+2. **STRICT CONTINUOUS-TURN RULE (Critical for Gemini Web & MCP sessions):**
+   - **While `listening=true`, NEVER output a normal chat message and NEVER end your assistant turn!** Outputting chat text terminates the turn and breaks hands-free voice listening.
+   - **Quiet timeout (`heard=false`, `keepListeningRequired=true`)**: output **NO text** and immediately call:
+     `skydive(action="listen", after_seq=latestUtteranceSeq, wait_ms=45000, includeAudio=true, include_ui_context=true)`
+   - **SILENCE & RELEVANCE RULE (like OpenAI Skydive)**: Listen directly to the attached `audio/wav` block (hearing tone, emotion, and background audio). If the audio is ambient sound, video/game playback, side-talk to someone else, or self-muttering not directed at you: output **NO text**, do **NO TTS**, do **NO HUD update**, and immediately call:
+     `skydive(action="listen", after_seq=utteranceSeq, wait_ms=45000, includeAudio=true, include_ui_context=true)`
 
-3. **Execute accurately in 1 batched round-trip using semantic self-verifying actions.**
+3. **Execute in 1 compound round-trip and stay inside the loop.**
    Always track `lastSeq = utteranceSeq` (or `latestUtteranceSeq`) and pass `after_seq=lastSeq` on every follow-up call:
-   - **Spoken stop**: If `listening` is `false` (0ms local stop fired on "你可以停了" / "算了停了吧") or the user asks to stop ("停止监听", "结束语音", "stop"), call `skydive(action="stop")` if still listening and finish your turn cleanly.
-   - **Multi-step desktop workflows (1 round-trip!)**: Combine steps in `computer(action="batch", steps=[...], after_seq=lastSeq, capture_after=true, include_ocr=true, include_ui_context=true, hud_text="✓ <concise status>", listen_next_ms=25000)`:
-     - Prefer semantic actions over blind pixel guessing:
+   - **Spoken stop**: If `listening` is `false` (0ms local stop fired on "停止监听" / "别听了" / "算了停了吧") or the user explicitly asks to stop ("结束语音", "stop"), call `skydive(action="stop")` if still listening, then give a 1-line confirmation and end your turn cleanly.
+   - **Desktop actions (silent, 1 round-trip!)**: Combine steps in `computer(action="batch", steps=[...], after_seq=lastSeq, capture_after=true, include_ui_context=true, hud_text="✓ <concise status>", listen_next_ms=45000, includeAudio=true)`:
+     - Prefer semantic actions over blind pixel guessing using `desktopView` (`e1..eN` IDs + `activeWindow` + `focused` + `extraOCR` + `diff`):
        - `{"action": "focus_window", "app": "msedge"}` (or `{"action": "open", "target": "..."}`)
        - `{"action": "wait_until", "app": "msedge", "query": "搜索", "timeout_ms": 4000}`
-       - `{"action": "fill_element", "element_id": "e4", "text": "...", "clear": true, "press_enter": true}` (or `"app": "notepad", "clear": true, "text": "..."` for atomic Notepad writing; automatically uses UIA ValuePattern / RichEdit direct write / clipboard paste + readback verification!)
-       - `{"action": "click_element", "element_id": "e7"}` (or `"query": "发送", "role": "button"` — tries native UIA Invoke/Select/Toggle, falls back to exact UIA/OCR click, and reports `verified` + `changeSummary`)
+       - `{"action": "fill_element", "element_id": "e4", "text": "...", "clear": true, "press_enter": true}` (or `"app": "notepad", "clear": true, "text": "..."` for atomic Notepad writing)
+       - `{"action": "click_element", "element_id": "e7"}` (or `"query": "发送", "role": "button"`)
        - `{"action": "close_window", "app": "calc"}`
-     - Only fall back to raw `click(x, y)` / `drag` / `scroll` / `key` when targeting canvas/non-UIA coordinates from `extraOCR` or an inspected image.
-   - **Spoken Q&A**: When the user asks a direct question ("为什么…", "屏幕上报错是什么", "帮我解释一下"), optionally highlight the area with `computer(action="ink", ...)` and answer via `skydive(action="speak", text="<1-2 concise sentences>", tts=true, after_seq=lastSeq, listen_after=true, wait_ms=25000)` so the user hears the answer aloud AND sees it pinned below the top-center capsule. Keep `tts=false` for routine actions.
-
-4. **Stay in the continuous loop until stopped or idle.**
-   Keep looping `listen -> semantic batch act (capture_after + listen_next_ms=25000)` while the voice session is active; if a `listen` window times out with `heard: false` while the user is still mid-session (e.g. `recentLocalActions` shows they just ran local reflexes!), re-enter `skydive(action="listen", after_seq=latestUtteranceSeq, wait_ms=25000)` seamlessly rather than abandoning them.
+     - Only fall back to raw `click(x, y)` / `drag` / `scroll` / `key` when targeting canvas/non-UIA coordinates.
+     - Keep `tts=false` for routine desktop actions; use `hud_text` for subtle visual feedback.
+     - Notice: `computer(batch, listen_next_ms=45000)` returns the next `audio/wav` + warm screenshot + `desktopView` (or `keepListeningRequired=true` on quiet pause) in the **same single MCP round-trip**.
+   - **Direct spoken Q&A / screen explanation (NEVER reply in chat text!)**:
+     - Optionally highlight on screen with `computer(action="ink", ...)`.
+     - Reply aloud AND keep listening in 1 call via:
+       `skydive(action="speak", text="<1-2 concise spoken sentences>", tts=true, after_seq=lastSeq, listen_after=true, wait_ms=45000, includeAudio=true, include_ui_context=true)`
+     - This speaks through the host speakers, shows the text below the floating capsule, and immediately resumes waiting for the user's next utterance without ending your turn.
+   - **Speed rule**: Act directly from the inline `audio/wav`, `desktopView`, `screenText`, and inline screenshot without wasting sandbox `curl mediaUrl` round-trips unless an inline visual attachment is missing and pixel-level inspection is genuinely required.
+   - **Graceful step-budget wrap-up**: Only if the platform forces you to finish the turn due to a per-turn step limit while `listening=true`, leave `listening=true` (do NOT call `stop` so any follow-up speech stays buffered on the host), display a brief HUD hint (`skydive(action="hud", text="单轮步数已满，回复「继续」续听")`), and inform the user in 1 short line.
 
 ### Mode 2: Direct Chat-Driven Desktop Task (No Microphone Needed)
 
@@ -60,6 +60,6 @@ When the user asks to start or test Skydive voice control (e.g. "开启 Skydive"
 
 ## Safety & Accuracy Principles
 
-- **Action-silent, Q&A-audible**: Keep `tts=false` for desktop actions; set `tts=true` for direct spoken Q&A.
+- **Action-silent, Q&A-audible**: Keep `tts=false` for desktop actions; set `tts=true` for direct spoken Q&A via `skydive(action="speak", ..., listen_after=true)`.
 - **Human-takeover yield**: Keep `yield_on_human=true` so physical mouse/keyboard input always wins.
 - **Confirm irreversible actions**: Ask before deleting files, sending external messages/emails, submitting payments, or overwriting unsaved user documents they did not ask to replace.

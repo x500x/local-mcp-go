@@ -19,9 +19,23 @@ const (
 	maxComputerBatchSteps     = 20
 	maxComputerWaitMs         = 10000
 	maxComputerStillTimeoutMs = 15000
-	maxComputerDelegateWaitMs = 50000
+	maxComputerDelegateWaitMs = 180000
 	maxComputerTextBytes      = 16000
 )
+
+func callParentContext(authCtx core.AuthContext) context.Context {
+	if authCtx.Ctx != nil {
+		return authCtx.Ctx
+	}
+	return context.Background()
+}
+
+func buildAudioFirstHint(seq int64, listening bool) string {
+	if !listening {
+		return "listening=false (stopped by spoken command or user). Acknowledge briefly in 1 line and stop listening."
+	}
+	return fmt.Sprintf("Audio-First continuous mode: listen directly to the attached 16 kHz audio/wav block. NEVER output normal chat text while listening=true (chat text ends your turn!). SILENCE RULE (OpenAI Skydive): if the audio is ambient sound, video playback, side-talk, or self-muttering not directed at you, output NO text and immediately call skydive(action='listen', after_seq=%d, wait_ms=45000, includeAudio=true, include_ui_context=true) silently. For desktop commands, act in 1 batched computer(action='batch', steps=[...], after_seq=%d, listen_next_ms=45000, includeAudio=true, include_ui_context=true, hud_text='✓ ...') call silently (tts=false). For direct spoken Q&A, NEVER reply in chat text — reply aloud via skydive(action='speak', text='<1-2 concise sentences>', tts=true, after_seq=%d, listen_after=true, wait_ms=45000, includeAudio=true, include_ui_context=true). End your turn ONLY when listening=false or the user explicitly asks to stop.", seq, seq, seq)
+}
 
 var readonlyComputerActions = map[string]struct{}{
 	"windows":      {},
@@ -356,7 +370,7 @@ func runDirectVoiceListenToolCall(
 		go mgr.PrewarmScreen(disp, stripPtr, nativeScale)
 	}
 
-	waitMs := intArg(args, "wait_ms", 28000)
+	waitMs := intArg(args, "wait_ms", 45000)
 	if waitMs < 0 {
 		waitMs = 0
 	}
@@ -387,7 +401,7 @@ func runDirectVoiceListenToolCall(
 		localReflexPtr = &v
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout+8*time.Second)
+	ctx, cancel := context.WithTimeout(callParentContext(authCtx), timeout+8*time.Second)
 	defer cancel()
 	res, err := mgr.ListenDirectVoice(ctx, skydive.DirectListenOptions{
 		AfterSeq:      afterSeq,
@@ -471,7 +485,7 @@ func runDirectVoiceListenToolCall(
 		meta["typed"] = true
 	}
 	if res.AudioPrimary {
-		meta["audioHint"] = fmt.Sprintf("Audio-First mode: listen directly to the attached 16 kHz audio/wav block. SILENCE RULE (OpenAI Skydive): if the audio is ambient sound, video playback, side-talk, or self-muttering not directed at you, output NO text and immediately call skydive(action='listen', after_seq=%d, wait_ms=25000) silently. If it is a desktop command, act in 1 batched computer(action='batch', steps=[...], after_seq=%d, listen_next_ms=25000, includeAudio=true, hud_text='✓ ...') call silently (tts=false). End your turn only when the user explicitly asks to stop.", utt.Seq, utt.Seq)
+		meta["audioHint"] = buildAudioFirstHint(utt.Seq, res.Listening)
 	}
 	if spoken != "" {
 		meta["spoken"] = spoken
@@ -1876,7 +1890,7 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 					lrPtr = &v
 				}
 				dur := time.Duration(listenNextMs) * time.Millisecond
-				lctx, lcancel := context.WithTimeout(context.Background(), dur+3*time.Second)
+				lctx, lcancel := context.WithTimeout(callParentContext(authCtx), dur+8*time.Second)
 				lres, lerr := mgr.ListenDirectVoice(lctx, skydive.DirectListenOptions{
 					AfterSeq:      int64(max(0, intArg(topMerged, "after_seq", 0))),
 					Timeout:       dur,
@@ -1888,7 +1902,14 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 				lcancel()
 				if lerr == nil {
 					metaMap["listenNext"] = lres
+					metaMap["listening"] = lres.Listening
+					metaMap["latestUtteranceSeq"] = lres.LatestSeq
 					if lres.Heard && lres.Utterance != nil {
+						metaMap["utteranceSeq"] = lres.Utterance.Seq
+						metaMap["audioPrimary"] = lres.AudioPrimary
+						if lres.AudioPrimary {
+							metaMap["audioHint"] = buildAudioFirstHint(lres.Utterance.Seq, lres.Listening)
+						}
 						if boolArg(topMerged, "includeAudio", true) && len(lres.Utterance.WAVBytes) > 44 {
 							wavB64 := base64.StdEncoding.EncodeToString(lres.Utterance.WAVBytes)
 							mediaBlocks = append([]core.ContentItem{{
@@ -1905,6 +1926,9 @@ func buildComputerTool(cfg *core.RuntimeConfig, auth *core.AuthService, byName m
 						if wantUI || (cfg.State().AllowGui && androidBridgeURL() == "" && boolArg(topMerged, "include_ui_context", true)) {
 							captureUIAndDesktopView(lres.RecentLocalActions)
 						}
+					} else if lres.KeepListeningRequired {
+						metaMap["keepListeningRequired"] = true
+						metaMap["nextAction"] = lres.NextAction
 					}
 				}
 			}

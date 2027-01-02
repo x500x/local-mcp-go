@@ -37,15 +37,16 @@ const (
 
 // AuthContext represents an authenticated caller identity.
 type AuthContext struct {
-	Kind              string `json:"kind"` // "anonymous", "local", "secret-key", "oauth", "ui-cookie"
-	Token             string `json:"-"`
-	SessionID         string `json:"sessionId,omitempty"`
-	CallerID          string `json:"callerId,omitempty"`
-	ClientName        string `json:"clientName,omitempty"`
-	UserAgent         string `json:"-"`
-	IsCloudTextBridge bool   `json:"-"`
-	Scope             string `json:"scope,omitempty"`
-	GrantID           string `json:"grantId,omitempty"`
+	Kind              string          `json:"kind"` // "anonymous", "local", "secret-key", "oauth", "ui-cookie"
+	Token             string          `json:"-"`
+	SessionID         string          `json:"sessionId,omitempty"`
+	CallerID          string          `json:"callerId,omitempty"`
+	ClientName        string          `json:"clientName,omitempty"`
+	UserAgent         string          `json:"-"`
+	IsCloudTextBridge bool            `json:"-"`
+	Scope             string          `json:"scope,omitempty"`
+	GrantID           string          `json:"grantId,omitempty"`
+	Ctx               context.Context `json:"-"`
 }
 
 // LookupCallerClientName resolves an OAuth client's human-readable name from GrantID or CallerID when available.

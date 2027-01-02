@@ -12,7 +12,7 @@ import (
 	"github.com/x500x/local-mcp-go/internal/skydive"
 )
 
-const maxSkydiveWaitMs = 50000
+const maxSkydiveWaitMs = 180000
 
 // IsReadOnlySkydiveCall reports whether a skydive subsystem tool invocation is strictly read-only.
 func IsReadOnlySkydiveCall(args map[string]any) bool {
@@ -52,7 +52,7 @@ func parseSkydiveSpeed(raw string) (skydive.Speed, error) {
 func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr func() *skydive.Manager) ToolDef {
 	return ToolDef{
 		Name:        "skydive",
-		Description: "Audio-First Zero-Magpie Direct Skydive Co-Pilot (Gemini Web & native-audio MCP models hear 16 kHz audio/wav blocks directly with zero ASR stall or mishearing): call action='voice' (voice=true, listen_after=true, wait_ms=25000, includeAudio=true, include_ui_context=true) to start listening. CONTINUOUS LISTENING RULE: whenever listen returns heard=false (keepListeningRequired=true), do NOT reply with text and do NOT end your turn — silently call action='listen' (after_seq=latestUtteranceSeq, wait_ms=25000) immediately. SILENCE & RELEVANCE RULE (like OpenAI Skydive): listen to the attached audio/wav directly; if it is ambient sound, video audio, self-muttering, or side-talk not addressed to you, stay 100% SILENT (no text, no TTS, no HUD update) and immediately call action='listen' with after_seq=utteranceSeq. Act silently (tts=false) on desktop commands in 1 batched round-trip with listen_next_ms=25000.",
+		Description: "Audio-First Zero-Magpie Direct Skydive Co-Pilot (Gemini Web & native-audio MCP models hear 16 kHz audio/wav blocks directly with zero ASR stall or mishearing; supports Streamable HTTP SSE keepalive up to 180s): call action='voice' (voice=true, listen_after=true, wait_ms=45000, includeAudio=true, include_ui_context=true) to start listening. STRICT CONTINUOUS-TURN RULE: while listening=true, NEVER output normal chat text and NEVER end your turn (chat text terminates the voice session!). Whenever listen returns heard=false (keepListeningRequired=true), stay 100% silent and immediately call action='listen' (after_seq=latestUtteranceSeq, wait_ms=45000, includeAudio=true, include_ui_context=true). SILENCE & RELEVANCE RULE (like OpenAI Skydive): listen to the attached audio/wav directly; if it is ambient sound, video audio, self-muttering, or side-talk not addressed to you, stay 100% SILENT and immediately call action='listen' with after_seq=utteranceSeq. Act silently (tts=false) on desktop commands in 1 batched computer(action='batch', ..., listen_next_ms=45000) call; answer direct spoken Q&A aloud via action='speak' (tts=true, listen_after=true, wait_ms=45000) instead of chat text.",
 		Destructive: true,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -147,7 +147,7 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				}
 				afterSeq := int64(intArg(args, "after_seq", 0))
 				waitTurn := boolArg(args, "wait_turn_done", true)
-				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(waitMs)*time.Millisecond)
+				ctx, cancel := context.WithTimeout(callParentContext(authCtx), time.Duration(waitMs)*time.Millisecond)
 				defer cancel()
 				snap := mgr.Wait(ctx, afterSeq, waitTurn)
 				return core.JSONResult(map[string]any{"ok": true, "skydive": snap})
@@ -308,7 +308,7 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 					}
 					listenMs := cmp.Or(intArg(args, "listen_next_ms", 0), intArg(args, "wait_ms", 0))
 					if boolArg(args, "listen_after", false) && listenMs <= 0 {
-						listenMs = 12000
+						listenMs = 45000
 					}
 					if listenMs > 0 {
 						largs := make(map[string]any, len(args)+1)
@@ -324,6 +324,10 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				out := map[string]any{"ok": true, "voice": snap.Voice, "directVoice": snap.DirectVoice, "skydive": snap}
 				if spoken != "" {
 					out["spoken"] = spoken
+				}
+				if on && snap.DirectVoice {
+					out["keepListeningRequired"] = true
+					out["nextAction"] = fmt.Sprintf("SILENT_CONTINUE_LISTENING: Microphone is now live. Do NOT output chat text and do NOT end your turn — immediately call skydive(action='listen', after_seq=%d, wait_ms=45000, includeAudio=true, include_ui_context=true) silently.", snap.LatestUtteranceSeq)
 				}
 				return core.JSONResult(out)
 
@@ -353,7 +357,7 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				}
 				listenMs := cmp.Or(intArg(args, "listen_next_ms", 0), intArg(args, "wait_ms", 0))
 				if boolArg(args, "listen_after", false) && listenMs <= 0 {
-					listenMs = 12000
+					listenMs = 45000
 				}
 				if listenMs > 0 {
 					largs := make(map[string]any, len(args)+1)
@@ -367,7 +371,13 @@ func buildSkydiveTool(cfg *core.RuntimeConfig, auth *core.AuthService, getMgr fu
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
-				return core.JSONResult(map[string]any{"ok": true, "spoken": txt, "skydive": mgr.Status(ctx)})
+				snap := mgr.Status(ctx)
+				out := map[string]any{"ok": true, "spoken": txt, "skydive": snap}
+				if snap.DirectVoice {
+					out["keepListeningRequired"] = true
+					out["nextAction"] = fmt.Sprintf("SILENT_CONTINUE_LISTENING: Microphone is still live. Do NOT output chat text and do NOT end your turn — immediately call skydive(action='listen', after_seq=%d, wait_ms=45000, includeAudio=true, include_ui_context=true) silently.", snap.LatestUtteranceSeq)
+				}
+				return core.JSONResult(out)
 
 			case "hush":
 				mgr.HushDirectVoice()

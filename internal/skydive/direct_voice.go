@@ -20,10 +20,10 @@ const (
 
 	maxDirectUtterances    = 16
 	directVoiceIdleTimeout = 12 * time.Hour
-	mcpBrainLeaseTTL       = 45 * time.Second
+	mcpBrainLeaseTTL       = 90 * time.Second
 
 	// MCPDirectModeHint guides Gemini Web and native-audio MCP decision models to run Audio-First continuous Skydive.
-	MCPDirectModeHint = "Audio-First Direct Skydive Co-Pilot ready (zero Magpie, zero ASR lag — listen directly to attached 16 kHz audio/wav blocks!): Call skydive(action='voice', voice=true, listen_after=true, wait_ms=25000, includeAudio=true, include_ui_context=true) to start listening. CONTINUOUS LISTENING RULE: whenever listen returns heard=false (keepListeningRequired=true), do NOT output text to the user and do NOT end your turn — silently call skydive(action='listen', after_seq=latestUtteranceSeq, wait_ms=25000) immediately to stay live. SILENCE & RELEVANCE RULE (like OpenAI Skydive): listen to the real audio/wav directly; if it is ambient noise, video playback, side-talk, or self-muttering not addressed to you, output NO text and immediately call skydive(action='listen', after_seq=utteranceSeq, wait_ms=25000) silently. For desktop commands, act in 1 batched computer(action='batch', steps=[...], after_seq=utteranceSeq, listen_next_ms=25000, includeAudio=true, hud_text='✓ ...') call silently (tts=false); speak concisely (tts=true) only for direct spoken questions. End your turn only when the user asks to stop."
+	MCPDirectModeHint = "Audio-First Direct Skydive Co-Pilot ready (zero Magpie, zero ASR lag — listen directly to attached 16 kHz audio/wav blocks!): Call skydive(action='voice', voice=true, listen_after=true, wait_ms=45000, includeAudio=true, include_ui_context=true) to start listening. STRICT CONTINUOUS-TURN RULE: while listening=true, NEVER output a normal chat reply and NEVER end your turn — outputting chat text ends the voice session. On quiet timeout (heard=false, keepListeningRequired=true), stay 100% silent and immediately call skydive(action='listen', after_seq=latestUtteranceSeq, wait_ms=45000, includeAudio=true, include_ui_context=true). SILENCE & RELEVANCE RULE (like OpenAI Skydive): listen to the real audio/wav directly; if it is ambient noise, video playback, side-talk, or self-muttering not addressed to you, stay 100% silent and immediately call skydive(action='listen', after_seq=utteranceSeq, wait_ms=45000, includeAudio=true, include_ui_context=true). For desktop commands, act in 1 batched computer(action='batch', steps=[...], after_seq=utteranceSeq, listen_next_ms=45000, includeAudio=true, include_ui_context=true, hud_text='✓ ...') call silently (tts=false). For direct spoken Q&A, NEVER reply in chat text — reply aloud via skydive(action='speak', text='<1-2 concise sentences>', tts=true, after_seq=utteranceSeq, listen_after=true, wait_ms=45000, includeAudio=true, include_ui_context=true). End your turn ONLY when listening=false or the user explicitly asks to stop."
 )
 
 // LocalReflexRecord summarizes a deterministic single-step desktop command executed locally in <300ms
@@ -1167,31 +1167,65 @@ func (m *Manager) popNextDirectUtteranceLocked(afterSeq int64) (*DirectUtterance
 		if afterSeq <= 0 || u.Seq > afterSeq {
 			picked := u
 			nextIdx := i + 1
-			// In an active multi-turn MCP session (afterSeq > 0), coalesce consecutive already-transcribed
-			// utterances spoken during the model's previous action so multi-breath thoughts are never split or lagged.
-			if afterSeq > 0 && picked.Transcript != "" {
+			// In an active multi-turn MCP session (afterSeq > 0), coalesce consecutive utterances spoken
+			// during the model's previous action — merging BOTH raw audio/wav (Audio-First) and any
+			// transcripts — so multi-breath thoughts are never split, truncated, or wasted on extra round-trips.
+			if afterSeq > 0 {
 				var parts []string
-				parts = append(parts, picked.Transcript)
+				var streamParts []string
+				var wavParts [][]byte
+				if picked.Transcript != "" {
+					parts = append(parts, picked.Transcript)
+				}
+				if picked.StreamingTranscript != "" {
+					streamParts = append(streamParts, picked.StreamingTranscript)
+				}
+				if len(picked.WAVBytes) > 44 {
+					wavParts = append(wavParts, picked.WAVBytes)
+				}
 				for nextIdx < len(m.directUtterances) {
 					nxt := m.directUtterances[nextIdx]
-					if nxt.Transcript == "" || nxt.Typed != picked.Typed {
+					if nxt.Typed != picked.Typed {
 						break
 					}
-					parts = append(parts, nxt.Transcript)
+					if !picked.Typed && picked.DurationMs+nxt.DurationMs > 25000 {
+						break
+					}
+					if nxt.Typed && nxt.Transcript == "" {
+						break
+					}
+					if nxt.Transcript != "" {
+						parts = append(parts, nxt.Transcript)
+					}
+					if nxt.StreamingTranscript != "" {
+						streamParts = append(streamParts, nxt.StreamingTranscript)
+					}
+					if len(nxt.WAVBytes) > 44 {
+						wavParts = append(wavParts, nxt.WAVBytes)
+					}
 					picked.Seq = nxt.Seq
 					picked.Timestamp = nxt.Timestamp
 					picked.DurationMs += nxt.DurationMs
 					if nxt.VoiceprintSimilarity > picked.VoiceprintSimilarity {
 						picked.VoiceprintSimilarity = nxt.VoiceprintSimilarity
 					}
-					if len(nxt.WAVBytes) > 44 {
-						picked.WAVBytes = nxt.WAVBytes
-						picked.AudioBytes = nxt.AudioBytes
+					if nxt.RMS > picked.RMS {
+						picked.RMS = nxt.RMS
 					}
 					nextIdx++
 				}
 				if len(parts) > 1 {
 					picked.Transcript = strings.Join(parts, " ")
+				}
+				if len(streamParts) > 1 {
+					picked.StreamingTranscript = strings.Join(streamParts, " ")
+				}
+				if len(wavParts) > 1 {
+					mergedWAV := concatPCM16WAV(wavParts, 180)
+					if len(mergedWAV) > 44 {
+						picked.WAVBytes = mergedWAV
+						picked.AudioBytes = len(mergedWAV)
+					}
 				}
 			}
 			m.directUtterances = slices.Clone(m.directUtterances[nextIdx:])
@@ -1257,12 +1291,12 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 		if timedOut {
 			if m.directVoice {
 				keepRequired = true
-				nextAction = fmt.Sprintf("SILENT_CONTINUE_LISTENING: Live microphone is still active (the user has not spoken yet). Do NOT reply with text to the user and do NOT end your turn. Immediately call skydive(action='listen', after_seq=%d, wait_ms=25000, includeAudio=true, include_ui_context=true) silently.", m.directUtteranceSeq)
+				nextAction = fmt.Sprintf("SILENT_CONTINUE_LISTENING: Live microphone is still active (the user has not spoken yet). NEVER output chat text and NEVER end your turn while listening=true. Immediately call skydive(action='listen', after_seq=%d, wait_ms=45000, includeAudio=true, include_ui_context=true) silently.", m.directUtteranceSeq)
 			}
 			if healthy {
-				note = "Microphone hardware is healthy and actively streaming; the user simply paused speaking during this pull window. Stay silent and call skydive(action='listen') again immediately to keep continuous listening alive."
+				note = "Microphone hardware is healthy and actively streaming; the user simply paused speaking during this pull window. Stay silent and call skydive(action='listen', wait_ms=45000) again immediately to keep continuous listening alive."
 			} else {
-				note = "No utterance committed during this pull window. When listening=true, immediately call skydive(action='listen') again silently."
+				note = "No utterance committed during this pull window. When listening=true, immediately call skydive(action='listen', wait_ms=45000) again silently."
 			}
 		}
 		var drainedLocal []LocalReflexRecord
@@ -1369,10 +1403,10 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 
 	timeout := opts.Timeout
 	if timeout <= 0 {
-		timeout = 28 * time.Second
+		timeout = 45 * time.Second
 	}
-	if timeout > 50*time.Second {
-		timeout = 50 * time.Second
+	if timeout > 180*time.Second {
+		timeout = 180 * time.Second
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -1412,6 +1446,11 @@ func (m *Manager) ListenDirectVoice(ctx context.Context, opts DirectListenOption
 
 		select {
 		case <-ctx.Done():
+			// If the caller/HTTP connection was cancelled (e.g. client disconnect or proxy drop),
+			// exit immediately WITHOUT popping from m.directUtterances so spoken audio is never lost!
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return DirectListenResult{}, ctx.Err()
+			}
 			m.flushPendingDirectVAD()
 			m.mu.Lock()
 			if utt, ok := m.popNextDirectUtteranceLocked(opts.AfterSeq); ok {

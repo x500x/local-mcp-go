@@ -216,6 +216,69 @@ func encodePCM16WAV(pcm []byte, sampleRate, channels int) []byte {
 	return out
 }
 
+// concatPCM16WAV concatenates multiple 16-bit mono PCM WAV streams (resampling if needed to 16 kHz)
+// separated by gapMs of silence so multi-breath utterances spoken while the upstream MCP model is busy
+// arrive as one seamless audio/wav without losing earlier audio.
+func concatPCM16WAV(wavs [][]byte, gapMs int) []byte {
+	const (
+		targetRate = 16000
+		maxPCM     = targetRate * 2 * 30 // cap coalesced clip at 30s
+	)
+	if len(wavs) == 0 {
+		return nil
+	}
+	if len(wavs) == 1 {
+		return wavs[0]
+	}
+	var gap []byte
+	if gapMs > 0 {
+		gap = make([]byte, (targetRate*gapMs/1000)*2)
+	}
+	var merged []byte
+	for _, w := range wavs {
+		if len(w) <= 44 {
+			continue
+		}
+		pcm, sr, ch, bps, err := parseWAVPCM16(w)
+		if err != nil || len(pcm) == 0 || bps != 16 {
+			continue
+		}
+		if ch > 1 {
+			monoF := downmixChannelsPhaseSafe(pcm, ch)
+			mono := make([]byte, len(monoF)*2)
+			for i, v := range monoF {
+				s := int16(max(-32768.0, min(32767.0, math.Round(v))))
+				binary.LittleEndian.PutUint16(mono[i*2:i*2+2], uint16(s))
+			}
+			pcm = mono
+		}
+		if sr > 0 && sr != targetRate {
+			pcm = resamplePCM16Mono(pcm, sr, targetRate)
+		}
+		if len(pcm) == 0 {
+			continue
+		}
+		if len(merged) > 0 && len(gap) > 0 {
+			if len(merged)+len(gap) >= maxPCM {
+				break
+			}
+			merged = append(merged, gap...)
+		}
+		rem := maxPCM - len(merged)
+		if rem <= 0 {
+			break
+		}
+		if len(pcm) > rem {
+			pcm = pcm[:(rem/2)*2]
+		}
+		merged = append(merged, pcm...)
+	}
+	if len(merged) == 0 {
+		return wavs[len(wavs)-1]
+	}
+	return encodePCM16WAV(merged, targetRate, 1)
+}
+
 // parseWAVPCM16 extracts PCM payload and format metadata from a RIFF WAVE stream.
 func parseWAVPCM16(wav []byte) (pcm []byte, sampleRate, channels, bitsPerSample int, err error) {
 	if len(wav) < 44 || string(wav[0:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {

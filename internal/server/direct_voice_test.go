@@ -642,4 +642,82 @@ func TestGeminiCloudTextOnlyBridgeAutoTranscribeMagpieAndScreenOCR(t *testing.T)
 	}
 }
 
+func TestComputerBatchListenNextHoistsContinuousDirectives(t *testing.T) {
+	dir := t.TempDir()
+	cfg := core.NewRuntimeConfigWithOverrides(dir, map[string]string{
+		"LOCALMCP_RUNTIME_DIR":       dir,
+		"LOCAL_CONTROL_ROOTS":        dir,
+		"ALLOW_GUI":                  "1",
+		"ALLOW_SCREENSHOT":           "0",
+		"SKYDIVE_VOICE_TRANSCRIBE":   "0",
+		"SKYDIVE_SYSTEM_AUDIO_GUARD": "0",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+
+	secretCtx := core.AuthContext{Kind: "secret-key", IsCloudTextBridge: true}
+
+	// Start direct voice without injecting speech -> listen_next_ms times out quietly and MUST hoist
+	// keepListeningRequired=true and nextAction to top level of computer(batch) metadata!
+	_, _ = srv.Skydive.SetDirectVoice(true)
+	resQuiet := srv.Registry.CallTool("computer", map[string]any{
+		"action":             "batch",
+		"steps":              []any{map[string]any{"action": "wait", "wait_ms": 5}},
+		"capture_after":      false,
+		"include_ui_context": false,
+		"listen_next_ms":     80,
+	}, secretCtx)
+	if resQuiet.IsError || len(resQuiet.Content) == 0 {
+		t.Fatalf("quiet batch listen_next_ms failed: %+v", resQuiet)
+	}
+	var quietMeta map[string]any
+	if err := json.Unmarshal([]byte(resQuiet.Content[len(resQuiet.Content)-1].Text), &quietMeta); err != nil {
+		t.Fatalf("unmarshal quiet batch meta: %v", err)
+	}
+	if quietMeta["keepListeningRequired"] != true || quietMeta["listening"] != true {
+		t.Fatalf("expected hoisted keepListeningRequired=true listening=true on quiet batch listen_next_ms, got %+v", quietMeta)
+	}
+	if na, _ := quietMeta["nextAction"].(string); !strings.Contains(na, "SILENT_CONTINUE_LISTENING") {
+		t.Fatalf("expected hoisted SILENT_CONTINUE_LISTENING nextAction, got %+v", quietMeta["nextAction"])
+	}
+
+	// Inject spoken utterance -> batch listen_next_ms MUST return native audio/wav AND hoist audioHint + utteranceSeq!
+	srv.Skydive.InjectDirectMicPCM16KForTest(synthHarmonicSpeechPCM16K(140.0, 1000.0, 900, 380))
+	resHeard := srv.Registry.CallTool("computer", map[string]any{
+		"action":             "batch",
+		"steps":              []any{map[string]any{"action": "wait", "wait_ms": 5}},
+		"capture_after":      false,
+		"include_ui_context": false,
+		"listen_next_ms":     400,
+		"keep_listening":     true,
+	}, secretCtx)
+	if resHeard.IsError {
+		t.Fatalf("heard batch listen_next_ms failed: %+v", resHeard)
+	}
+	hasWAV := false
+	var metaTxt string
+	for _, blk := range resHeard.Content {
+		if blk.Type == "audio" && blk.MimeType == "audio/wav" && blk.Data != "" {
+			hasWAV = true
+		}
+		if blk.Type == "text" {
+			metaTxt = blk.Text
+		}
+	}
+	if !hasWAV {
+		t.Fatalf("expected native audio/wav block on batch listen_next_ms, got %+v", resHeard.Content)
+	}
+	var heardMeta map[string]any
+	if err := json.Unmarshal([]byte(metaTxt), &heardMeta); err != nil {
+		t.Fatalf("unmarshal heard batch meta: %v", err)
+	}
+	if heardMeta["audioPrimary"] != true || heardMeta["utteranceSeq"] == nil {
+		t.Fatalf("expected hoisted audioPrimary=true and utteranceSeq, got %+v", heardMeta)
+	}
+	if ah, _ := heardMeta["audioHint"].(string); !strings.Contains(ah, "Audio-First continuous mode") {
+		t.Fatalf("expected hoisted audioHint on batch listen_next_ms, got %+v", heardMeta["audioHint"])
+	}
+}
+
+
 
